@@ -1,0 +1,1248 @@
+namespace slack_blood
+
+// ============================================================================
+// Test Helpers (Offline http.Client.Stub + ClientStubCtrl + Clock.Test)
+// ============================================================================
+
+priv fn release_counter(move a: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.release_atomic<u64>(move a)
+}
+
+/// Thin wrapping layer over `http.Client.Stub` that delivers a deterministic
+/// sequence of `StubReply` values across retries while preserving full request
+/// recording in `http.ClientStubCtrl`.
+priv layer ScriptedReplies(move replies: Vec<http.StubReply>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    let idx: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    defer release_counter(move idx)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let i: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(idx) { a =>
+            a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        }
+        let chosen: http.StubReply = if i < replies.len() {
+            replies[i].clone()
+        } else {
+            replies[replies.len() - 1u64].clone()
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.set_default_reply(.Some(chosen))
+        http.Client.open(req)?
+    }
+
+    ..
+}
+
+priv fn ok_json_reply(body: str) -> http.StubReply fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", "application/json")?
+    http.StubReply.Ok {
+        status: 200u16,
+        headers,
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv fn status_reply(
+    status: u16,
+    body: str,
+    header_pairs: [(str, str)],
+) -> http.StubReply fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    for i in 0u64..header_pairs.len() {
+        let (k, v) = header_pairs[i]
+        headers.set(k, v)?
+    }
+    http.StubReply.Ok {
+        status,
+        headers,
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv fn request_body_text(req: http.ClientRequest) -> str fails { std.Malformed } {
+    match req.body {
+        .Empty => "",
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_slice(data.view_of())?,
+    }
+}
+
+priv fn standard_client(retry: RetryConfig = RetryConfig {}) -> SlackClient fails { SlackError } {
+    let creds = WorkspaceCredentials.Standard {
+        token: std.Redacted.new<str>("xoxb-test-token-123"),
+        token_type: .Bot,
+    }
+    SlackClient.new(creds, "Acme", retry)?
+}
+
+priv fn browser_client(
+    url: str,
+    dbd: Option<str>,
+    ua: Option<str>,
+    retry: RetryConfig = RetryConfig {},
+) -> SlackClient fails { SlackError } {
+    let dbd_redacted: Option<std.Redacted<str>> = match dbd {
+        .Some(v) => .Some(std.Redacted.new<str>(v.clone())),
+        .None => .None,
+    }
+    let creds = WorkspaceCredentials.Browser {
+        workspace_url: url.clone(),
+        xoxc: std.Redacted.new<str>("xoxc-browser-tok-999"),
+        xoxd: std.Redacted.new<str>("xoxd-cookie+val/1=="),
+        dbd: move dbd_redacted,
+        dbd_scope: .None,
+        user_agent: ua.clone(),
+    }
+    SlackClient.new(creds, "Acme", retry)?
+}
+
+// ============================================================================
+// 1. Dual-Auth Wire Format Tests
+// ============================================================================
+
+test "standard auth wire format sends Bearer header and form-urlencoded body to slack.com" {
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(ok_json_reply("{\"ok\":true,\"channels\":[]}")?),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let client = standard_client()?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let resp = client.request_with_limiter(
+            lim,
+            "conversations.list",
+            [
+                SlackParam.Text { name: "types", value: "public_channel,private_channel" },
+                SlackParam.Text { name: "limit", value: "50" },
+            ],
+        )?
+        assert resp.get_view("ok") is .Some(std.json.Value.Bool { value: true })
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let req = reqs[0u64]
+        assert req.method == http.Method.Post
+        assert req.url == "https://slack.com/api/conversations.list"
+        assert req.headers.get("Authorization") == .Some("Bearer xoxb-test-token-123")
+        assert req.headers.get("Content-Type") == .Some("application/x-www-form-urlencoded")
+        assert req.headers.get("Cookie") == .None
+        assert req.headers.get("Origin") == .None
+        assert request_body_text(req)? == "types=public_channel%2Cprivate_channel&limit=50"
+    }
+}
+
+test "browser auth wire format sends origin URL, encoded d + raw dbd cookies, Origin, sanitized UA, and token first" {
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(ok_json_reply("{\"ok\":true,\"team_id\":\"T1\"}")?),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let client = browser_client(
+            "https://ACME.slack.com/",
+            .Some("dbd_raw_value_123!#$%&"),
+            .Some("  Mozilla/5.0 TestAgent  "),
+        )?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let _ = client.request_with_limiter(
+            lim,
+            "conversations.history",
+            [
+                SlackParam.Text { name: "channel", value: "C12345" },
+                SlackParam.Text { name: "limit", value: "10" },
+            ],
+        )?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let req = reqs[0u64]
+        assert req.method == http.Method.Post
+        assert req.url == "https://acme.slack.com/api/conversations.history"
+        assert req.headers.get("Authorization") == .None
+        assert req.headers.get("Referer") == .None
+        assert req.headers.get("Origin") == .Some("https://app.slack.com")
+        assert req.headers.get("User-Agent") == .Some("Mozilla/5.0 TestAgent")
+        assert req.headers.get("Content-Type") == .Some("application/x-www-form-urlencoded")
+        // `d` must be percent-encoded (`+`, `/`, `=`), while `dbd` is verbatim RFC 6265 cookie-octets.
+        assert req.headers.get("Cookie") == .Some("d=xoxd-cookie%2Bval%2F1%3D%3D; dbd=dbd_raw_value_123!#$%&")
+        let body = request_body_text(req)?
+        assert body.starts_with("token=xoxc-browser-tok-999&")
+        assert body == "token=xoxc-browser-tok-999&channel=C12345&limit=10"
+    }
+}
+
+test "browser auth omits dbd when absent and falls back to default User-Agent on CR/LF injection" {
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(ok_json_reply("{\"ok\":true}")?),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let client = browser_client(
+            "https://acme.enterprise.slack.com",
+            .None,
+            .Some("BadAgent\r\nX-Injected: yes"),
+        )?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let _ = client.request_with_limiter(lim, "auth.test", [])?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let req = reqs[0u64]
+        assert req.url == "https://acme.enterprise.slack.com/api/auth.test"
+        assert req.headers.get("Cookie") == .Some("d=xoxd-cookie%2Bval%2F1%3D%3D")
+        assert req.headers.get("User-Agent") == .Some(DEFAULT_BROWSER_USER_AGENT)
+        assert request_body_text(req)? == "token=xoxc-browser-tok-999"
+    }
+}
+
+test "browser multipart wire format emits multipart/form-data with token field first and file part" {
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(ok_json_reply("{\"ok\":true}")?),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let client = browser_client("https://acme.slack.com", .None, .None)?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let png_bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8]
+        let _ = client.request_with_limiter(
+            lim,
+            "emoji.add",
+            [
+                SlackParam.Text { name: "name", value: "partyparrot" },
+                SlackParam.File {
+                    name: "image",
+                    filename: "parrot.png",
+                    content_type: "image/png",
+                    data: move png_bytes,
+                },
+            ],
+        )?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let req = reqs[0u64]
+        let ct = req.headers.get("Content-Type") ?? ""
+        assert ct.starts_with("multipart/form-data; boundary=")
+        let raw_bytes: Vec<u8> = match req.body {
+            .Bytes { data } => data.clone(),
+            .Empty | .Text { .. } | .Json { .. } => [],
+        }
+        assert raw_bytes.len() > 0u64
+        // Verify ordering: `name="token"` appears before `name="name"`, which appears before `filename="parrot.png"`.
+        let as_lossy: str = {
+            let out = std.bytes.Bytes.with_capacity(raw_bytes.len())
+            for i in 0u64..raw_bytes.len() {
+                let b = raw_bytes[i]
+                if b >= 32u8 && b <= 126u8 || b == 13u8 || b == 10u8 {
+                    out.push_byte(b)
+                } else {
+                    out.push_byte(63u8)
+                }
+            }
+            out.to_str()?
+        }
+        let tok_pos = as_lossy.find("name=\"token\"")?
+        let name_pos = as_lossy.find("name=\"name\"")?
+        let file_pos = as_lossy.find("filename=\"parrot.png\"")?
+        assert tok_pos < name_pos
+        assert name_pos < file_pos
+        assert as_lossy.contains("xoxc-browser-tok-999")
+        assert as_lossy.contains("Content-Type: image/png")
+        assert as_lossy.contains("?PNG")
+    }
+}
+
+test "standard multipart wire format encodes file uploads with Bearer auth" {
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(ok_json_reply("{\"ok\":true}")?),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let client = standard_client()?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let _ = client.request_with_limiter(
+            lim,
+            "files.upload",
+            [
+                SlackParam.Text { name: "channels", value: "C123" },
+                SlackParam.File {
+                    name: "file",
+                    filename: "hello.txt",
+                    content_type: "text/plain",
+                    data: std.bytes.of_str("hello world"),
+                },
+            ],
+        )?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let req = reqs[0u64]
+        assert req.url == "https://slack.com/api/files.upload"
+        assert req.headers.get("Authorization") == .Some("Bearer xoxb-test-token-123")
+        let ct = req.headers.get("Content-Type") ?? ""
+        assert ct.starts_with("multipart/form-data; boundary=")
+        let body = request_body_text(req)?
+        assert body.contains("name=\"channels\"\r\n\r\nC123")
+        assert body.contains("filename=\"hello.txt\"")
+        assert body.contains("hello world")
+    }
+}
+
+// ============================================================================
+// 2. Strict Origin & Cookie Validation (Zero Secret Leakage)
+// ============================================================================
+
+test "strict origin validation rejects bad URLs and never echoes rejected URL" {
+    let bad_urls: Vec<str> = [
+        "http://acme.slack.com",
+        "https://app.slack.com",
+        "https://evil.com",
+        "https://notslack.com",
+        "https://slack.com.evil.net",
+        "https://acme.slack.com:443",
+        "https://acme.slack.com:8443",
+        "https://acme.slack.com/api",
+        "https://acme.slack.com/?q=1",
+        "https://acme.slack.com/#frag",
+        "https://user:secretpass@acme.slack.com",
+        "",
+    ]
+    for i in 0u64..bad_urls.len() {
+        let bad = bad_urls[i]
+        let res = try browser_client(bad, .None, .None)
+        match res {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .InvalidInput
+                assert !err.retryable
+                if !bad.is_empty() {
+                    assert !err.message.contains(bad)
+                }
+                assert !err.message.contains("secretpass")
+            }
+        }
+    }
+}
+
+test "invalid dbd cookie rejected at construction without echoing cookie" {
+    let bad_cookies: Vec<str> = [
+        "",
+        "secret_dbd with_space",
+        "secret_dbd;injected=1",
+        "secret_dbd\"quote",
+        "secret_dbd\\slash",
+        "secret_dbd,comma",
+    ]
+    for i in 0u64..bad_cookies.len() {
+        let bad = bad_cookies[i]
+        let res = try browser_client("https://acme.slack.com", .Some(bad.clone()), .None)
+        match res {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .InvalidInput
+                assert !err.retryable
+                if !bad.is_empty() {
+                    assert !err.message.contains(bad)
+                }
+                assert !err.message.contains("secret_dbd")
+            }
+        }
+    }
+}
+
+test "standard client rejects empty token" {
+    let creds = WorkspaceCredentials.Standard {
+        token: std.Redacted.new<str>("   "),
+        token_type: .Bot,
+    }
+    let res = try SlackClient.new(creds, "Acme")
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.code == .InvalidInput
+            assert !err.retryable
+        }
+    }
+}
+
+// ============================================================================
+// 3. Redirect Refusal, Auth Errors, and Non-Retryable Responses
+// ============================================================================
+
+test "3xx redirect responses (301, 302, 307) fail immediately and are never retried" {
+    let codes: Vec<u16> = [301u16, 302u16, 307u16]
+    for i in 0u64..codes.len() {
+        let st = codes[i]
+        let cfg = http.ClientStubConfig {
+            default_reply: .Some(status_reply(st, "", [("Location", "https://evil.example/steal")])?),
+        }
+        provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+            let client = browser_client("https://acme.slack.com", .None, .None)?
+            let lim = SlackRateLimiter.unthrottled()
+            defer SlackRateLimiter.close(move lim)
+
+            let res = try client.request_with_limiter(lim, "conversations.list", [])
+            match res {
+                .Ok(_) => assert false,
+                .Err(err) => {
+                    assert err.code == .Unknown
+                    assert !err.retryable
+                    assert err.http_status == .Some(st)
+                    assert !err.session_rejected
+                    assert err.message.contains("redirect")
+                }
+            }
+            assert http.ClientStubCtrl.request_count() == 1u64
+        }
+    }
+}
+
+test "401 and 403 on browser auth classify as AuthFailed with session_rejected and never retry" {
+    let codes: Vec<u16> = [401u16, 403u16]
+    for i in 0u64..codes.len() {
+        let st = codes[i]
+        let cfg = http.ClientStubConfig {
+            default_reply: .Some(status_reply(st, "Unauthorized", [])?),
+        }
+        provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+            let client = browser_client("https://acme.slack.com", .None, .None)?
+            let lim = SlackRateLimiter.unthrottled()
+            defer SlackRateLimiter.close(move lim)
+
+            let res = try client.request_with_limiter(lim, "auth.test", [])
+            match res {
+                .Ok(_) => assert false,
+                .Err(err) => {
+                    assert err.code == .AuthFailed
+                    assert err.session_rejected
+                    assert !err.retryable
+                    assert err.http_status == .Some(st)
+                    let hint = err.hint ?? ""
+                    assert hint.contains("login-auto")
+                }
+            }
+            assert http.ClientStubCtrl.request_count() == 1u64
+        }
+    }
+}
+
+test "401 on standard auth classifies as AuthFailed without session_rejected and never retries" {
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(status_reply(401u16, "Unauthorized", [])?),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let client = standard_client()?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let res = try client.request_with_limiter(lim, "auth.test", [])
+        match res {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .AuthFailed
+                assert !err.session_rejected
+                assert !err.retryable
+                assert err.http_status == .Some(401u16)
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "Slack ok:false auth errors and ok:false ratelimited are never retried" {
+    let cases: Vec<(str, ErrorCode)> = [
+        ("invalid_auth", .AuthFailed),
+        ("token_revoked", .AuthFailed),
+        ("token_expired", .AuthFailed),
+        ("not_authed", .AuthFailed),
+        ("account_inactive", .AuthFailed),
+        ("ratelimited", .RateLimited),
+        ("service_unavailable", .Network),
+    ]
+    for i in 0u64..cases.len() {
+        let (code_str, expected_code) = cases[i]
+        let cfg = http.ClientStubConfig {
+            default_reply: .Some(ok_json_reply("{\"ok\":false,\"error\":\"${code_str}\"}")?),
+        }
+        provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+            let client = browser_client("https://acme.slack.com", .None, .None)?
+            let lim = SlackRateLimiter.unthrottled()
+            defer SlackRateLimiter.close(move lim)
+
+            let res = try client.request_with_limiter(lim, "conversations.list", [])
+            match res {
+                .Ok(_) => assert false,
+                .Err(err) => {
+                    assert err.code == expected_code
+                    assert err.slack_error == .Some(code_str.clone())
+                    if expected_code == .AuthFailed {
+                        assert !err.retryable
+                        assert err.session_rejected
+                    }
+                }
+            }
+            // ok:false API errors must NEVER be retried by the transport layer.
+            assert http.ClientStubCtrl.request_count() == 1u64
+        }
+    }
+}
+
+test "HTTP 400, 404, and non-JSON 200 fail immediately without retrying" {
+    let bad_statuses: Vec<u16> = [400u16, 404u16]
+    for i in 0u64..bad_statuses.len() {
+        let st = bad_statuses[i]
+        let cfg = http.ClientStubConfig {
+            default_reply: .Some(status_reply(st, "bad request", [])?),
+        }
+        provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+            let client = standard_client()?
+            let lim = SlackRateLimiter.unthrottled()
+            defer SlackRateLimiter.close(move lim)
+
+            let res = try client.request_with_limiter(lim, "conversations.list", [])
+            match res {
+                .Ok(_) => assert false,
+                .Err(err) => {
+                    assert err.code == .Unknown
+                    assert !err.retryable
+                    assert err.http_status == .Some(st)
+                }
+            }
+            assert http.ClientStubCtrl.request_count() == 1u64
+        }
+    }
+
+    let html_cfg = http.ClientStubConfig {
+        default_reply: .Some(status_reply(200u16, "<html>secret-body</html>", [])?),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(move html_cfg) } {
+        let client = standard_client()?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let res = try client.request_with_limiter(lim, "auth.test", [])
+        match res {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .Unknown
+                assert !err.retryable
+                assert err.http_status == .Some(200u16)
+                assert !err.message.contains("secret-body")
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+// ============================================================================
+// 4. Retry Policy: 429 (Reads & Writes), 5xx/Network (Reads Only), Backoff
+// ============================================================================
+
+test "HTTP 429 with Retry-After retries read method and honors Retry-After delay" {
+    let replies: Vec<http.StubReply> = [
+        status_reply(429u16, "", [("Retry-After", "5")])?,
+        ok_json_reply("{\"ok\":true,\"channels\":[{\"id\":\"C1\"}]}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        ScriptedReplies(move replies),
+    } {
+        let client = browser_client("https://acme.slack.com", .None, .None)?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let before_ns = std.sys.Clock.Test.reading()
+        let resp = client.request_with_limiter(lim, "conversations.list", [])?
+        let after_ns = std.sys.Clock.Test.reading()
+
+        assert resp.get_view("ok") is .Some(std.json.Value.Bool { value: true })
+        assert http.ClientStubCtrl.request_count() == 2u64
+        assert after_ns - before_ns >= 5_000_000_000u64
+    }
+}
+
+test "HTTP 429 with Retry-After: 0 falls back to exponential backoff" {
+    let replies: Vec<http.StubReply> = [
+        status_reply(429u16, "", [("Retry-After", "0")])?,
+        ok_json_reply("{\"ok\":true}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        ScriptedReplies(move replies),
+    } {
+        let client = standard_client()?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let _ = client.request_with_limiter(lim, "auth.test", [])?
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let elapsed = std.sys.Clock.Test.reading()
+        assert elapsed >= 500_000_000u64
+        assert elapsed <= 1_000_000_000u64
+    }
+}
+
+test "HTTP 429 with Retry-After also retries write method chat.postMessage" {
+    let replies: Vec<http.StubReply> = [
+        status_reply(429u16, "", [("Retry-After", "3")])?,
+        ok_json_reply("{\"ok\":true,\"ts\":\"1712345678.000100\"}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        ScriptedReplies(move replies),
+    } {
+        let client = standard_client()?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let before_ns = std.sys.Clock.Test.reading()
+        let resp = client.chat_post_message(lim, "C123", "hello", .None, false)?
+        let after_ns = std.sys.Clock.Test.reading()
+
+        assert resp.get_view("ts") is .Some(std.json.Value.Str { value: "1712345678.000100" })
+        assert http.ClientStubCtrl.request_count() == 2u64
+        assert after_ns - before_ns >= 3_000_000_000u64
+    }
+}
+
+test "HTTP 503 retries read method conversations.history and does NOT retry write method chat.postMessage" {
+    let read_replies: Vec<http.StubReply> = [
+        status_reply(503u16, "Service Unavailable", [])?,
+        status_reply(503u16, "Service Unavailable", [])?,
+        ok_json_reply("{\"ok\":true,\"messages\":[]}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        ScriptedReplies(move read_replies),
+    } {
+        let client = browser_client("https://acme.slack.com", .None, .None)?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let resp = client.conversations_history(lim, "C123", 10u64, .None, .None)?
+        assert resp.get_view("ok") is .Some(std.json.Value.Bool { value: true })
+        assert http.ClientStubCtrl.request_count() == 3u64
+        // Exponential jittered backoff [50%, 100%] of 1s + 2s => at least 1.5s.
+        assert std.sys.Clock.Test.reading() >= 1_500_000_000u64
+    }
+
+    let write_replies: Vec<http.StubReply> = [
+        status_reply(503u16, "Service Unavailable", [])?,
+        ok_json_reply("{\"ok\":true,\"ts\":\"1712345678.000100\"}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        ScriptedReplies(move write_replies),
+    } {
+        let client = browser_client("https://acme.slack.com", .None, .None)?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let res = try client.chat_post_message(lim, "C123", "never duplicate", .None, false)
+        match res {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .Network
+                assert err.http_status == .Some(503u16)
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 1u64
+        assert std.sys.Clock.Test.reading() == 0u64
+    }
+}
+
+test "transient transport errors retry read methods and never retry write methods" {
+    let read_replies: Vec<http.StubReply> = [
+        http.StubReply.Err { kind: http.RequestError.Connect { detail: "connection reset" } },
+        ok_json_reply("{\"ok\":true,\"user\":{\"id\":\"U1\"}}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        ScriptedReplies(move read_replies),
+    } {
+        let client = standard_client()?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let resp = client.users_info(lim, "U1")?
+        assert resp.get_view("ok") is .Some(std.json.Value.Bool { value: true })
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+
+    let write_replies: Vec<http.StubReply> = [
+        http.StubReply.Err { kind: http.RequestError.Connect { detail: "connection reset" } },
+        ok_json_reply("{\"ok\":true}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        ScriptedReplies(move write_replies),
+    } {
+        let client = standard_client()?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let res = try client.reactions_add(lim, "C1", "1712345678.000100", "thumbsup")
+        match res {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .Network
+                assert err.network_error
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "retry budget enforces max_retries, max_wait_ms cap, and max_total_wait_ms" {
+    let retry_cfg = RetryConfig {
+        max_retries: 2u64,
+        base_delay_ms: 1_000u64,
+        max_wait_ms: 5_000u64,
+        max_total_wait_ms: 8_000u64,
+        seed: 7u64,
+    }
+    let replies: Vec<http.StubReply> = [
+        status_reply(429u16, "", [("Retry-After", "60")])?,
+        status_reply(429u16, "", [("Retry-After", "60")])?,
+        ok_json_reply("{\"ok\":true}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        ScriptedReplies(move replies),
+    } {
+        let client = standard_client(retry_cfg)?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        // First 429: Retry-After 60s capped to max_wait_ms=5s (elapsed 0+5s <= 8s) -> retries once.
+        // Second 429: Retry-After 60s capped to 5s (elapsed 5s+5s = 10s > 8s) -> stops immediately!
+        let res = try client.request_with_limiter(lim, "auth.test", [])
+        match res {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .RateLimited
+                assert err.http_status == .Some(429u16)
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 2u64
+        assert std.sys.Clock.Test.reading() == 5_000_000_000u64
+    }
+}
+
+test "is_read_method matches all 27 upstream read methods and rejects write methods" {
+    let reads: Vec<str> = [
+        "auth.test",
+        "canvases.sections.lookup",
+        "chat.getPermalink",
+        "chat.scheduledMessages.list",
+        "client.counts",
+        "conversations.history",
+        "conversations.info",
+        "conversations.list",
+        "conversations.members",
+        "conversations.replies",
+        "drafts.list",
+        "emoji.list",
+        "files.info",
+        "files.list",
+        "messages.list",
+        "saved.list",
+        "search.messages",
+        "search.modules",
+        "stars.list",
+        "subscriptions.thread.getView",
+        "team.info",
+        "team.profile.get",
+        "usergroups.list",
+        "usergroups.users.list",
+        "users.info",
+        "users.list",
+        "users.lookupByEmail",
+    ]
+    assert reads.len() == 27u64
+    for i in 0u64..reads.len() {
+        assert is_read_method(reads[i])
+    }
+    let writes: Vec<str> = [
+        "chat.postMessage",
+        "chat.update",
+        "chat.delete",
+        "reactions.add",
+        "reactions.remove",
+        "conversations.open",
+        "files.getUploadURLExternal",
+        "files.completeUploadExternal",
+        "emoji.add",
+    ]
+    for i in 0u64..writes.len() {
+        assert !is_read_method(writes[i])
+    }
+}
+
+test "parse_retry_after_ms parses positive integer seconds and rejects invalid values" {
+    assert parse_retry_after_ms("1") == .Some(1_000u64)
+    assert parse_retry_after_ms(" 42 ") == .Some(42_000u64)
+    assert parse_retry_after_ms("0") == .None
+    assert parse_retry_after_ms("-5") == .None
+    assert parse_retry_after_ms("1.5") == .None
+    assert parse_retry_after_ms("") == .None
+    assert parse_retry_after_ms("Wed, 21 Oct 2015 07:28:00 GMT") == .None
+    assert parse_retry_after_ms("99999999999999999999") == .None
+}
+
+// ============================================================================
+// 5. Rate Limiter Pacing & Permit Release Tests
+// ============================================================================
+
+test "SlackRateLimiter enforces 200ms start-to-start spacing under Clock.Test" {
+    provide { std.sys.Clock.Test } {
+        let lim = SlackRateLimiter.default()
+        defer SlackRateLimiter.close(move lim)
+
+        assert lim.max_concurrent == SLACK_MAX_CONCURRENT_REQUESTS
+        assert lim.min_interval_ms == SLACK_MIN_REQUEST_INTERVAL_MS
+
+        let t0: u64 = SlackRateLimiter.run<u64>(lim) { std.sys.Clock.now() }
+        let t1: u64 = SlackRateLimiter.run<u64>(lim) { std.sys.Clock.now() }
+        let t2: u64 = SlackRateLimiter.run<u64>(lim) { std.sys.Clock.now() }
+
+        assert t0 == 0u64
+        assert t1 >= 200_000_000u64
+        assert t2 >= 400_000_000u64
+        assert t1 - t0 >= 200_000_000u64
+        assert t2 - t1 >= 200_000_000u64
+        assert lim.available_permits() == SLACK_MAX_CONCURRENT_REQUESTS
+    }
+}
+
+test "SlackRateLimiter always releases semaphore permit when body fails" {
+    provide { std.sys.Clock.Test } {
+        let lim = SlackRateLimiter.new(1u64, 0u64)
+        defer SlackRateLimiter.close(move lim)
+
+        assert lim.available_permits() == 1u64
+        let res = try {
+            SlackRateLimiter.run<u64>(lim) {
+                assert lim.available_permits() == 0u64
+                fail SlackError.invalid_input("boom")
+            }
+        }
+        assert res.is_err()
+        assert lim.available_permits() == 1u64
+
+        // Subsequent call must acquire cleanly without deadlocking.
+        let val = SlackRateLimiter.run<u64>(lim) { 77u64 }
+        assert val == 77u64
+        assert lim.available_permits() == 1u64
+    }
+}
+
+test "SlackRateLimiter caps concurrent in-flight callers under PoolTasks" {
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let lim = SlackRateLimiter.new(2u64, 0u64)
+        defer SlackRateLimiter.close(move lim)
+        let active = std.sync.Atomic.new<u64>(0u64)
+        let peak = std.sync.Atomic.new<u64>(0u64)
+        let done = std.sync.Atomic.new<u64>(0u64)
+
+        scope {
+            let t1 = fork {
+                SlackRateLimiter.run<()>(lim) {
+                    let cur = active.fetch_add(1u64, std.sync.Ordering.SeqCst) + 1u64
+                    loop {
+                        let prev = peak.load(std.sync.Ordering.SeqCst)
+                        if cur <= prev { break }
+                        let (_, swapped) = peak.compare_exchange(prev, cur, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+                        if swapped { break }
+                    }
+                    let _ = done.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                    let _ = active.fetch_sub(1u64, std.sync.Ordering.SeqCst)
+                }
+            }
+            let t2 = fork {
+                SlackRateLimiter.run<()>(lim) {
+                    let cur = active.fetch_add(1u64, std.sync.Ordering.SeqCst) + 1u64
+                    loop {
+                        let prev = peak.load(std.sync.Ordering.SeqCst)
+                        if cur <= prev { break }
+                        let (_, swapped) = peak.compare_exchange(prev, cur, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+                        if swapped { break }
+                    }
+                    let _ = done.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                    let _ = active.fetch_sub(1u64, std.sync.Ordering.SeqCst)
+                }
+            }
+            let t3 = fork {
+                SlackRateLimiter.run<()>(lim) {
+                    let cur = active.fetch_add(1u64, std.sync.Ordering.SeqCst) + 1u64
+                    loop {
+                        let prev = peak.load(std.sync.Ordering.SeqCst)
+                        if cur <= prev { break }
+                        let (_, swapped) = peak.compare_exchange(prev, cur, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+                        if swapped { break }
+                    }
+                    let _ = done.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                    let _ = active.fetch_sub(1u64, std.sync.Ordering.SeqCst)
+                }
+            }
+            let t4 = fork {
+                SlackRateLimiter.run<()>(lim) {
+                    let cur = active.fetch_add(1u64, std.sync.Ordering.SeqCst) + 1u64
+                    loop {
+                        let prev = peak.load(std.sync.Ordering.SeqCst)
+                        if cur <= prev { break }
+                        let (_, swapped) = peak.compare_exchange(prev, cur, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+                        if swapped { break }
+                    }
+                    let _ = done.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                    let _ = active.fetch_sub(1u64, std.sync.Ordering.SeqCst)
+                }
+            }
+            std.tasks.Task.join_ok(move t1)
+            std.tasks.Task.join_ok(move t2)
+            std.tasks.Task.join_ok(move t3)
+            std.tasks.Task.join_ok(move t4)
+        }
+        assert done.load(std.sync.Ordering.SeqCst) == 4u64
+        assert peak.load(std.sync.Ordering.SeqCst) <= 2u64
+        assert lim.available_permits() == 2u64
+    }
+}
+
+// ============================================================================
+// 6. High-Level Phase 1 Slack API Methods
+// ============================================================================
+
+test "SlackClient.request convenience wrapper executes single request" {
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(ok_json_reply("{\"ok\":true,\"team_id\":\"T1\"}")?),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let client = standard_client()?
+        let resp = client.request("auth.test", [])?
+        assert resp.get_view("team_id") is .Some(std.json.Value.Str { value: "T1" })
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "auth_test parses AuthTestResult with optional bot_id" {
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(ok_json_reply(
+            "{\"ok\":true,\"team_id\":\"T99\",\"team\":\"Acme\",\"user\":\"bot\",\"user_id\":\"U99\",\"bot_id\":\"B99\"}",
+        )?),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let client = standard_client()?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let res = client.auth_test(lim)?
+        assert res == AuthTestResult {
+            team_id: "T99",
+            team: "Acme",
+            user: "bot",
+            user_id: "U99",
+            bot_id: .Some("B99"),
+        }
+    }
+}
+
+test "chat_update always sends parse=none to preserve mrkdwn links" {
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(ok_json_reply("{\"ok\":true,\"channel\":\"C1\",\"ts\":\"1712345678.000100\"}")?),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let client = standard_client()?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let _ = client.chat_update(lim, "C1", "1712345678.000100", "see <https://example.com|docs>")?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].url == "https://slack.com/api/chat.update"
+        let body = request_body_text(reqs[0u64])?
+        assert body.contains("parse=none")
+        assert body.contains("channel=C1")
+        assert body.contains("ts=1712345678.000100")
+    }
+}
+
+test "chat_delete returns deleted on success, already_deleted on message_not_found, and fails on other errors" {
+    let replies: Vec<http.StubReply> = [
+        ok_json_reply("{\"ok\":true,\"channel\":\"C1\",\"ts\":\"1712345678.000100\"}")?,
+        ok_json_reply("{\"ok\":false,\"error\":\"message_not_found\"}")?,
+        ok_json_reply("{\"ok\":false,\"error\":\"cant_delete_message\"}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        ScriptedReplies(move replies),
+    } {
+        let client = standard_client()?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let r1 = client.chat_delete(lim, "C1", "1712345678.000100")?
+        assert r1 == DeleteMessageResult {
+            channel_id: "C1",
+            ts: "1712345678.000100",
+            deleted: true,
+            already_deleted: false,
+        }
+
+        let r2 = client.chat_delete(lim, "C1", "1712345678.000100")?
+        assert r2 == DeleteMessageResult {
+            channel_id: "C1",
+            ts: "1712345678.000100",
+            deleted: false,
+            already_deleted: true,
+        }
+
+        let r3 = try client.chat_delete(lim, "C1", "1712345678.000100")
+        match r3 {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .PermissionDenied
+                assert err.slack_error == .Some("cant_delete_message")
+            }
+        }
+    }
+}
+
+test "fetch_message uses messages.list on browser auth with team_is_restricted fallback to conversations.history" {
+    // Case 1: browser messages.list succeeds directly.
+    let ok_replies: Vec<http.StubReply> = [
+        ok_json_reply("{\"ok\":true,\"messages\":[{\"ts\":\"1712345678.000200\",\"text\":\"reply body\"}]}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        ScriptedReplies(move ok_replies),
+    } {
+        let client = browser_client("https://acme.slack.com", .None, .None)?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let msg = client.fetch_message(lim, "C100", "1712345678.000200")?
+        assert msg.get_view("text") is .Some(std.json.Value.Str { value: "reply body" })
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].url == "https://acme.slack.com/api/messages.list"
+        let params = std.url.QueryParams.parse(request_body_text(reqs[0u64])?)?
+        let raw_ids = params.get("message_ids") ?? ""
+        assert raw_ids == "[{\"channel\":\"C100\",\"timestamps\":[\"1712345678.000200\"]}]"
+    }
+
+    // Case 2: browser messages.list returns team_is_restricted -> falls back to conversations.history.
+    let fallback_replies: Vec<http.StubReply> = [
+        ok_json_reply("{\"ok\":false,\"error\":\"team_is_restricted\"}")?,
+        ok_json_reply("{\"ok\":true,\"messages\":[{\"ts\":\"1712345678.000200\",\"text\":\"from history\"}]}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        ScriptedReplies(move fallback_replies),
+    } {
+        let client = browser_client("https://acme.slack.com", .None, .None)?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let msg = client.fetch_message(lim, "C100", "1712345678.000200")?
+        assert msg.get_view("text") is .Some(std.json.Value.Str { value: "from history" })
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0u64].url == "https://acme.slack.com/api/messages.list"
+        assert reqs[1u64].url == "https://acme.slack.com/api/conversations.history"
+        let hbody = request_body_text(reqs[1u64])?
+        assert hbody.contains("latest=1712345678.000200")
+        assert hbody.contains("oldest=1712345678.000200")
+        assert hbody.contains("inclusive=true")
+        assert hbody.contains("limit=1")
+    }
+
+    // Case 3: standard auth uses conversations.history and returns NotFound when empty.
+    let std_replies: Vec<http.StubReply> = [
+        ok_json_reply("{\"ok\":true,\"messages\":[]}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        ScriptedReplies(move std_replies),
+    } {
+        let client = standard_client()?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let res = try client.fetch_message(lim, "C100", "1712345678.000200")
+        match res {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .NotFound
+                assert err.message == "Message not found"
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 1u64
+        assert http.ClientStubCtrl.requests()[0u64].url == "https://slack.com/api/conversations.history"
+    }
+}
+
+test "conversations_replies resolves a reply timestamp to the parent thread" {
+    let replies: Vec<http.StubReply> = [
+        // First response: only the reply itself, pointing to parent thread_ts 1712345600.000001.
+        ok_json_reply(
+            "{\"ok\":true,\"messages\":[{\"ts\":\"1712345678.000200\",\"thread_ts\":\"1712345600.000001\",\"text\":\"child reply\"}]}",
+        )?,
+        // Second response: full thread starting at parent.
+        ok_json_reply(
+            "{\"ok\":true,\"messages\":[{\"ts\":\"1712345600.000001\",\"thread_ts\":\"1712345600.000001\",\"text\":\"root\"},{\"ts\":\"1712345678.000200\",\"thread_ts\":\"1712345600.000001\",\"text\":\"child reply\"}]}",
+        )?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        ScriptedReplies(move replies),
+    } {
+        let client = standard_client()?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let resp = client.conversations_replies(lim, "C1", "1712345678.000200", 50u64, .None, .None)?
+        let msgs = resp.get_view("messages")
+        assert msgs is .Some(_)
+        if msgs is .Some(arr) {
+            assert arr.len() == 2u64
+            let first = arr.at_view(0u64)
+            assert first is .Some(_)
+            if first is .Some(m0) {
+                assert m0.get_view("ts") is .Some(std.json.Value.Str { value: "1712345600.000001" })
+            }
+        }
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert request_body_text(reqs[0u64])?.contains("ts=1712345678.000200")
+        assert request_body_text(reqs[1u64])?.contains("ts=1712345600.000001")
+    }
+}
+
+test "conversations_replies does not refetch when already called with parent thread_ts" {
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(ok_json_reply(
+            "{\"ok\":true,\"messages\":[{\"ts\":\"1712345600.000001\",\"thread_ts\":\"1712345600.000001\",\"text\":\"root\"}]}",
+        )?),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let client = standard_client()?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let _ = client.conversations_replies(lim, "C1", "1712345600.000001", 50u64, .None, .None)?
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "chat_get_permalink returns Some on success and None on error" {
+    let replies: Vec<http.StubReply> = [
+        ok_json_reply("{\"ok\":true,\"permalink\":\"https://acme.slack.com/archives/C1/p1712345678000100\"}")?,
+        ok_json_reply("{\"ok\":false,\"error\":\"message_not_found\"}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        ScriptedReplies(move replies),
+    } {
+        let client = standard_client()?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let p1 = client.chat_get_permalink(lim, "C1", "1712345678.000100")
+        assert p1 == .Some("https://acme.slack.com/archives/C1/p1712345678000100")
+
+        let p2 = client.chat_get_permalink(lim, "C1", "1712345678.000100")
+        assert p2 == .None
+    }
+}
+
+test "search_messages, conversations_list, chat_post_message, and reactions_add send expected params" {
+    let replies: Vec<http.StubReply> = [
+        ok_json_reply("{\"ok\":true,\"channels\":[]}")?,
+        ok_json_reply("{\"ok\":true,\"ts\":\"1712345678.000500\"}")?,
+        ok_json_reply("{\"ok\":true}")?,
+        ok_json_reply("{\"ok\":true,\"messages\":{\"matches\":[]}}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        ScriptedReplies(move replies),
+    } {
+        let client = standard_client()?
+        let lim = SlackRateLimiter.unthrottled()
+        defer SlackRateLimiter.close(move lim)
+
+        let _ = client.conversations_list(lim, "public_channel", 100u64, true, .Some("cur123"))?
+        let _ = client.chat_post_message(lim, "C1", "hi", .Some("1712345600.000001"), true)?
+        let _ = client.reactions_add(lim, "C1", "1712345678.000500", "rocket")?
+        let _ = client.search_messages(lim, "deploy in:ops", 20u64, 2u64, "timestamp", "desc")?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4u64
+        assert request_body_text(reqs[0u64])? == "types=public_channel&limit=100&exclude_archived=true&cursor=cur123"
+        assert request_body_text(reqs[1u64])? == "channel=C1&text=hi&thread_ts=1712345600.000001&reply_broadcast=true"
+        assert request_body_text(reqs[2u64])? == "channel=C1&timestamp=1712345678.000500&name=rocket"
+        assert request_body_text(reqs[3u64])? == "query=deploy+in%3Aops&count=20&page=2&sort=timestamp&sort_dir=desc"
+    }
+}
+
+// ============================================================================
+// 7. Timestamp Comparison & Normalization Edge Cases
+// ============================================================================
+
+test "compare_slack_ts compares numerically by seconds and microseconds" {
+    assert compare_slack_ts("1712345678.123456", "1712345678.123456") == 0i32
+    assert compare_slack_ts("1712345678.123455", "1712345678.123456") == -1i32
+    assert compare_slack_ts("1712345678.123457", "1712345678.123456") == 1i32
+    // Different digit widths in seconds (string compare gets this wrong!)
+    assert compare_slack_ts("999999999.999999", "1000000000.000000") == -1i32
+    assert compare_slack_ts("1000000000.000000", "999999999.999999") == 1i32
+    // Fractional normalization (missing/shorter fractions)
+    assert compare_slack_ts("1712345678", "1712345678.000000") == 0i32
+    assert compare_slack_ts("1712345678.5", "1712345678.500000") == 0i32
+    assert compare_slack_ts("1712345678.05", "1712345678.5") == -1i32
+    assert compare_slack_ts("1712345678.000001", "1712345678.000010") == -1i32
+}
+
+test "normalize_slack_ts handles dotted, permalink p-form, bare 16-digit, and invalid inputs" {
+    assert normalize_slack_ts("1712345678.123456") == .Some("1712345678.123456")
+    assert normalize_slack_ts("  1712345678.123456  ") == .Some("1712345678.123456")
+    assert normalize_slack_ts("p1712345678123456") == .Some("1712345678.123456")
+    assert normalize_slack_ts("P1712345678123456") == .Some("1712345678.123456")
+    assert normalize_slack_ts("1712345678123456") == .Some("1712345678.123456")
+    assert normalize_slack_ts("999999999.000001") == .Some("999999999.000001")
+
+    // Invalid inputs
+    assert normalize_slack_ts("") == .None
+    assert normalize_slack_ts("1712345678") == .None
+    assert normalize_slack_ts("1712345678.12345") == .None
+    assert normalize_slack_ts("1712345678.1234567") == .None
+    assert normalize_slack_ts(".123456") == .None
+    assert normalize_slack_ts("1712345678.") == .None
+    assert normalize_slack_ts("1712345678.123456.1") == .None
+    assert normalize_slack_ts("p171234567812345") == .None
+    assert normalize_slack_ts("p17123456781234567") == .None
+    assert normalize_slack_ts("p171234567812345a") == .None
+    assert normalize_slack_ts("171234567812345") == .None
+    assert normalize_slack_ts("17123456781234567") == .None
+    assert normalize_slack_ts("-1712345678.123456") == .None
+}

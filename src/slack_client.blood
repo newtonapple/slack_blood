@@ -1,0 +1,1392 @@
+namespace slack_blood
+
+pub const SLACK_MAX_CONCURRENT_REQUESTS: u64 = 2u64
+pub const SLACK_MIN_REQUEST_INTERVAL_MS: u64 = 200u64
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const BASE_MULTIPART_BOUNDARY: str = "----SlackBloodFormBoundary7MA4YWxkTrZu0gW"
+
+// ============================================================================
+// 1. Shared Rate Limiter (Concurrency Cap + Start-to-Start Pacing)
+// ============================================================================
+
+/// Shared process-level rate limiter enforcing a bounded number of concurrent
+/// Slack HTTP requests (`Semaphore`) plus a minimum start-to-start interval
+/// (`ratelimit.Limiter`) driven by `std.sys.Clock`.
+///
+/// Use `SlackRateLimiter.share(lim)` to obtain additional ref-counted handles
+/// for concurrent tasks, and close every handle with `SlackRateLimiter.close(move lim)`.
+pub struct SlackRateLimiter {
+    priv sem: std.sync.Shared<std.sync.Semaphore>,
+    priv pacing: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>,
+    pub max_concurrent: u64,
+    pub min_interval_ms: u64,
+}
+
+pub fn SlackRateLimiter.new(max_concurrent: u64, min_interval_ms: u64) -> SlackRateLimiter {
+    let cap: u64 = if max_concurrent == 0u64 { 1u64 } else { max_concurrent }
+    let rate: ratelimit.Rate = if min_interval_ms == 0u64 {
+        ratelimit.Rate.unlimited()
+    } else {
+        let interval_ns: u64 = std.u64.saturating_mul(min_interval_ms, NS_PER_MS)
+        try {
+            ratelimit.Rate.every(interval_ns)?
+        } catch {
+            ratelimit.Error.InvalidConfig | ratelimit.Error.KeyLimitReached => ratelimit.Rate.unlimited(),
+        }
+    }
+    let cfg = ratelimit.Config { rate, burst: 1u64 }
+    SlackRateLimiter {
+        sem: std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(cap)),
+        pacing: std.sync.Shared.new_mutex<ratelimit.Limiter>(ratelimit.Limiter.new(cfg)),
+        max_concurrent: cap,
+        min_interval_ms,
+    }
+}
+
+pub fn SlackRateLimiter.default() -> SlackRateLimiter {
+    SlackRateLimiter.new(SLACK_MAX_CONCURRENT_REQUESTS, SLACK_MIN_REQUEST_INTERVAL_MS)
+}
+
+pub fn SlackRateLimiter.unthrottled() -> SlackRateLimiter {
+    SlackRateLimiter.new(SLACK_MAX_CONCURRENT_REQUESTS, 0u64)
+}
+
+pub fn SlackRateLimiter.share(lim: SlackRateLimiter) -> SlackRateLimiter {
+    SlackRateLimiter {
+        sem: std.sync.Shared.share<std.sync.Semaphore>(lim.sem),
+        pacing: std.sync.Shared.share<std.sync.Mutex<ratelimit.Limiter>>(lim.pacing),
+        max_concurrent: lim.max_concurrent,
+        min_interval_ms: lim.min_interval_ms,
+    }
+}
+
+pub fn SlackRateLimiter.close(move lim: SlackRateLimiter) {
+    let SlackRateLimiter { sem, pacing, max_concurrent: _, min_interval_ms: _ } = move lim
+    std.sync.Shared.release<std.sync.Semaphore>(move sem)
+    std.sync.Shared.release_mutex<ratelimit.Limiter>(move pacing)
+}
+
+priv fn sem_acquire(sem: std.sync.Shared<std.sync.Semaphore>) {
+    std.sync.Shared.with<std.sync.Semaphore, ()>(sem) { s => s.acquire(1u64) }
+}
+
+priv fn sem_release(sem: std.sync.Shared<std.sync.Semaphore>) {
+    std.sync.Shared.with<std.sync.Semaphore, ()>(sem) { s => s.release(1u64) }
+}
+
+priv fn wait_for_pacing_slot(
+    pacing: std.sync.Shared<std.sync.Mutex<ratelimit.Limiter>>,
+) needs { std.sys.Clock } {
+    loop {
+        let now_ns: u64 = std.sys.Clock.now()
+        let dec: ratelimit.Decision = std.sync.Shared.with_mutex<ratelimit.Limiter, ratelimit.Decision>(
+            pacing,
+            |mut l: ratelimit.Limiter| -> ratelimit.Decision {
+                l.check(now_ns)
+            },
+        )
+        match dec {
+            .Allowed => break,
+            .Denied { retry_after_ns } => {
+                if retry_after_ns > 0u64 {
+                    std.sys.Clock.sleep(std.time.nanos(retry_after_ns))
+                }
+            }
+            .ExceedsBurst => break,
+        }
+    }
+}
+
+/// Returns the number of currently available concurrency permits.
+pub fn SlackRateLimiter.available_permits(lim: SlackRateLimiter) -> u64 {
+    std.sync.Shared.with<std.sync.Semaphore, u64>(lim.sem) { s => s.available_permits() }
+}
+
+/// Runs `body` under the rate limiter's concurrency permit and start-to-start
+/// pacing slot. Uses `@inline` + `acquire`/`defer release` (instead of nesting
+/// a polymorphic `fails E` callback inside `Semaphore.with_permit`, which Blood's
+/// `block_expand` forbids) so permits are always released on normal return or failure.
+@inline
+pub fn SlackRateLimiter.run<R: ?Discard>(
+    lim: SlackRateLimiter,
+    body: || -> R from { body } fails E,
+) -> R needs { std.sys.Clock } fails E {
+    sem_acquire(lim.sem)
+    defer sem_release(lim.sem)
+    if lim.min_interval_ms > 0u64 {
+        wait_for_pacing_slot(lim.pacing)
+    }
+    body()?
+}
+
+// ============================================================================
+// 2. Retry Policy & Idempotency Split
+// ============================================================================
+
+/// Exact 27 upstream read-only Slack API methods that are safe to retry on
+/// HTTP 5xx and transient transport/network errors.
+pub fn is_read_method(method: str) -> bool {
+    match method {
+        "auth.test"
+        | "canvases.sections.lookup"
+        | "chat.getPermalink"
+        | "chat.scheduledMessages.list"
+        | "client.counts"
+        | "conversations.history"
+        | "conversations.info"
+        | "conversations.list"
+        | "conversations.members"
+        | "conversations.replies"
+        | "drafts.list"
+        | "emoji.list"
+        | "files.info"
+        | "files.list"
+        | "messages.list"
+        | "saved.list"
+        | "search.messages"
+        | "search.modules"
+        | "stars.list"
+        | "subscriptions.thread.getView"
+        | "team.info"
+        | "team.profile.get"
+        | "usergroups.list"
+        | "usergroups.users.list"
+        | "users.info"
+        | "users.list"
+        | "users.lookupByEmail" => true,
+        _ => false,
+    }
+}
+
+priv fn is_ascii_digits(s: view str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a Slack HTTP `Retry-After` header containing positive integer seconds
+/// (`> 0`) into milliseconds. Rejects `0`, negative values, floats, HTTP-dates,
+/// empty strings, and overflowing values.
+pub fn parse_retry_after_ms(header: str) -> Option<u64> {
+    let trimmed = header.trim()
+    if !is_ascii_digits(trimmed) {
+        return .None
+    }
+    let secs: u64 = try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => { return .None }
+    }
+    if secs == 0u64 {
+        return .None
+    }
+    try {
+        .Some(std.u64.checked_mul(secs, 1_000u64)?)
+    } catch {
+        std.Overflow { .. } => .None,
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct RetryConfig {
+    pub max_retries: u64 = 3u64,
+    pub base_delay_ms: u64 = 1_000u64,
+    pub max_wait_ms: u64 = 60_000u64,
+    pub max_total_wait_ms: u64 = 120_000u64,
+    pub seed: u64 = 1u64,
+}
+
+priv fn build_retry_schedule(cfg: RetryConfig) -> schedule.Schedule {
+    if cfg.max_retries == 0u64 {
+        return schedule.never()
+    }
+    let base_ns: u64 = std.u64.saturating_mul(cfg.base_delay_ms, NS_PER_MS)
+    let max_wait_ns: u64 = std.u64.saturating_mul(cfg.max_wait_ms, NS_PER_MS)
+    let max_total_ns: u64 = std.u64.saturating_mul(cfg.max_total_wait_ms, NS_PER_MS)
+    try {
+        schedule.exponential(base_ns)
+            .jittered(schedule.Jitter.Range { min_bps: 5000u16, max_bps: 10000u16 })?
+            .with_recurs(cfg.max_retries)?
+            .capped(max_wait_ns)?
+            .max_elapsed(max_total_ns)?
+    } catch {
+        schedule.Error { .. } => schedule.never(),
+    }
+}
+
+/// Transport retryability split:
+/// - Slack `ok: false` API errors are NEVER retried.
+/// - HTTP `429` is retried for ALL methods (reads and writes).
+/// - HTTP `>= 500` and transient transport/network errors are retried ONLY for `is_read_method`.
+/// - HTTP `3xx`, `400`, `401`, `403`, `404`, and other `4xx` are NEVER retried.
+pub fn should_retry_error(method: str, err: SlackError) -> bool {
+    if err.slack_error is .Some(_) {
+        return false
+    }
+    if err.http_status == .Some(429u16) {
+        return true
+    }
+    if !is_read_method(method) {
+        return false
+    }
+    if err.network_error {
+        return true
+    }
+    match err.http_status {
+        .Some(st) => st >= 500u16,
+        .None => false,
+    }
+}
+
+// ============================================================================
+// 3. Unified Dual-Auth SlackClient
+// ============================================================================
+
+pub enum SlackParam {
+    Text {
+        name: str,
+        value: str,
+    },
+    File {
+        name: str,
+        filename: str,
+        content_type: str,
+        data: Vec<u8>,
+    },
+}
+
+pub struct SlackClient {
+    priv creds: WorkspaceCredentials,
+    pub workspace_name: str,
+    pub retry: RetryConfig,
+    priv browser_origin: Option<str>,
+    priv browser_ua: str,
+}
+
+pub fn SlackClient.new(
+    creds: WorkspaceCredentials,
+    workspace_name: str,
+    retry: RetryConfig = RetryConfig {},
+) -> SlackClient fails { SlackError } {
+    match creds {
+        .Standard { token, token_type } => {
+            let raw_tok: view str = token.expose()
+            if raw_tok.trim().is_empty() {
+                fail SlackError.invalid_input("Slack token must not be empty")
+            }
+            SlackClient {
+                creds: WorkspaceCredentials.Standard {
+                    token: std.Redacted.new<str>(raw_tok.to_owned()),
+                    token_type,
+                },
+                workspace_name: workspace_name.clone(),
+                retry,
+                browser_origin: .None,
+                browser_ua: "",
+            }
+        }
+        .Browser { workspace_url, xoxc, xoxd, dbd, dbd_scope, user_agent } => {
+            let .Some(origin) = slack_workspace_origin(workspace_url) else {
+                let label = if workspace_name.is_empty() { "workspace" } else { workspace_name }
+                fail SlackError.invalid_input(
+                    "Invalid Slack workspace URL for '${label}'; expected https://<workspace>.slack.com",
+                )
+            }
+            let raw_xoxc: view str = xoxc.expose()
+            if raw_xoxc.trim().is_empty() {
+                fail SlackError.invalid_input("Slack browser xoxc token must not be empty")
+            }
+            let raw_xoxd: view str = xoxd.expose()
+            if raw_xoxd.trim().is_empty() {
+                fail SlackError.invalid_input("Slack browser xoxd cookie must not be empty")
+            }
+            let owned_dbd: Option<std.Redacted<str>> = match dbd {
+                .Some(r) => {
+                    let raw_dbd: view str = r.expose()
+                    if !is_dbd_cookie_value(raw_dbd) {
+                        fail SlackError.invalid_input("Invalid Slack dbd cookie value")
+                    }
+                    .Some(std.Redacted.new<str>(raw_dbd.to_owned()))
+                }
+                .None => .None,
+            }
+            let ua: str = browser_user_agent(user_agent)
+            SlackClient {
+                creds: WorkspaceCredentials.Browser {
+                    workspace_url: origin.clone(),
+                    xoxc: std.Redacted.new<str>(raw_xoxc.to_owned()),
+                    xoxd: std.Redacted.new<str>(raw_xoxd.to_owned()),
+                    dbd: move owned_dbd,
+                    dbd_scope,
+                    user_agent: .Some(ua.clone()),
+                },
+                workspace_name: workspace_name.clone(),
+                retry,
+                browser_origin: .Some(origin),
+                browser_ua: ua,
+            }
+        }
+    }
+}
+
+pub fn SlackClient.auth_type(c: SlackClient) -> AuthType {
+    c.creds.auth_type()
+}
+
+pub fn SlackClient.origin(c: SlackClient) -> Option<str> {
+    c.browser_origin.clone()
+}
+
+priv fn validate_method_name(method: str) fails { SlackError } {
+    let n: u64 = method.len()
+    if n == 0u64 {
+        fail SlackError.invalid_input("Slack API method name must not be empty")
+    }
+    for i in 0u64..n {
+        let b: u8 = method.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 46u8
+            || b == 95u8
+            || b == 45u8
+        if !ok {
+            fail SlackError.invalid_input("Invalid Slack API method name")
+        }
+    }
+}
+
+priv fn has_file_param(params: Vec<SlackParam>) -> bool {
+    for i in 0u64..params.len() {
+        if params[i] is .File { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bytes_contain(haystack: [u8], needle: [u8]) -> bool {
+    let hlen: u64 = haystack.len()
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let last: u64 = hlen - nlen
+    for i in 0u64..=last {
+        let matched: bool = for j in 0u64..nlen {
+            if haystack[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn boundary_collides(boundary: str, token_opt: Option<view str>, params: Vec<SlackParam>) -> bool {
+    let needle: [u8] = boundary
+    if token_opt is .Some(tok) {
+        let tok_bytes: [u8] = tok
+        if bytes_contain(tok_bytes, needle) {
+            return true
+        }
+    }
+    for i in 0u64..params.len() {
+        match params[i] {
+            .Text { name, value } => {
+                if name.contains(boundary) || value.contains(boundary) {
+                    return true
+                }
+            }
+            .File { name, filename, content_type, data } => {
+                if name.contains(boundary) || filename.contains(boundary) || content_type.contains(boundary) {
+                    return true
+                }
+                if bytes_contain(data.view_of(), needle) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn choose_boundary(token_opt: Option<view str>, params: Vec<SlackParam>) -> str {
+    let candidate: str = BASE_MULTIPART_BOUNDARY
+    let suffix: u64 = 0u64
+    while boundary_collides(candidate, token_opt, params) {
+        suffix += 1u64
+        candidate = "${BASE_MULTIPART_BOUNDARY}${suffix}"
+    }
+    candidate
+}
+
+priv fn invalid_header_error() -> SlackError {
+    SlackError.invalid_input("Invalid HTTP header for Slack API request")
+}
+
+priv fn build_multipart_body(
+    boundary: str,
+    first_token: Option<view str>,
+    params: Vec<SlackParam>,
+) -> (str, Vec<u8>) {
+    let builder = MultipartBuilder.new(boundary)
+    if first_token is .Some(tok) {
+        builder.field("token", tok)
+    }
+    for i in 0u64..params.len() {
+        match params[i] {
+            .Text { name, value } => {
+                builder.field(name, value)
+            }
+            .File { name, filename, content_type, data } => {
+                builder.file(name, filename, content_type, data.view_of())
+            }
+        }
+    }
+    MultipartBuilder.finish(move builder)
+}
+
+priv fn build_urlencoded_body(first_token: Option<view str>, params: Vec<SlackParam>) -> str {
+    let fields: Vec<(str, str)> = []
+    if first_token is .Some(tok) {
+        fields.push(("token", tok.to_owned()))
+    }
+    for i in 0u64..params.len() {
+        match params[i] {
+            .Text { name, value } => {
+                fields.push((name.clone(), value.clone()))
+            }
+            .File { .. } => {}
+        }
+    }
+    encode_form_urlencoded(fields.view_of())
+}
+
+priv fn build_browser_cookie_header(xoxd: view str, dbd: Option<std.Redacted<str>>) -> str {
+    let cookie: str = "d="
+    std.url.encode_component(mut cookie, xoxd)
+    match dbd {
+        .Some(r) => {
+            cookie.push("; dbd=")
+            cookie.push(r.expose())
+        }
+        .None => {}
+    }
+    cookie
+}
+
+priv fn build_request(c: SlackClient, method: str, params: Vec<SlackParam>) -> http.ClientRequest fails { SlackError } {
+    let multipart: bool = has_file_param(params)
+    match c.creds {
+        .Standard { token, token_type: _ } => {
+            let url: str = "https://slack.com/api/${method}"
+            let req = try {
+                http.ClientRequest.post(url).with_bearer(token.expose())?
+            } catch {
+                http.InvalidHeader.EmptyName
+                | http.InvalidHeader.BadNameByte { .. }
+                | http.InvalidHeader.BadValueByte { .. }
+                | http.InvalidHeader.EmptyBearerToken => { fail invalid_header_error() }
+            }
+            if multipart {
+                let boundary = choose_boundary(.None, params)
+                let (ct, raw) = build_multipart_body(boundary, .None, params)
+                let req2 = try {
+                    req.with_header("Content-Type", ct)?
+                } catch {
+                    http.InvalidHeader.EmptyName
+                    | http.InvalidHeader.BadNameByte { .. }
+                    | http.InvalidHeader.BadValueByte { .. }
+                    | http.InvalidHeader.EmptyBearerToken => { fail invalid_header_error() }
+                }
+                req2.with_bytes_body(move raw)
+            } else {
+                let encoded = build_urlencoded_body(.None, params)
+                let req2 = try {
+                    req.with_header("Content-Type", "application/x-www-form-urlencoded")?
+                } catch {
+                    http.InvalidHeader.EmptyName
+                    | http.InvalidHeader.BadNameByte { .. }
+                    | http.InvalidHeader.BadValueByte { .. }
+                    | http.InvalidHeader.EmptyBearerToken => { fail invalid_header_error() }
+                }
+                req2.with_text_body(encoded)
+            }
+        }
+        .Browser { workspace_url: _, xoxc, xoxd, dbd, dbd_scope: _, user_agent: _ } => {
+            let .Some(origin) = c.browser_origin else {
+                fail SlackError.invalid_input("Missing validated Slack workspace origin")
+            }
+            let url: str = "${origin}/api/${method}"
+            let cookie: str = build_browser_cookie_header(xoxd.expose(), dbd)
+            let req = try {
+                http.ClientRequest.post(url)
+                    .with_header("Cookie", cookie)?
+                    .with_header("Origin", "https://app.slack.com")?
+                    .with_header("User-Agent", c.browser_ua)?
+            } catch {
+                http.InvalidHeader.EmptyName
+                | http.InvalidHeader.BadNameByte { .. }
+                | http.InvalidHeader.BadValueByte { .. }
+                | http.InvalidHeader.EmptyBearerToken => { fail invalid_header_error() }
+            }
+            if multipart {
+                let boundary = choose_boundary(.Some(xoxc.expose()), params)
+                let (ct, raw) = build_multipart_body(boundary, .Some(xoxc.expose()), params)
+                let req2 = try {
+                    req.with_header("Content-Type", ct)?
+                } catch {
+                    http.InvalidHeader.EmptyName
+                    | http.InvalidHeader.BadNameByte { .. }
+                    | http.InvalidHeader.BadValueByte { .. }
+                    | http.InvalidHeader.EmptyBearerToken => { fail invalid_header_error() }
+                }
+                req2.with_bytes_body(move raw)
+            } else {
+                let encoded = build_urlencoded_body(.Some(xoxc.expose()), params)
+                let req2 = try {
+                    req.with_header("Content-Type", "application/x-www-form-urlencoded")?
+                } catch {
+                    http.InvalidHeader.EmptyName
+                    | http.InvalidHeader.BadNameByte { .. }
+                    | http.InvalidHeader.BadValueByte { .. }
+                    | http.InvalidHeader.EmptyBearerToken => { fail invalid_header_error() }
+                }
+                req2.with_text_body(encoded)
+            }
+        }
+    }
+}
+
+priv fn classify_client_error(err: http.ClientError) -> SlackError {
+    match err {
+        .Request { method: _, url: _, kind } => {
+            match kind {
+                .Connect { detail } => SlackError {
+                    code: .Network,
+                    message: redact_text("Slack network error (connect): ${detail}"),
+                    retryable: true,
+                    network_error: true,
+                },
+                .Dns { host: _, detail } => SlackError {
+                    code: .Network,
+                    message: redact_text("Slack network error (dns): ${detail}"),
+                    retryable: true,
+                    network_error: true,
+                },
+                .Tls { kind: _, detail } => SlackError {
+                    code: .Network,
+                    message: redact_text("Slack network error (tls): ${detail}"),
+                    retryable: true,
+                    network_error: true,
+                },
+                .Timeout { phase: _ } => SlackError {
+                    code: .Network,
+                    message: "Slack network error: request timed out",
+                    retryable: true,
+                    network_error: true,
+                },
+                .Transport { detail } => SlackError {
+                    code: .Network,
+                    message: redact_text("Slack network error: ${detail}"),
+                    retryable: true,
+                    network_error: true,
+                },
+                .BodyRead { detail } => SlackError {
+                    code: .Network,
+                    message: redact_text("Slack network error (body read): ${detail}"),
+                    retryable: true,
+                    network_error: true,
+                },
+                .Cancelled => SlackError {
+                    code: .Network,
+                    message: "Slack request cancelled",
+                    retryable: false,
+                    network_error: false,
+                },
+                .BadRedirect { detail } => SlackError {
+                    code: .Unknown,
+                    message: redact_text("Slack API error: refused redirect (${detail})"),
+                    hint: .Some("Redirects are disabled to prevent leaking Slack credentials."),
+                    retryable: false,
+                    network_error: false,
+                },
+                .TooManyRedirects { max: _ } => SlackError {
+                    code: .Unknown,
+                    message: "Slack API error: refused redirect with session credentials",
+                    hint: .Some("Redirects are disabled to prevent leaking Slack credentials."),
+                    retryable: false,
+                    network_error: false,
+                },
+                .Downgrade { target: _ } | .Insecure | .PrivateAddress { .. } => SlackError {
+                    code: .InvalidInput,
+                    message: "Slack API request refused due to insecure or non-public target",
+                    retryable: false,
+                    network_error: false,
+                },
+                .InvalidUrl { detail } => SlackError {
+                    code: .InvalidInput,
+                    message: redact_text("Invalid Slack request URL: ${detail}"),
+                    retryable: false,
+                    network_error: false,
+                },
+                .InvalidHeader { err: _ } => invalid_header_error(),
+            }
+        }
+        .Response { method: _, url: _, status, headers: _, body: _, kind } => {
+            let msg: str = match kind {
+                .Status => "Slack API error: HTTP ${status}",
+                .BodyTooLarge { seen: _, max } => "Slack API response exceeded max size (${max} bytes)",
+                .Decode { detail } => redact_text("Slack API response decode error: ${detail}"),
+                .Malformed { detail } => redact_text("Slack API malformed response: ${detail}"),
+            }
+            SlackError {
+                code: .Unknown,
+                message: msg,
+                retryable: false,
+                http_status: .Some(status),
+                network_error: false,
+            }
+        }
+    }
+}
+
+priv fn parse_response(c: SlackClient, resp: http.ClientResponse) -> std.json.Value fails { SlackError } {
+    let status: u16 = resp.status
+    // Explicitly reject 3xx redirects — never follow and never retry.
+    if status >= 300u16 && status < 400u16 {
+        fail SlackError {
+            code: .Unknown,
+            message: "Slack API error: refused to follow a redirect (HTTP ${status}) with session credentials",
+            hint: .Some("Redirects are disabled to prevent leaking Slack credentials."),
+            retryable: false,
+            http_status: .Some(status),
+            session_rejected: false,
+            network_error: false,
+        }
+    }
+    if status == 401u16 || status == 403u16 {
+        let auth_type = c.auth_type()
+        let cmd = relogin_command(auth_type, c.browser_origin, c.workspace_name)
+        match auth_type {
+            .Browser => fail SlackError {
+                code: .AuthFailed,
+                message: "Slack API error: browser session rejected (HTTP ${status})",
+                hint: .Some(redact_text("Re-authenticate with: ${cmd}")),
+                retryable: false,
+                http_status: .Some(status),
+                session_rejected: true,
+                network_error: false,
+            },
+            .Standard => fail SlackError {
+                code: .AuthFailed,
+                message: "Slack API error: authentication rejected (HTTP ${status})",
+                hint: .Some(redact_text("Re-authenticate with: ${cmd}")),
+                retryable: false,
+                http_status: .Some(status),
+                session_rejected: false,
+                network_error: false,
+            },
+        }
+    }
+    if status == 429u16 {
+        let retry_after_ms: Option<u64> = match resp.header("retry-after") {
+            .Some(raw) => parse_retry_after_ms(raw),
+            .None => .None,
+        }
+        fail SlackError {
+            code: .RateLimited,
+            message: "Slack API error: rate limited (HTTP 429)",
+            hint: .Some("Wait briefly and retry the command."),
+            retryable: true,
+            http_status: .Some(429u16),
+            retry_after_ms,
+            session_rejected: false,
+            network_error: false,
+        }
+    }
+    if status >= 500u16 {
+        fail SlackError {
+            code: .Network,
+            message: "Slack API error: HTTP ${status}",
+            retryable: true,
+            http_status: .Some(status),
+            session_rejected: false,
+            network_error: false,
+        }
+    }
+    if status < 200u16 || status >= 300u16 {
+        fail SlackError {
+            code: .Unknown,
+            message: "Slack API error: HTTP ${status}",
+            retryable: false,
+            http_status: .Some(status),
+            session_rejected: false,
+            network_error: false,
+        }
+    }
+
+    let body: str = try {
+        resp.text()?
+    } catch {
+        http.ClientError.Request { method, url, kind } => {
+            fail classify_client_error(http.ClientError.Request { method, url, kind })
+        }
+        http.ClientError.Response { method, url, status: st, headers, body: b, kind } => {
+            fail classify_client_error(http.ClientError.Response {
+                method,
+                url,
+                status: st,
+                headers,
+                body: b,
+                kind,
+            })
+        }
+    }
+    let parsed: std.json.Value = try {
+        std.json.decode<std.json.Value>(body)?
+    } catch {
+        std.json.Bad { .. } => {
+            fail SlackError {
+                code: .Unknown,
+                message: "Slack API error: invalid JSON response (HTTP ${status})",
+                retryable: false,
+                http_status: .Some(status),
+                session_rejected: false,
+                network_error: false,
+            }
+        }
+    }
+
+    match parsed.get_view("ok") {
+        .Some(std.json.Value.Bool { value: true }) => parsed,
+        .Some(_) | .None => {
+            let slack_err: str = match parsed.get_view("error") {
+                .Some(v) => v.as_str() ?? "unknown_error",
+                .None => "unknown_error",
+            }
+            fail classify_slack_api_error(slack_err, c.auth_type(), c.browser_origin, c.workspace_name)
+        }
+    }
+}
+
+priv fn execute_once(
+    c: SlackClient,
+    method: str,
+    params: Vec<SlackParam>,
+) -> std.json.Value needs { http.Client } fails { SlackError } {
+    let req = build_request(c, method, params)?
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { method: m, url, kind } => {
+            fail classify_client_error(http.ClientError.Request { method: m, url, kind })
+        }
+        http.ClientError.Response { method: m, url, status, headers, body, kind } => {
+            fail classify_client_error(http.ClientError.Response {
+                method: m,
+                url,
+                status,
+                headers,
+                body,
+                kind,
+            })
+        }
+    }
+    parse_response(c, resp)?
+}
+
+/// Sends a Slack Web API request through the shared `SlackRateLimiter` with
+/// dual-auth wire encoding, redirect refusal, and retry backoff running
+/// OUTSIDE the rate limiter slot.
+pub fn SlackClient.request_with_limiter(
+    c: SlackClient,
+    lim: SlackRateLimiter,
+    method: str,
+    params: Vec<SlackParam>,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    validate_method_name(method)?
+    let sched = build_retry_schedule(c.retry)
+    let driver = schedule.Driver.new_at(move sched, std.sys.Clock.now())
+    let rng = std.rand.seeded(c.retry.seed)
+
+    loop {
+        let outcome = try {
+            SlackRateLimiter.run<std.json.Value>(lim) {
+                execute_once(c, method, params)?
+            }
+        }
+        match outcome {
+            .Ok(val) => break val,
+            .Err(err) => {
+                if !should_retry_error(method, err) {
+                    fail err
+                }
+                let hint_ns: Option<u64> = if err.http_status == .Some(429u16) {
+                    match err.retry_after_ms {
+                        .Some(ms) => if ms > 0u64 {
+                            .Some(std.u64.saturating_mul(ms, NS_PER_MS))
+                        } else {
+                            .None
+                        },
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+                let now_ns: u64 = std.sys.Clock.now()
+                let entropy: u64 = rng.next()
+                match driver.step(now_ns, entropy, hint_ns) {
+                    .Continue { delay_ns, .. } => {
+                        if delay_ns > 0u64 {
+                            std.sys.Clock.sleep(std.time.nanos(delay_ns))
+                        }
+                    }
+                    .Done => fail err,
+                }
+            }
+        }
+    }
+}
+
+/// Convenience wrapper that constructs a local default `SlackRateLimiter` for a
+/// single request and closes it before returning.
+pub fn SlackClient.request(
+    c: SlackClient,
+    method: str,
+    params: Vec<SlackParam>,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let lim = SlackRateLimiter.default()
+    defer SlackRateLimiter.close(move lim)
+    SlackClient.request_with_limiter(c, lim, method, params)?
+}
+
+// ============================================================================
+// 4. Phase 1 High-Level API Methods & Timestamp Helpers
+// ============================================================================
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AuthTestResult {
+    pub team_id: str,
+    pub team: str,
+    pub user: str,
+    pub user_id: str,
+    @std.Json(omit_empty)
+    pub bot_id: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct DeleteMessageResult {
+    pub channel_id: str,
+    pub ts: str,
+    pub deleted: bool,
+    pub already_deleted: bool,
+}
+
+@derive(std.Json)
+priv struct MessagesListEntry {
+    channel: str,
+    timestamps: Vec<str>,
+}
+
+priv fn json_field_str(obj: view std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn first_message_from_response(resp: std.json.Value) -> Option<std.json.Value> {
+    let .Some(msgs) = resp.get_view("messages") else {
+        return .None
+    }
+    match msgs.at_view(0u64) {
+        .Some(msg) => .Some(msg.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn SlackClient.auth_test(
+    c: SlackClient,
+    lim: SlackRateLimiter,
+) -> AuthTestResult needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let resp = c.request_with_limiter(lim, "auth.test", [])?
+    let team_id: str = json_field_str(resp, "team_id") ?? ""
+    let team: str = json_field_str(resp, "team") ?? ""
+    let user: str = json_field_str(resp, "user") ?? ""
+    let user_id: str = json_field_str(resp, "user_id") ?? ""
+    let bot_id: Option<str> = match json_field_str(resp, "bot_id") {
+        .Some(b) => if b.is_empty() { .None } else { .Some(b) },
+        .None => .None,
+    }
+    AuthTestResult { team_id, team, user, user_id, bot_id }
+}
+
+pub fn SlackClient.conversations_list(
+    c: SlackClient,
+    lim: SlackRateLimiter,
+    types: str,
+    limit: u64,
+    exclude_archived: bool,
+    cursor: Option<str>,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let params: Vec<SlackParam> = []
+    if !types.is_empty() {
+        params.push(SlackParam.Text { name: "types", value: types.clone() })
+    }
+    params.push(SlackParam.Text { name: "limit", value: "${limit}" })
+    params.push(SlackParam.Text {
+        name: "exclude_archived",
+        value: if exclude_archived { "true" } else { "false" },
+    })
+    if cursor is .Some(cur) && !cur.is_empty() {
+        params.push(SlackParam.Text { name: "cursor", value: cur.clone() })
+    }
+    c.request_with_limiter(lim, "conversations.list", params)?
+}
+
+pub fn SlackClient.conversations_history(
+    c: SlackClient,
+    lim: SlackRateLimiter,
+    channel: str,
+    limit: u64,
+    oldest: Option<str>,
+    latest: Option<str>,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "channel", value: channel.clone() },
+        SlackParam.Text { name: "limit", value: "${limit}" },
+    ]
+    if oldest is .Some(v) && !v.is_empty() {
+        params.push(SlackParam.Text { name: "oldest", value: v.clone() })
+    }
+    if latest is .Some(v) && !v.is_empty() {
+        params.push(SlackParam.Text { name: "latest", value: v.clone() })
+    }
+    c.request_with_limiter(lim, "conversations.history", params)?
+}
+
+priv fn build_replies_params(
+    channel: str,
+    ts: str,
+    limit: u64,
+    oldest: Option<str>,
+    latest: Option<str>,
+) -> Vec<SlackParam> {
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "channel", value: channel.clone() },
+        SlackParam.Text { name: "ts", value: ts.clone() },
+        SlackParam.Text { name: "limit", value: "${limit}" },
+    ]
+    if oldest is .Some(v) && !v.is_empty() {
+        params.push(SlackParam.Text { name: "oldest", value: v.clone() })
+    }
+    if latest is .Some(v) && !v.is_empty() {
+        params.push(SlackParam.Text { name: "latest", value: v.clone() })
+    }
+    params
+}
+
+/// Fetches replies in a thread. If `thread_ts` points to a reply rather than the
+/// thread parent (the first returned message has `ts == thread_ts` and a
+/// different `thread_ts`), automatically re-fetches using the parent `thread_ts`.
+pub fn SlackClient.conversations_replies(
+    c: SlackClient,
+    lim: SlackRateLimiter,
+    channel: str,
+    thread_ts: str,
+    limit: u64,
+    oldest: Option<str>,
+    latest: Option<str>,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let params = build_replies_params(channel, thread_ts, limit, oldest, latest)
+    let first_resp = c.request_with_limiter(lim, "conversations.replies", params)?
+    let parent_ts: Option<str> = match first_resp.get_view("messages") {
+        .Some(msgs) => match msgs.at_view(0u64) {
+            .Some(first_msg) => {
+                let msg_ts = json_field_str(first_msg, "ts")
+                let msg_parent = json_field_str(first_msg, "thread_ts")
+                match (msg_ts, msg_parent) {
+                    (.Some(mts), .Some(pts)) => {
+                        if mts == thread_ts && !pts.is_empty() && pts != thread_ts {
+                            .Some(pts)
+                        } else {
+                            .None
+                        }
+                    }
+                    (.Some(_), .None) | (.None, .Some(_)) | (.None, .None) => .None,
+                }
+            }
+            .None => .None,
+        },
+        .None => .None,
+    }
+    match parent_ts {
+        .Some(pts) => {
+            let parent_params = build_replies_params(channel, pts, limit, oldest, latest)
+            c.request_with_limiter(lim, "conversations.replies", parent_params)?
+        }
+        .None => first_resp,
+    }
+}
+
+priv fn fetch_message_history(
+    c: SlackClient,
+    lim: SlackRateLimiter,
+    channel: str,
+    ts: str,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "channel", value: channel.clone() },
+        SlackParam.Text { name: "latest", value: ts.clone() },
+        SlackParam.Text { name: "oldest", value: ts.clone() },
+        SlackParam.Text { name: "inclusive", value: "true" },
+        SlackParam.Text { name: "limit", value: "1" },
+    ]
+    let resp = c.request_with_limiter(lim, "conversations.history", params)?
+    match first_message_from_response(resp) {
+        .Some(msg) => msg,
+        .None => fail SlackError.not_found("Message not found"),
+    }
+}
+
+/// Fetches a single message by `(channel, ts)`.
+/// - Browser auth uses `messages.list` (resolving both top-level and reply
+///   messages), falling back to `conversations.history` on `team_is_restricted`.
+/// - Standard auth uses `conversations.history` directly.
+pub fn SlackClient.fetch_message(
+    c: SlackClient,
+    lim: SlackRateLimiter,
+    channel: str,
+    ts: str,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    match c.auth_type() {
+        .Browser => {
+            let payload: Vec<MessagesListEntry> = [
+                MessagesListEntry {
+                    channel: channel.clone(),
+                    timestamps: [ts.clone()],
+                },
+            ]
+            let encoded_ids: str = std.json.encode<Vec<MessagesListEntry>>(payload)
+            let params: Vec<SlackParam> = [
+                SlackParam.Text { name: "message_ids", value: encoded_ids },
+            ]
+            let outcome = try c.request_with_limiter(lim, "messages.list", params)
+            match outcome {
+                .Ok(resp) => match first_message_from_response(resp) {
+                    .Some(msg) => msg,
+                    .None => fail SlackError.not_found("Message not found"),
+                },
+                .Err(err) => {
+                    if err.slack_error == .Some("team_is_restricted") {
+                        fetch_message_history(c, lim, channel, ts)?
+                    } else {
+                        fail err
+                    }
+                }
+            }
+        }
+        .Standard => fetch_message_history(c, lim, channel, ts)?,
+    }
+}
+
+pub fn SlackClient.users_info(
+    c: SlackClient,
+    lim: SlackRateLimiter,
+    user_id: str,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "user", value: user_id.clone() },
+    ]
+    c.request_with_limiter(lim, "users.info", params)?
+}
+
+pub fn SlackClient.chat_post_message(
+    c: SlackClient,
+    lim: SlackRateLimiter,
+    channel: str,
+    text: str,
+    thread_ts: Option<str>,
+    reply_broadcast: bool,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "channel", value: channel.clone() },
+        SlackParam.Text { name: "text", value: text.clone() },
+    ]
+    if thread_ts is .Some(t) && !t.is_empty() {
+        params.push(SlackParam.Text { name: "thread_ts", value: t.clone() })
+    }
+    if reply_broadcast {
+        params.push(SlackParam.Text { name: "reply_broadcast", value: "true" })
+    }
+    c.request_with_limiter(lim, "chat.postMessage", params)?
+}
+
+/// Best-effort permalink lookup; returns `.None` on any Slack or network failure.
+pub fn SlackClient.chat_get_permalink(
+    c: SlackClient,
+    lim: SlackRateLimiter,
+    channel: str,
+    message_ts: str,
+) -> Option<str> needs { http.Client, std.sys.Clock } {
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "channel", value: channel.clone() },
+        SlackParam.Text { name: "message_ts", value: message_ts.clone() },
+    ]
+    let outcome = try c.request_with_limiter(lim, "chat.getPermalink", params)
+    match outcome {
+        .Ok(resp) => match json_field_str(resp, "permalink") {
+            .Some(link) => if link.is_empty() { .None } else { .Some(link) },
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Updates an existing message, always sending `parse=none` so `<url|label>`
+/// mrkdwn links are preserved verbatim.
+pub fn SlackClient.chat_update(
+    c: SlackClient,
+    lim: SlackRateLimiter,
+    channel: str,
+    ts: str,
+    text: str,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "channel", value: channel.clone() },
+        SlackParam.Text { name: "ts", value: ts.clone() },
+        SlackParam.Text { name: "text", value: text.clone() },
+        SlackParam.Text { name: "parse", value: "none" },
+    ]
+    c.request_with_limiter(lim, "chat.update", params)?
+}
+
+/// Deletes a message, treating Slack's `message_not_found` error as an
+/// idempotent success (`deleted: false, already_deleted: true`).
+pub fn SlackClient.chat_delete(
+    c: SlackClient,
+    lim: SlackRateLimiter,
+    channel: str,
+    ts: str,
+) -> DeleteMessageResult needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "channel", value: channel.clone() },
+        SlackParam.Text { name: "ts", value: ts.clone() },
+    ]
+    let outcome = try c.request_with_limiter(lim, "chat.delete", params)
+    match outcome {
+        .Ok(_) => DeleteMessageResult {
+            channel_id: channel.clone(),
+            ts: ts.clone(),
+            deleted: true,
+            already_deleted: false,
+        },
+        .Err(err) => {
+            if err.slack_error == .Some("message_not_found") {
+                DeleteMessageResult {
+                    channel_id: channel.clone(),
+                    ts: ts.clone(),
+                    deleted: false,
+                    already_deleted: true,
+                }
+            } else {
+                fail err
+            }
+        }
+    }
+}
+
+pub fn SlackClient.reactions_add(
+    c: SlackClient,
+    lim: SlackRateLimiter,
+    channel: str,
+    ts: str,
+    emoji: str,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "channel", value: channel.clone() },
+        SlackParam.Text { name: "timestamp", value: ts.clone() },
+        SlackParam.Text { name: "name", value: emoji.clone() },
+    ]
+    c.request_with_limiter(lim, "reactions.add", params)?
+}
+
+pub fn SlackClient.search_messages(
+    c: SlackClient,
+    lim: SlackRateLimiter,
+    query: str,
+    count: u64,
+    page: u64,
+    sort: str,
+    sort_dir: str,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "query", value: query.clone() },
+        SlackParam.Text { name: "count", value: "${count}" },
+        SlackParam.Text { name: "page", value: "${page}" },
+        SlackParam.Text { name: "sort", value: sort.clone() },
+        SlackParam.Text { name: "sort_dir", value: sort_dir.clone() },
+    ]
+    c.request_with_limiter(lim, "search.messages", params)?
+}
+
+// ============================================================================
+// 5. Slack Timestamp Comparison & Normalization
+// ============================================================================
+
+priv fn parse_ts_parts(raw: str) -> Option<(u64, str)> {
+    let s = raw.trim()
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    let dot_idx: Option<u64> = try {
+        .Some(s.find(".")?)
+    } catch {
+        NotFound => .None,
+    }
+    match dot_idx {
+        .Some(idx) => {
+            let sec_view: view str = s[0u64..idx]
+            let frac_view: view str = s[idx + 1u64..n]
+            if !is_ascii_digits(sec_view) {
+                return .None
+            }
+            if !frac_view.is_empty() && !is_ascii_digits(frac_view) {
+                return .None
+            }
+            let secs: u64 = try {
+                std.num.parse_u64(sec_view)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => { return .None }
+            }
+            .Some((secs, frac_view.to_owned()))
+        }
+        .None => {
+            if !is_ascii_digits(s) {
+                return .None
+            }
+            let secs: u64 = try {
+                std.num.parse_u64(s)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => { return .None }
+            }
+            .Some((secs, ""))
+        }
+    }
+}
+
+priv fn compare_bytes_lex(a: str, b: str) -> i32 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    let min_len: u64 = std.num.min<u64>(alen, blen)
+    for i in 0u64..min_len {
+        let ab: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ab < bb {
+            return -1i32
+        }
+        if ab > bb {
+            return 1i32
+        }
+    }
+    if alen < blen {
+        -1i32
+    } else if alen > blen {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+/// Compares two Slack timestamps numerically by `(seconds, fractional_digits)`.
+/// Returns `-1` if `a < b`, `0` if `a == b`, and `1` if `a > b`.
+pub fn compare_slack_ts(a: str, b: str) -> i32 {
+    match (parse_ts_parts(a), parse_ts_parts(b)) {
+        (.Some((sa, fa)), .Some((sb, fb))) => {
+            if sa < sb {
+                return -1i32
+            }
+            if sa > sb {
+                return 1i32
+            }
+            let max_len: u64 = std.num.max<u64>(fa.len(), fb.len())
+            for i in 0u64..max_len {
+                let da: u8 = if i < fa.len() { fa.byte(i) } else { 48u8 }
+                let db: u8 = if i < fb.len() { fb.byte(i) } else { 48u8 }
+                if da < db {
+                    return -1i32
+                }
+                if da > db {
+                    return 1i32
+                }
+            }
+            0i32
+        }
+        (.Some(_), .None) | (.None, .Some(_)) | (.None, .None) => compare_bytes_lex(a, b),
+    }
+}
+
+/// Normalizes a Slack message timestamp to canonical dotted `<secs>.<6-digit-micros>` form.
+/// Accepts:
+/// - Dotted API form: `1712345678.123456`
+/// - Permalink `p`-form: `p1712345678123456`
+/// - Bare 16-digit form: `1712345678123456`
+pub fn normalize_slack_ts(raw: str) -> Option<str> {
+    let s = raw.trim()
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    if s.contains(".") {
+        let dot_idx: u64 = try {
+            s.find(".")?
+        } catch {
+            NotFound => { return .None }
+        }
+        let sec_view: view str = s[0u64..dot_idx]
+        let micro_view: view str = s[dot_idx + 1u64..n]
+        if sec_view.is_empty() || micro_view.len() != 6u64 {
+            return .None
+        }
+        if !is_ascii_digits(sec_view) || !is_ascii_digits(micro_view) {
+            return .None
+        }
+        return .Some(s)
+    }
+    // Permalink p-form (`p` or `P` followed by 16 digits)
+    if (s.byte(0u64) == 112u8 || s.byte(0u64) == 80u8) && n == 17u64 {
+        let digits: view str = s[1u64..17u64]
+        if !is_ascii_digits(digits) {
+            return .None
+        }
+        let sec_part: view str = digits[0u64..10u64]
+        let micro_part: view str = digits[10u64..16u64]
+        return .Some("${sec_part}.${micro_part}")
+    }
+    // Bare 16-digit timestamp
+    if n == 16u64 && is_ascii_digits(s) {
+        let sec_part: view str = s[0u64..10u64]
+        let micro_part: view str = s[10u64..16u64]
+        return .Some("${sec_part}.${micro_part}")
+    }
+    .None
+}

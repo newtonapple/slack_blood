@@ -1,0 +1,384 @@
+namespace slack_blood
+
+priv fn make_meta(
+    workspace_id: str,
+    workspace_name: str,
+    auth_type: str,
+    token_type: Option<str>,
+    user_id: Option<str>,
+    profile: Option<str>,
+) -> WorkspaceMetadata {
+    WorkspaceMetadata {
+        workspace_id: workspace_id.clone(),
+        workspace_name: workspace_name.clone(),
+        profile: profile.clone(),
+        user_id: user_id.clone(),
+        auth_type: auth_type.clone(),
+        token_type: token_type.clone(),
+    }
+}
+
+test "config_dir, browser_profile_dir, and path helpers respect env overrides" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/tester")
+        assert config_dir()? == "/Users/tester/.config/slack-blood"
+        assert browser_profile_dir()? == "/Users/tester/.config/slack-blood/browser-profile"
+        assert workspaces_file_path("/cfg") == "/cfg/workspaces.json"
+        assert secrets_file_path("/cfg") == "/cfg/secrets.json"
+
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "  /custom/slack-cfg  ")
+        assert config_dir()? == "/custom/slack-cfg"
+        assert browser_profile_dir()? == "/custom/slack-cfg/browser-profile"
+
+        std.sys.Env.Test.set(BROWSER_PROFILE_ENV, "/custom/chrome-prof")
+        assert browser_profile_dir()? == "/custom/chrome-prof"
+    }
+}
+
+test "derive_storage_key handles explicit profile, collision, refresh, and suffixing" {
+    let data = empty_workspaces_file()
+    let m1 = make_meta("T111", "Acme", "standard", .Some("bot"), .Some("U1"), .None)
+
+    // Bare workspace_id when free
+    assert derive_storage_key(data, m1, .None)? == "T111"
+    data.workspaces.insert("T111", m1.clone())
+
+    // Same identity (workspace_id + auth_type + token_type + user_id) refreshes in place
+    assert derive_storage_key(data, m1, .None)? == "T111"
+
+    // Different user on same workspace allocates -2
+    let m2 = make_meta("T111", "Acme", "standard", .Some("bot"), .Some("U2"), .None)
+    assert derive_storage_key(data, m2, .None)? == "T111-2"
+    data.workspaces.insert("T111-2", m2.clone())
+
+    // Refreshing U2 refreshes T111-2 in place
+    assert derive_storage_key(data, m2, .None)? == "T111-2"
+
+    // Different auth_type on same workspace allocates -3
+    let m3 = make_meta("T111", "Acme", "browser", .None, .Some("U1"), .None)
+    assert derive_storage_key(data, m3, .None)? == "T111-3"
+    data.workspaces.insert("T111-3", m3.clone())
+
+    // Explicit profile succeeds when free or same workspace_id
+    assert derive_storage_key(data, m1, .Some("acme-bot"))? == "acme-bot"
+    data.workspaces.insert("acme-bot", m1.clone())
+    assert derive_storage_key(data, m1, .Some("acme-bot"))? == "acme-bot"
+
+    // Explicit profile collision with a different workspace_id fails InvalidInput
+    let other_ws = make_meta("T999", "Other", "standard", .Some("bot"), .Some("U9"), .None)
+    let collision: Result<str, SlackError> =
+        try { derive_storage_key(data, other_ws, .Some("acme-bot"))? }
+    assert collision is .Err(SlackError { code: .InvalidInput, .. })
+
+    // Legacy record without user_id at bare workspace_id refreshes in place
+    let legacy_data = empty_workspaces_file()
+    let legacy = make_meta("T555", "Legacy", "standard", .Some("user"), .None, .None)
+    legacy_data.workspaces.insert("T555", legacy)
+    let upgraded = make_meta("T555", "Legacy", "standard", .Some("user"), .Some("U5"), .None)
+    assert derive_storage_key(legacy_data, upgraded, .None)? == "T555"
+}
+
+test "resolve_workspace_selector resolves key, profile, workspace_id, name, and detects ambiguity" {
+    let data = empty_workspaces_file()
+    data.workspaces.insert(
+        "T100",
+        make_meta("T100", "Acme", "standard", .Some("bot"), .Some("U1"), .None),
+    )
+    data.workspaces.insert(
+        "acme-user",
+        make_meta("T100", "Acme", "browser", .None, .Some("U2"), .Some("acme-user")),
+    )
+    data.workspaces.insert(
+        "beta-key",
+        make_meta("T200", "Beta Corp", "standard", .Some("bot"), .Some("U3"), .Some("beta-prof")),
+    )
+
+    // 1. Exact map key
+    assert resolve_workspace_selector(data, "T100")? == .Some("T100")
+    assert resolve_workspace_selector(data, "beta-key")? == .Some("beta-key")
+
+    // 2. Unique profile field
+    assert resolve_workspace_selector(data, "beta-prof")? == .Some("beta-key")
+
+    // 3. Unique workspace_id
+    assert resolve_workspace_selector(data, "T200")? == .Some("beta-key")
+
+    // 4. Unique workspace_name
+    assert resolve_workspace_selector(data, "Beta Corp")? == .Some("beta-key")
+
+    // Ambiguous workspace_name ("Acme" matches both T100 and acme-user)
+    let ambig_name: Result<Option<str>, SlackError> =
+        try { resolve_workspace_selector(data, "Acme")? }
+    assert ambig_name is .Err(SlackError { code: .InvalidInput, .. })
+
+    // Ambiguous workspace_id when neither key equals the workspace_id
+    let data2 = empty_workspaces_file()
+    data2.workspaces.insert(
+        "p1",
+        make_meta("T300", "Gamma", "standard", .Some("bot"), .Some("U1"), .Some("p1")),
+    )
+    data2.workspaces.insert(
+        "p2",
+        make_meta("T300", "Gamma Two", "standard", .Some("user"), .Some("U2"), .Some("p2")),
+    )
+    let ambig_id: Result<Option<str>, SlackError> =
+        try { resolve_workspace_selector(data2, "T300")? }
+    assert ambig_id is .Err(SlackError { code: .InvalidInput, .. })
+
+    // Unknown selector returns None
+    assert resolve_workspace_selector(data, "nonexistent")? == .None
+}
+
+test "effective_selection enforces strict 4-tier precedence without fallback on bad flag or env" {
+    let data = empty_workspaces_file()
+    data.workspaces.insert(
+        "T1",
+        make_meta("T1", "Default WS", "standard", .Some("bot"), .Some("U1"), .None),
+    )
+    data.workspaces.insert(
+        "T2",
+        make_meta("T2", "Env WS", "standard", .Some("bot"), .Some("U2"), .None),
+    )
+    data.workspaces.insert(
+        "T3",
+        make_meta("T3", "Flag WS", "browser", .None, .Some("U3"), .None),
+    )
+    data.default_workspace = .Some("T1")
+
+    provide { std.sys.Env.Test } {
+        // Tier 4: default_workspace when nothing else is set
+        match effective_selection(data, .None)? {
+            .Stored { profile, source, .. } => {
+                assert profile == "T1"
+                assert source == .Default
+            }
+            .EnvToken { .. } => assert false
+        }
+
+        // SLACK_TOKEN is ignored; still selects default_workspace
+        std.sys.Env.Test.set("SLACK_TOKEN", "xoxb-ignored")
+        match effective_selection(data, .None)? {
+            .Stored { profile, source, .. } => {
+                assert profile == "T1"
+                assert source == .Default
+            }
+            .EnvToken { .. } => assert false
+        }
+
+        // Tier 3b: SLACK_BOT_TOKEN overrides default_workspace
+        std.sys.Env.Test.set(BOT_TOKEN_ENV, "xoxb-bot-env")
+        match effective_selection(data, .None)? {
+            .EnvToken { token, env_var } => {
+                assert token.eq_str("xoxb-bot-env")
+                assert env_var == BOT_TOKEN_ENV
+            }
+            .Stored { .. } => assert false
+        }
+
+        // Tier 3a: SLACK_BLOOD_TOKEN overrides SLACK_BOT_TOKEN
+        std.sys.Env.Test.set(TOKEN_ENV, "  xoxp-primary-env  ")
+        match effective_selection(data, .None)? {
+            .EnvToken { token, env_var } => {
+                assert token.eq_str("xoxp-primary-env")
+                assert env_var == TOKEN_ENV
+            }
+            .Stored { .. } => assert false
+        }
+
+        // Blank SLACK_BLOOD_WORKSPACE counts as unset -> stays on SLACK_BLOOD_TOKEN
+        std.sys.Env.Test.set(WORKSPACE_ENV, "   ")
+        match effective_selection(data, .None)? {
+            .EnvToken { env_var, .. } => assert env_var == TOKEN_ENV
+            .Stored { .. } => assert false
+        }
+
+        // Tier 2: SLACK_BLOOD_WORKSPACE overrides token env vars
+        std.sys.Env.Test.set(WORKSPACE_ENV, "Env WS")
+        match effective_selection(data, .None)? {
+            .Stored { profile, source, .. } => {
+                assert profile == "T2"
+                assert source == .Env
+            }
+            .EnvToken { .. } => assert false
+        }
+
+        // Unknown SLACK_BLOOD_WORKSPACE is a hard error (never falls back to token/default)
+        std.sys.Env.Test.set(WORKSPACE_ENV, "missing-ws")
+        let bad_env: Result<SelectionDecision, SlackError> =
+            try { effective_selection(data, .None)? }
+        assert bad_env is .Err(SlackError { code: .NotFound, .. })
+
+        // Tier 1: --workspace flag overrides SLACK_BLOOD_WORKSPACE (even when env is bad)
+        match effective_selection(data, .Some("Flag WS"))? {
+            .Stored { profile, source, .. } => {
+                assert profile == "T3"
+                assert source == .Flag
+            }
+            .EnvToken { .. } => assert false
+        }
+
+        // Unknown --workspace flag is a hard error (never falls back)
+        std.sys.Env.Test.set(WORKSPACE_ENV, "T2")
+        let bad_flag: Result<SelectionDecision, SlackError> =
+            try { effective_selection(data, .Some("does-not-exist"))? }
+        assert bad_flag is .Err(SlackError { code: .NotFound, .. })
+    }
+
+    // No workspace configured -> AuthFailed
+    provide { std.sys.Env.Test } {
+        let empty = empty_workspaces_file()
+        let none_res: Result<SelectionDecision, SlackError> =
+            try { effective_selection(empty, .None)? }
+        assert none_res is .Err(SlackError { code: .AuthFailed, .. })
+    }
+}
+
+test "put_workspace, set_default_workspace, remove_workspace, and clear_all_workspaces" {
+    provide {
+        std.sys.MemFs(),
+        PrivateFileIo.Mem,
+        SecretStore.File("/cfg/secrets.json"),
+    } {
+        let ws_path = "/cfg/workspaces.json"
+
+        // First workspace becomes default; profile omitted when key == workspace_id
+        let (k1, m1) = put_workspace(
+            ws_path,
+            make_meta("T100", "Acme", "standard", .Some("bot"), .Some("U1"), .None),
+            WorkspaceCredentials.Standard {
+                token: std.Redacted.new("xoxb-acme-1"),
+                token_type: .Bot,
+            },
+            .None,
+        )?
+        assert k1 == "T100"
+        assert m1.profile == .None
+        assert m1.secret_backend == .Some("file")
+
+        // Second workspace on same workspace_id gets T100-2 with explicit profile field
+        let (k2, m2) = put_workspace(
+            ws_path,
+            make_meta("T100", "Acme", "browser", .None, .Some("U2"), .None),
+            WorkspaceCredentials.Browser {
+                workspace_url: "https://acme.slack.com",
+                xoxc: std.Redacted.new("xoxc-acme-2"),
+                xoxd: std.Redacted.new("xoxd-acme-2"),
+                dbd: .Some(std.Redacted.new("dbd-2")),
+                dbd_scope: .Some(.Workspace),
+                user_agent: .None,
+            },
+            .None,
+        )?
+        assert k2 == "T100-2"
+        assert m2.profile == .Some("T100-2")
+
+        // Third workspace with explicit profile
+        let (k3, m3) = put_workspace(
+            ws_path,
+            make_meta("T200", "Beta", "standard", .Some("user"), .Some("U3"), .None),
+            WorkspaceCredentials.Standard {
+                token: std.Redacted.new("xoxp-beta-3"),
+                token_type: .User,
+            },
+            .Some("beta-main"),
+        )?
+        assert k3 == "beta-main"
+        assert m3.profile == .Some("beta-main")
+
+        // Verify default stayed T100, secrets are persisted, and workspaces.json holds NO secrets
+        let raw_ws_json = std.sys.Fs.read_text(ws_path)?
+        assert !raw_ws_json.contains("xoxb-acme-1")
+        assert !raw_ws_json.contains("xoxc-acme-2")
+        assert !raw_ws_json.contains("xoxd-acme-2")
+        assert !raw_ws_json.contains("dbd-2")
+        assert !raw_ws_json.contains("xoxp-beta-3")
+
+        let loaded = load_workspaces(ws_path)
+        assert loaded.default_workspace == .Some("T100")
+        assert loaded.workspaces.len() == 3u64
+        assert SecretStore.get("T100:token")? is .Some(_)
+        assert SecretStore.get("T100-2:xoxc")? is .Some(_)
+        assert SecretStore.get("beta-main:token")? is .Some(_)
+
+        // set_default_workspace by workspace_name
+        let new_def = set_default_workspace(ws_path, "Beta")?
+        assert new_def == "beta-main"
+        assert load_workspaces(ws_path).default_workspace == .Some("beta-main")
+
+        // remove_workspace on default promotes first remaining key (T100) and deletes secrets
+        let removed = remove_workspace(ws_path, "beta-main")?
+        assert removed == "beta-main"
+        assert SecretStore.get("beta-main:token")? is .None
+        let after_rm = load_workspaces(ws_path)
+        assert after_rm.workspaces.len() == 2u64
+        assert after_rm.default_workspace == .Some("T100")
+
+        // clear_all_workspaces deletes all secrets and resets workspaces.json
+        let cleared = clear_all_workspaces(ws_path)?
+        assert cleared == 2u64
+        assert SecretStore.get("T100:token")? is .None
+        assert SecretStore.get("T100-2:xoxc")? is .None
+        assert SecretStore.get("T100-2:xoxd")? is .None
+        assert SecretStore.get("T100-2:dbd")? is .None
+        let after_clear = load_workspaces(ws_path)
+        assert after_clear.workspaces.len() == 0u64
+        assert after_clear.default_workspace == .None
+    }
+}
+
+test "load_workspaces recovers cleanly from missing and corrupt JSON" {
+    provide { std.sys.MemFs() } {
+        let missing = load_workspaces("/cfg/does-not-exist.json")
+        assert missing.default_workspace == .None
+        assert missing.workspaces.len() == 0u64
+
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/corrupt.json", "{ \"workspaces\": { \"T1\": xoxc-secret-not-json ")?
+        let recovered = load_workspaces("/cfg/corrupt.json")
+        assert recovered.default_workspace == .None
+        assert recovered.workspaces.len() == 0u64
+    }
+}
+
+priv layer AlwaysFailSecretStore: SecretStore {
+    fn backend() -> SecretBackend {
+        .Keychain
+    }
+
+    fn get(_key: str) -> Option<std.Redacted<str>> fails { SecretError } {
+        .None
+    }
+
+    fn set(_key: str, _value: std.Redacted<str>) fails { SecretError } {
+        fail SecretError.AccessDenied {
+            backend: "keychain",
+            message: "locked keychain",
+        }
+    }
+
+    fn delete(_key: str) fails { SecretError } {
+        fail SecretError.AccessDenied {
+            backend: "keychain",
+            message: "locked keychain",
+        }
+    }
+}
+
+test "put_workspace does not write workspaces.json when SecretStore.set fails" {
+    provide { std.sys.MemFs(), PrivateFileIo.Mem, AlwaysFailSecretStore } {
+        let ws_path = "/cfg/workspaces.json"
+        let res: Result<(str, WorkspaceMetadata), SlackError> = try {
+            put_workspace(
+                ws_path,
+                make_meta("T777", "Locked", "standard", .Some("bot"), .Some("U7"), .None),
+                WorkspaceCredentials.Standard {
+                    token: std.Redacted.new("xoxb-never-saved"),
+                    token_type: .Bot,
+                },
+                .None,
+            )?
+        }
+        assert res is .Err(SlackError { code: .PermissionDenied, .. })
+        assert !std.sys.Fs.exists(ws_path)?
+    }
+}

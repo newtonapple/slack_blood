@@ -1,0 +1,615 @@
+namespace slack_blood
+
+pub const BROWSER_ENV: str = "SLACK_BLOOD_BROWSER"
+pub const PROFILE_SENTINEL_NAME: str = ".slack-blood-browser-profile"
+pub const PROFILE_SENTINEL_CONTENT: str = "slack-blood browser profile\nv1\n"
+
+priv const DEVTOOLS_ACTIVE_PORT_FILE: str = "DevToolsActivePort"
+priv const LAUNCH_POLL_MS: u64 = 100u64
+priv const PAGE_TARGET_BUDGET_MS: u64 = 5_000u64
+priv const GRACEFUL_EXIT_BUDGET_MS: u64 = 5_000u64
+priv const SIGTERM_EXIT_BUDGET_MS: u64 = 3_000u64
+priv const SIGKILL_NUM: i32 = 9i32
+
+@derive(std.Eq, std.Show)
+pub enum BrowserError {
+    BrowserNotFound { message: str },
+    InvalidStartUrl { url: str },
+    ProfileUnowned { path: str },
+    BrowserExited { message: str },
+    LaunchTimeout { timeout_ms: u64 },
+    TargetNotFound { message: str },
+    NoCookie,
+    NoWorkspaces,
+    BrowserClosed,
+    CaptureTimeout { timeout_ms: u64 },
+    Cdp { message: str },
+    Io { message: str },
+}
+
+priv fn fs_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn browser_io_error(context: str, err: std.sys.IoError) -> BrowserError {
+    let kind_msg = match err.kind {
+        std.sys.IoKind.NotFound => "not found",
+        std.sys.IoKind.Denied => "permission denied",
+        std.sys.IoKind.Exists => "already exists",
+        std.sys.IoKind.NotDir => "not a directory",
+        std.sys.IoKind.IsDir => "is a directory",
+        std.sys.IoKind.Invalid => "invalid argument",
+        std.sys.IoKind.NotEmpty => "directory not empty",
+        std.sys.IoKind.TimedOut => "timed out",
+        std.sys.IoKind.BrokenPipe => "broken pipe",
+        std.sys.IoKind.UnexpectedEof => "unexpected EOF",
+        std.sys.IoKind.WouldBlock => "would block",
+        std.sys.IoKind.NotPermitted => "operation not permitted",
+        std.sys.IoKind.Other { code } => "OS error ${code}",
+    }
+    BrowserError.Io { message: redact_text("${context}: ${kind_msg}") }
+}
+
+/// Discovers a Chromium-based browser executable in strict precedence order:
+/// 1. `SLACK_BLOOD_BROWSER` env var (if set and non-empty, returned iff it exists; NO fallback).
+/// 2. macOS `/Applications/...` candidates (when on macOS).
+/// 3. Linux `/usr/bin/...` candidates (when on Linux).
+/// 4. `PATH` scan for known Chromium binary names.
+pub fn find_browser() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var(BROWSER_ENV) is .Some(raw_env) {
+        let trimmed = raw_env.trim()
+        if !trimmed.is_empty() {
+            return if fs_exists_quiet(trimmed) { .Some(trimmed) } else { .None }
+        }
+    }
+
+    if std.os.macos() {
+        let mac_candidates: [str; 4] = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ]
+        for i in 0u64..4u64 {
+            let p = mac_candidates[i]
+            if fs_exists_quiet(p) {
+                return .Some(p.clone())
+            }
+        }
+    }
+
+    if std.os.linux() {
+        let linux_candidates: [str; 6] = [
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/microsoft-edge",
+            "/usr/bin/brave-browser",
+        ]
+        for i in 0u64..6u64 {
+            let p = linux_candidates[i]
+            if fs_exists_quiet(p) {
+                return .Some(p.clone())
+            }
+        }
+    }
+
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        let sep = if std.os.windows() { ";" } else { ":" }
+        let names: [str; 6] = [
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge",
+            "brave-browser",
+        ]
+        for dir in path_env.split(sep) {
+            let trimmed_dir = dir.trim()
+            if trimmed_dir.is_empty() {
+                continue
+            }
+            for i in 0u64..6u64 {
+                let candidate = std.path.join(trimmed_dir, names[i])
+                if fs_exists_quiet(candidate) {
+                    return .Some(candidate)
+                }
+            }
+        }
+    }
+
+    .None
+}
+
+/// Validates that `url` cannot inject a browser CLI flag (leading `-`) and parses as an
+/// `http` or `https` URL with a non-empty host.
+pub fn is_safe_start_url(url: str) -> bool {
+    if url.is_empty() || url.starts_with("-") {
+        return false
+    }
+    let n = url.len()
+    for i in 0u64..n {
+        let b = url.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+    }
+    if url.trim().starts_with("-") {
+        return false
+    }
+    let parsed_opt: Option<std.url.Url> = try {
+        .Some(std.url.parse(url)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(parsed) = parsed_opt else {
+        return false
+    }
+    (parsed.scheme == "https" || parsed.scheme == "http") && !parsed.host.is_empty()
+}
+
+/// Returns true iff `profile_dir` is a real directory (not a symlink) containing a real
+/// sentinel file (not a symlink) named `.slack-blood-browser-profile`.
+pub fn is_owned_profile_dir(profile_dir: str) -> bool needs { std.sys.Fs } {
+    if profile_dir.is_empty() {
+        return false
+    }
+    let dir_stat: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(profile_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(ds) = dir_stat else {
+        return false
+    }
+    if ds.kind != std.sys.FileKind.Dir {
+        return false
+    }
+    let sentinel_path = std.path.join(profile_dir, PROFILE_SENTINEL_NAME)
+    let sentinel_stat: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(sentinel_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(ss) = sentinel_stat else {
+        return false
+    }
+    ss.kind == std.sys.FileKind.File
+}
+
+priv fn stamp_profile_sentinel(profile_dir: str) needs { std.sys.Fs } fails { BrowserError } {
+    let sentinel_path = std.path.join(profile_dir, PROFILE_SENTINEL_NAME)
+    try {
+        std.sys.write_text(sentinel_path, PROFILE_SENTINEL_CONTENT)?
+    } catch {
+        err => fail browser_io_error("failed to write browser profile sentinel", err),
+    }
+}
+
+priv fn remove_stale_active_port(profile_dir: str) needs { std.sys.Fs } fails { BrowserError } {
+    let port_path = std.path.join(profile_dir, DEVTOOLS_ACTIVE_PORT_FILE)
+    let rm_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.remove(port_path)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match rm_res {
+        .Ok(()) => {}
+        .Err(err) => {
+            if err.kind != std.sys.IoKind.NotFound {
+                fail browser_io_error("failed to remove stale DevToolsActivePort", err)
+            }
+        }
+    }
+}
+
+/// Claims `profile_dir` for dedicated browser automation:
+/// - If already owned -> re-stamps the sentinel.
+/// - If missing -> creates directory and stamps the sentinel.
+/// - If existing, unowned, and empty directory -> stamps the sentinel.
+/// - If existing and unowned non-empty directory (or non-directory / symlink) -> fails `ProfileUnowned`.
+/// - Always deletes any stale `DevToolsActivePort` file.
+pub fn claim_profile_dir(profile_dir: str) needs { std.sys.Fs } fails { BrowserError } {
+    if profile_dir.is_empty() {
+        fail BrowserError.ProfileUnowned { path: "" }
+    }
+    if is_owned_profile_dir(profile_dir) {
+        stamp_profile_sentinel(profile_dir)?
+        remove_stale_active_port(profile_dir)?
+        return
+    }
+
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.lstat(profile_dir)?)
+    } catch {
+        err => .Err(err),
+    }
+    match stat_res {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.Dir {
+                fail BrowserError.ProfileUnowned { path: profile_dir.clone() }
+            }
+            let entries: Vec<std.sys.DirEntry> = try {
+                std.sys.Fs.list(profile_dir)?
+            } catch {
+                err => fail browser_io_error("failed to inspect browser profile directory", err),
+            }
+            if !entries.is_empty() {
+                fail BrowserError.ProfileUnowned { path: profile_dir.clone() }
+            }
+        }
+        .Err(err) => {
+            if err.kind != std.sys.IoKind.NotFound {
+                fail browser_io_error("failed to inspect browser profile directory", err)
+            }
+            let parent_opt: Option<str> = try {
+                .Some(std.path.parent(profile_dir)?)
+            } catch {
+                std.NotFound {} => .None,
+            }
+            if parent_opt is .Some(parent) && !parent.is_empty() {
+                try {
+                    std.sys.Fs.make_dir_all(parent)?
+                } catch {
+                    mk_err => fail browser_io_error("failed to create browser profile parent directory", mk_err),
+                }
+            }
+            try {
+                std.sys.Fs.create_dir_mode(profile_dir, 0o700u32)?
+            } catch {
+                mk_err => fail browser_io_error("failed to create browser profile directory", mk_err),
+            }
+        }
+    }
+
+    stamp_profile_sentinel(profile_dir)?
+    remove_stale_active_port(profile_dir)?
+}
+
+/// Removes `profile_dir` recursively ONLY if it passes `is_owned_profile_dir`.
+/// Returns `true` if deleted, `false` if absent or unowned.
+pub fn remove_owned_profile_dir(profile_dir: str) -> bool needs { std.sys.Fs } fails { BrowserError } {
+    if !is_owned_profile_dir(profile_dir) {
+        return false
+    }
+    try {
+        std.sys.Fs.remove_tree(profile_dir)?
+    } catch {
+        err => fail browser_io_error("failed to remove browser profile directory", err),
+    }
+    true
+}
+
+/// Parses line 1 of Chrome's `DevToolsActivePort` file as a valid non-zero TCP port.
+pub fn parse_devtools_active_port(contents: str) -> Option<u16> {
+    if contents.is_empty() {
+        return .None
+    }
+    let nl_idx = contents.find("\n") ?? contents.len()
+    let first_line: view str = contents[0u64..nl_idx]
+    let trimmed = first_line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let n = trimmed.len()
+    for i in 0u64..n {
+        let b = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+    }
+    let parsed_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(trimmed)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    let .Some(port_u64) = parsed_opt else {
+        return .None
+    }
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        return .None
+    }
+    .Some(port_u64.to_u16())
+}
+
+/// Selects the first inspectable `page` target's `webSocketDebuggerUrl` from `/json/list`.
+pub fn select_page_target_ws_url(json_body: str) -> Option<str> {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(json_body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(parsed) = parsed_opt else {
+        return .None
+    }
+    if !parsed.is_array() {
+        return .None
+    }
+    let count = parsed.len()
+    for i in 0u64..count {
+        let item_opt = parsed.at_view(i)
+        let .Some(item) = item_opt else {
+            continue
+        }
+        if !item.is_object() {
+            continue
+        }
+        let kind_opt: Option<str> = match item.get_view("type") {
+            .Some(v) => v.as_str(),
+            .None => .None,
+        }
+        if kind_opt != .Some("page") {
+            continue
+        }
+        let ws_opt: Option<str> = match item.get_view("webSocketDebuggerUrl") {
+            .Some(v) => v.as_str(),
+            .None => .None,
+        }
+        if ws_opt is .Some(ws) {
+            let trimmed = ws.trim()
+            if !trimmed.is_empty() {
+                return .Some(trimmed)
+            }
+        }
+    }
+    .None
+}
+
+/// Live launched browser process handle (linear via `std.sys.IoChild`).
+/// Must always be consumed via `LaunchedBrowser.stop`.
+pub struct LaunchedBrowser {
+    priv child: std.sys.IoChild,
+    pub port: u16,
+    pub ws_url: str,
+    pub profile_dir: str,
+}
+
+priv fn wait_child_within_ms(mut child: std.sys.IoChild, budget_ms: u64) -> bool needs { std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let budget_ns = if budget_ms >= std.u64.MAX / 1_000_000u64 {
+        std.u64.MAX
+    } else {
+        budget_ms * 1_000_000u64
+    }
+    loop {
+        let waited: Option<std.sys.Exit> = try {
+            child.wait_within(LAUNCH_POLL_MS * 1_000_000u64)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if waited is .Some(_) {
+            return true
+        }
+        let now = std.sys.Clock.now()
+        let elapsed = if now >= start_ns { now - start_ns } else { 0u64 }
+        if elapsed >= budget_ns {
+            return false
+        }
+    }
+}
+
+priv fn close_exited_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let _: bool = try {
+        let _ = child.close_exit()?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn stop_child_process(move child: std.sys.IoChild, graceful_acked: bool)
+    needs { std.sys.Process, std.sys.Clock } {
+    if graceful_acked {
+        // Wait for Chrome to flush cookies to disk without sending SIGTERM.
+        if wait_child_within_ms(mut child, GRACEFUL_EXIT_BUDGET_MS) {
+            close_exited_child(move child)
+            return
+        }
+    } else {
+        let already: Option<std.sys.Exit> = try {
+            child.try_wait()?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if already is .Some(_) {
+            close_exited_child(move child)
+            return
+        }
+    }
+
+    let pid = child.pid().to_u64()
+    if pid > 0u64 {
+        let _: bool = try {
+            std.sys.Process.kill(pid, std.os.SIGTERM)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+    if wait_child_within_ms(mut child, SIGTERM_EXIT_BUDGET_MS) {
+        close_exited_child(move child)
+        return
+    }
+    if pid > 0u64 {
+        let _: bool = try {
+            std.sys.Process.kill(pid, SIGKILL_NUM)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+    child.abort()
+}
+
+/// Stops a launched browser process.
+/// When `graceful_acked` is true (CDP `Browser.close` was acknowledged), waits up to 5s
+/// without sending `SIGTERM` so Chromium can flush cookies to disk cleanly.
+pub fn LaunchedBrowser.stop(move b: LaunchedBrowser, graceful_acked: bool)
+    needs { std.sys.Process, std.sys.Clock } {
+    let LaunchedBrowser { child, port: _, ws_url: _, profile_dir: _ } = move b
+    stop_child_process(move child, graceful_acked)
+}
+
+priv fn poll_active_port(
+    mut child: std.sys.IoChild,
+    profile_dir: str,
+    launch_timeout_ms: u64,
+) -> Result<u16, BrowserError> needs { std.sys.Fs, std.sys.Clock } {
+    let port_path = std.path.join(profile_dir, DEVTOOLS_ACTIVE_PORT_FILE)
+    let start_ns = std.sys.Clock.now()
+    let budget_ns = if launch_timeout_ms >= std.u64.MAX / 1_000_000u64 {
+        std.u64.MAX
+    } else {
+        launch_timeout_ms * 1_000_000u64
+    }
+    loop {
+        let text_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(port_path)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None,
+        }
+        if text_opt is .Some(contents) {
+            if parse_devtools_active_port(contents) is .Some(port) {
+                return .Ok(port)
+            }
+        }
+        let exited: Option<std.sys.Exit> = try {
+            child.try_wait()?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if exited is .Some(_) {
+            return .Err(BrowserError.BrowserExited {
+                message: "Browser exited before DevTools debugging port became available",
+            })
+        }
+        let now = std.sys.Clock.now()
+        let elapsed = if now >= start_ns { now - start_ns } else { 0u64 }
+        if elapsed >= budget_ns {
+            return .Err(BrowserError.LaunchTimeout { timeout_ms: launch_timeout_ms })
+        }
+        std.sys.Clock.sleep(std.time.millis(LAUNCH_POLL_MS.to_i64()))
+    }
+}
+
+priv fn poll_page_target(mut child: std.sys.IoChild, port: u16) -> Result<str, BrowserError>
+    needs { std.sys.Clock, http.Client } {
+    let list_url = "http://127.0.0.1:${port}/json/list"
+    let start_ns = std.sys.Clock.now()
+    let budget_ns = PAGE_TARGET_BUDGET_MS * 1_000_000u64
+    loop {
+        let body_opt: Option<str> = try {
+            let resp = http.Client.get(list_url)?
+            if resp.status == 200u16 {
+                .Some(resp.text()?)
+            } else {
+                .None
+            }
+        } catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => .None,
+        }
+        if body_opt is .Some(body) {
+            if select_page_target_ws_url(body) is .Some(ws_url) {
+                return .Ok(ws_url)
+            }
+        }
+        let exited: Option<std.sys.Exit> = try {
+            child.try_wait()?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if exited is .Some(_) {
+            return .Err(BrowserError.BrowserExited {
+                message: "Browser exited before exposing a DevTools page target",
+            })
+        }
+        let now = std.sys.Clock.now()
+        let elapsed = if now >= start_ns { now - start_ns } else { 0u64 }
+        if elapsed >= budget_ns {
+            return .Err(BrowserError.TargetNotFound {
+                message: "No inspectable page target found on DevTools endpoint",
+            })
+        }
+        std.sys.Clock.sleep(std.time.millis(LAUNCH_POLL_MS.to_i64()))
+    }
+}
+
+/// Launches Chromium with a dedicated owned profile and ephemeral remote debugging port,
+/// waits for `DevToolsActivePort` and a `/json/list` `page` target, and cleans up the
+/// child process on any post-spawn failure.
+pub fn launch_browser(
+    executable: str,
+    profile_dir: str,
+    start_url: str,
+    headless: bool,
+    launch_timeout_ms: u64 = 30_000u64,
+) -> LaunchedBrowser
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client }
+    fails { BrowserError } {
+    if !is_safe_start_url(start_url) {
+        fail BrowserError.InvalidStartUrl { url: redact_text(start_url) }
+    }
+    claim_profile_dir(profile_dir)?
+
+    let cmd = std.sys.command(executable)
+    cmd.args.push("--remote-debugging-port=0")
+    cmd.args.push("--user-data-dir=${profile_dir}")
+    cmd.args.push("--no-first-run")
+    cmd.args.push("--no-default-browser-check")
+    cmd.args.push("--disable-blink-features=AutomationControlled")
+    if headless {
+        cmd.args.push("--headless=new")
+    }
+    cmd.args.push(start_url.clone())
+
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        err => {
+            if err.kind == std.sys.IoKind.NotFound {
+                fail BrowserError.BrowserNotFound { message: "Browser executable not found" }
+            }
+            fail browser_io_error("failed to spawn browser", err)
+        }
+    }
+
+    let port_res = poll_active_port(mut child, profile_dir, launch_timeout_ms)
+    let port: u16 = match port_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            stop_child_process(move child, false)
+            fail err
+        }
+    }
+
+    let target_res = poll_page_target(mut child, port)
+    let ws_url: str = match target_res {
+        .Ok(ws) => ws,
+        .Err(err) => {
+            stop_child_process(move child, false)
+            fail err
+        }
+    }
+
+    LaunchedBrowser {
+        child: move child,
+        port,
+        ws_url,
+        profile_dir: profile_dir.clone(),
+    }
+}

@@ -1,0 +1,759 @@
+namespace slack_blood
+
+pub const CDP_DEFAULT_COMMAND_TIMEOUT_MS: u64 = 30_000u64
+pub const CDP_DEFAULT_CONNECT_TIMEOUT_MS: u64 = 10_000u64
+priv const CDP_RECV_SLICE_MS: u64 = 20u64
+priv const CDP_SEND_TIMEOUT_MS: u64 = 5_000u64
+priv const CDP_CLOSE_HANDSHAKE_MS: u64 = 500u64
+
+@derive(std.Eq, std.Show)
+pub enum CdpError {
+    Closed { method: str, reason: str },
+    Timeout { method: str, timeout_ms: u64 },
+    Protocol { method: str, code: i64, message: str },
+    Transport { message: str },
+}
+
+@derive(std.Eq, std.Show)
+pub enum CdpRecv {
+    Frame(str),
+    TimedOut,
+    Closed,
+}
+
+pub shareable service CdpSocket {
+    fn send_text(frame: str) fails { CdpError };
+    fn recv_text(timeout_ms: u64) -> CdpRecv fails { CdpError };
+    fn close();
+}
+
+pub shareable service CdpStubCtrl {
+    fn push_incoming(frame: str);
+    fn close_remote();
+    fn recv_outbound(timeout_ms: u64) -> Option<str>;
+    fn outbound_count() -> u64;
+    fn is_closed() -> bool;
+}
+
+priv fn ms_to_ns_sat(ms: u64) -> u64 {
+    let max_ms: u64 = std.u64.MAX / 1_000_000u64
+    if ms >= max_ms { std.u64.MAX } else { ms * 1_000_000u64 }
+}
+
+priv fn describe_fetch_error(err: http.FetchError) -> str {
+    match err {
+        http.FetchError.BadUrl { .. } => "invalid DevTools WebSocket URL",
+        http.FetchError.Insecure { .. } => "insecure WebSocket connection rejected",
+        http.FetchError.BadRedirect { .. } => "unexpected redirect on DevTools endpoint",
+        http.FetchError.NoAddress { .. } => "could not resolve DevTools host",
+        http.FetchError.BadAddress { .. } => "invalid DevTools host address",
+        http.FetchError.PrivateAddress { .. } => "private DevTools host address rejected",
+        http.FetchError.Timeout {} => "WebSocket operation timed out",
+        http.FetchError.Cancelled {} => "WebSocket operation cancelled",
+        http.FetchError.Network { .. } => "WebSocket network I/O error",
+        http.FetchError.Tls { .. } => "WebSocket TLS handshake error",
+        http.FetchError.Reply { .. } => "malformed WebSocket HTTP upgrade response",
+        http.FetchError.TooLarge { .. } => "WebSocket message exceeded size limit",
+        http.FetchError.Short {} => "WebSocket connection closed unexpectedly",
+    }
+}
+
+priv fn describe_ws_error(err: http.WsError) -> str {
+    match err {
+        http.WsError.BadUrl { .. } => "invalid WebSocket URL",
+        http.WsError.BadHeader { .. } => "invalid WebSocket upgrade header",
+        http.WsError.BadUpgrade { status, .. } => "WebSocket upgrade rejected with HTTP ${status}",
+        http.WsError.BadAcceptKey => "invalid Sec-WebSocket-Accept header",
+        http.WsError.HeaderTooLarge { .. } => "WebSocket upgrade header too large",
+        http.WsError.MaskedServerFrame => "masked server WebSocket frame",
+        http.WsError.FragmentedControl => "fragmented WebSocket control frame",
+        http.WsError.ControlTooLarge { .. } => "WebSocket control frame too large",
+        http.WsError.UnexpectedContinuation => "unexpected WebSocket continuation frame",
+        http.WsError.InterleavedDataFrame => "interleaved WebSocket data frame",
+        http.WsError.InvalidUtf8 => "invalid UTF-8 in WebSocket text frame",
+        http.WsError.TooLarge { .. } => "WebSocket frame too large",
+        http.WsError.MalformedFrame => "malformed WebSocket frame",
+        http.WsError.InvalidState => "WebSocket connection is closed or poisoned",
+    }
+}
+
+priv fn map_ws_conn_error(err: http.WsConnError) -> CdpError {
+    match err {
+        http.WsConnError.Protocol(we) => CdpError.Transport { message: describe_ws_error(we) },
+        http.WsConnError.Transport(fe) => CdpError.Transport { message: describe_fetch_error(fe) },
+    }
+}
+
+priv fn is_ws_timeout(err: http.WsConnError) -> bool {
+    match err {
+        http.WsConnError.Transport(http.FetchError.Timeout {}) => true,
+        http.WsConnError.Transport(http.FetchError.Network { err: io_err }) => io_err.kind == std.sys.IoKind.TimedOut,
+        http.WsConnError.Transport(_) | http.WsConnError.Protocol(_) => false,
+    }
+}
+
+priv enum LiveStep {
+    GotFrame(str),
+    Closed,
+    Continue,
+    SliceTimedOut,
+}
+
+priv fn cdp_live_cleanup(move store: std.sync.Mutex<Option<http.WsConn>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let conn_opt = std.sync.Mutex.into_inner<Option<http.WsConn>>(move store)
+    match move conn_opt {
+        .Some(conn) => conn.abort(),
+        .None => {}
+    }
+}
+
+priv fn restore_ws_conn(mut slot: Option<http.WsConn>, move conn: http.WsConn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let old = std.mem.replace<Option<http.WsConn>>(mut slot, .Some(move conn))
+    match move old {
+        .Some(c) => c.abort(),
+        .None => {}
+    }
+}
+
+priv fn dec_waiter(waiters: std.sync.Atomic<u64>) {
+    let _ = waiters.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+}
+
+priv fn cdp_live_send(store: std.sync.Mutex<Option<http.WsConn>>, waiters: std.sync.Atomic<u64>, frame: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { CdpError } {
+    let _ = waiters.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    defer dec_waiter(waiters)
+    let res = std.sync.Mutex.with<Option<http.WsConn>, Result<(), CdpError>>(
+        store,
+        |mut slot: Option<http.WsConn>| -> Result<(), CdpError> {
+            let dl = http.read_deadline(std.sys.Clock.now(), CDP_SEND_TIMEOUT_MS)
+            let taken = std.mem.replace<Option<http.WsConn>>(mut slot, .None)
+            let .Some(conn) = move taken else {
+                return .Err(CdpError.Closed { method: "", reason: "socket closed" })
+            }
+            let send_res: Result<(), http.WsConnError> = try {
+                conn.send_text(frame, dl)?
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            match move send_res {
+                .Ok(()) => {
+                    restore_ws_conn(mut slot, move conn)
+                    .Ok(())
+                }
+                .Err(err) => {
+                    conn.abort()
+                    .Err(map_ws_conn_error(err))
+                }
+            }
+        },
+    )
+    match move res {
+        .Ok(()) => {}
+        .Err(err) => fail err,
+    }
+}
+
+priv fn cdp_live_recv_slice(store: std.sync.Mutex<Option<http.WsConn>>, slice_ms: u64) -> LiveStep
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { CdpError } {
+    let dl = http.read_deadline(std.sys.Clock.now(), slice_ms)
+    let res = std.sync.Mutex.with<Option<http.WsConn>, Result<LiveStep, CdpError>>(
+        store,
+        |mut slot: Option<http.WsConn>| -> Result<LiveStep, CdpError> {
+            let taken = std.mem.replace<Option<http.WsConn>>(mut slot, .None)
+            let .Some(conn) = move taken else {
+                return .Ok(LiveStep.Closed)
+            }
+            let ev_res: Result<Option<http.WsEvent>, http.WsConnError> = try {
+                .Ok(conn.next_event(dl)?)
+            } catch {
+                err => .Err(err),
+            }
+            match move ev_res {
+                .Ok(.Some(http.WsEvent.Message(http.WsMessage.Text(text)))) => {
+                    restore_ws_conn(mut slot, move conn)
+                    .Ok(LiveStep.GotFrame(text))
+                }
+                .Ok(.Some(http.WsEvent.Closed(_))) | .Ok(.None) => {
+                    conn.abort()
+                    .Ok(LiveStep.Closed)
+                }
+                .Ok(.Some(http.WsEvent.Opened { .. }))
+                | .Ok(.Some(http.WsEvent.Ping(_)))
+                | .Ok(.Some(http.WsEvent.Pong(_)))
+                | .Ok(.Some(http.WsEvent.Message(http.WsMessage.Binary(_)))) => {
+                    restore_ws_conn(mut slot, move conn)
+                    .Ok(LiveStep.Continue)
+                }
+                .Err(err) => {
+                    if is_ws_timeout(err) {
+                        restore_ws_conn(mut slot, move conn)
+                        .Ok(LiveStep.SliceTimedOut)
+                    } else {
+                        conn.abort()
+                        .Err(map_ws_conn_error(err))
+                    }
+                }
+            }
+        },
+    )
+    match move res {
+        .Ok(step) => step,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn cdp_live_recv(store: std.sync.Mutex<Option<http.WsConn>>, waiters: std.sync.Atomic<u64>, timeout_ms: u64) -> CdpRecv
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { CdpError } {
+    let start_ns = std.sys.Clock.now()
+    let budget_ns = ms_to_ns_sat(timeout_ms)
+    let first_attempt: bool = true
+    loop {
+        // Yield immediately whenever a sender or closer is waiting so recv polling
+        // can never starve `send_text` or `close` under an unfair mutex.
+        while waiters.load(std.sync.Ordering.Acquire) > 0u64 {
+            std.sys.Clock.sleep(std.time.millis(1i64))
+            let now_w = std.sys.Clock.now()
+            let el_w = if now_w >= start_ns { now_w - start_ns } else { 0u64 }
+            if el_w >= budget_ns {
+                return CdpRecv.TimedOut
+            }
+        }
+        let now = std.sys.Clock.now()
+        let elapsed_ns = if now >= start_ns { now - start_ns } else { 0u64 }
+        if !first_attempt && elapsed_ns >= budget_ns {
+            return CdpRecv.TimedOut
+        }
+        let rem_ns = if budget_ns > elapsed_ns { budget_ns - elapsed_ns } else { 0u64 }
+        let rem_ms = (rem_ns + 999_999u64) / 1_000_000u64
+        let slice_ms = if rem_ms == 0u64 {
+            1u64
+        } else {
+            std.num.min(rem_ms, CDP_RECV_SLICE_MS)
+        }
+        first_attempt = false
+        match cdp_live_recv_slice(store, slice_ms)? {
+            LiveStep.GotFrame(text) => { return CdpRecv.Frame(text) }
+            LiveStep.Closed => { return CdpRecv.Closed }
+            LiveStep.Continue => {}
+            LiveStep.SliceTimedOut => {
+                if timeout_ms == 0u64 {
+                    return CdpRecv.TimedOut
+                }
+            }
+        }
+    }
+}
+
+priv fn cdp_live_close(store: std.sync.Mutex<Option<http.WsConn>>, waiters: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let _ = waiters.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    let taken = std.sync.Mutex.with<Option<http.WsConn>, Option<http.WsConn>>(
+        store,
+        |mut slot: Option<http.WsConn>| -> Option<http.WsConn> {
+            std.mem.replace<Option<http.WsConn>>(mut slot, .None)
+        },
+    )
+    let _ = waiters.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+    match move taken {
+        .Some(conn) => conn.close(http.WsClose.normal(), CDP_CLOSE_HANDSHAKE_MS),
+        .None => {}
+    }
+}
+
+priv fn cdp_live_connect(url: str, connect_timeout_ms: u64) -> std.sync.Mutex<Option<http.WsConn>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { CdpError } {
+    let cfg = http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms,
+    }
+    let conn: http.WsConn = try {
+        http.WsConn.connect(url, [], .None, cfg)?
+    } catch {
+        err => {
+            if is_ws_timeout(err) {
+                fail CdpError.Timeout { method: "connect", timeout_ms: connect_timeout_ms }
+            }
+            fail map_ws_conn_error(err)
+        }
+    }
+    std.sync.Mutex.new<Option<http.WsConn>>(.Some(move conn))
+}
+
+/// Live CDP WebSocket transport backed by `http.WsConn`.
+/// Never logs raw DevTools URL target IDs or frame payloads.
+pub layer CdpSocket.Live(move url: str, connect_timeout_ms: u64): CdpSocket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { CdpError } {
+    let store: std.sync.Mutex<Option<http.WsConn>> = cdp_live_connect(url, connect_timeout_ms)?
+    defer cdp_live_cleanup(move store)
+    let waiters: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn send_text(frame: str) fails { CdpError } {
+        cdp_live_send(store, waiters, frame)?
+    }
+    fn recv_text(timeout_ms: u64) -> CdpRecv fails { CdpError } {
+        cdp_live_recv(store, waiters, timeout_ms)?
+    }
+    fn close() {
+        cdp_live_close(store, waiters)
+    }
+}
+
+priv fn cdp_stub_release_ch(move ch: std.sync.Channel<str>) {
+    std.sync.Channel.release<str>(move ch)
+}
+
+/// Deterministic channel-backed offline `CdpSocket` + `CdpStubCtrl` layer for testing.
+pub layer CdpSocket.Stub(): CdpSocket, CdpStubCtrl {
+    let incoming: std.sync.Channel<str> = std.sync.Channel.unbounded<str>()
+    defer cdp_stub_release_ch(move incoming)
+    let outbound: std.sync.Channel<str> = std.sync.Channel.unbounded<str>()
+    defer cdp_stub_release_ch(move outbound)
+    let closed: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let sent_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn send_text(frame: str) fails { CdpError } {
+        if closed.load(std.sync.Ordering.Acquire) {
+            fail CdpError.Closed { method: "", reason: "socket closed" }
+        }
+        let _ = sent_count.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        match outbound.send(frame.clone()) {
+            .Ok(()) => {}
+            .Err(_) => fail CdpError.Closed { method: "", reason: "socket closed" },
+        }
+    }
+    fn recv_text(timeout_ms: u64) -> CdpRecv fails { CdpError } {
+        let r = incoming.recv_timeout(ms_to_ns_sat(timeout_ms))
+        match r {
+            .Ok(frame) => CdpRecv.Frame(frame.clone()),
+            .Err(std.sync.RecvTimeoutError.Timeout) => CdpRecv.TimedOut,
+            .Err(std.sync.RecvTimeoutError.Closed) => CdpRecv.Closed,
+        }
+    }
+    fn close() {
+        closed.store(true, std.sync.Ordering.Release)
+        std.sync.Channel.close<str>(incoming)
+        std.sync.Channel.close<str>(outbound)
+    }
+
+    fn push_incoming(frame: str) {
+        let _ = incoming.send(frame.clone())
+    }
+    fn close_remote() {
+        closed.store(true, std.sync.Ordering.Release)
+        std.sync.Channel.close<str>(incoming)
+    }
+    fn recv_outbound(timeout_ms: u64) -> Option<str> {
+        if timeout_ms == 0u64 {
+            let r = outbound.try_recv()
+            r.ok()
+        } else {
+            let r = outbound.recv_timeout(ms_to_ns_sat(timeout_ms))
+            r.ok()
+        }
+    }
+    fn outbound_count() -> u64 {
+        sent_count.load(std.sync.Ordering.Acquire)
+    }
+    fn is_closed() -> bool {
+        closed.load(std.sync.Ordering.Acquire)
+    }
+}
+
+priv linear struct CdpPending {
+    id: u64,
+    method: str,
+    tx: std.sync.Sink<Result<std.json.Value, CdpError>>,
+}
+
+priv linear struct CdpListener {
+    method: str,
+    tx: std.sync.Sink<std.json.Value>,
+}
+
+priv linear struct CdpSessionState {
+    closed: bool,
+    pending: Vec<CdpPending>,
+    listeners: Vec<CdpListener>,
+}
+
+/// Multiplexing CDP JSON-RPC session running over an ambient `CdpSocket`.
+/// Always created and managed via `with_cdp_session` so its reader task stops and joins cleanly.
+/// Call `CdpSession.share` / `CdpSession.release` to pass handles into child `fork` tasks.
+pub struct CdpSession {
+    priv state: std.sync.Shared<std.sync.Mutex<CdpSessionState>>,
+    priv next_id: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv closed: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv fn empty_json_object() -> std.json.Value {
+    std.json.Value.Object {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+    }
+}
+
+priv fn cdp_session_new() -> CdpSession {
+    let st = CdpSessionState {
+        closed: false,
+        pending: std.Vec.new_linear<CdpPending>(),
+        listeners: std.Vec.new_linear<CdpListener>(),
+    }
+    CdpSession {
+        state: std.sync.Shared.new_mutex<CdpSessionState>(move st),
+        next_id: std.sync.Shared.new_atomic<u64>(1u64),
+        closed: std.sync.Shared.new_atomic<bool>(false),
+    }
+}
+
+pub fn CdpSession.share(s: CdpSession) -> CdpSession {
+    CdpSession {
+        state: s.state.share(),
+        next_id: s.next_id.share(),
+        closed: s.closed.share(),
+    }
+}
+
+priv fn drain_pending_with_closed(move items: Vec<CdpPending>, reason: str) {
+    std.Vec.drain_with<CdpPending>(move items, |move item: CdpPending| {
+        let CdpPending { id: _, method, tx } = move item
+        let _ = tx.try_send(.Err(CdpError.Closed { method, reason: reason.clone() }))
+        std.sync.Sink.close<Result<std.json.Value, CdpError>>(tx)
+        std.sync.Sink.release<Result<std.json.Value, CdpError>>(move tx)
+    })
+}
+
+priv fn drain_listeners_close(move items: Vec<CdpListener>) {
+    std.Vec.drain_with<CdpListener>(move items, |move item: CdpListener| {
+        let CdpListener { method: _, tx } = move item
+        std.sync.Sink.close<std.json.Value>(tx)
+        std.sync.Sink.release<std.json.Value>(move tx)
+    })
+}
+
+pub fn CdpSession.release(move s: CdpSession) {
+    let CdpSession { state, next_id, closed } = move s
+    std.sync.Shared.release_mutex_with<CdpSessionState>(move state, |move st: CdpSessionState| {
+        let CdpSessionState { closed: _, pending, listeners } = move st
+        drain_pending_with_closed(move pending, "session released")
+        drain_listeners_close(move listeners)
+    })
+    std.sync.Shared.release_atomic<u64>(move next_id)
+    std.sync.Shared.release_atomic<bool>(move closed)
+}
+
+priv fn session_is_closed_flag(s: CdpSession) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(s.closed, |a: std.sync.Atomic<bool>| -> bool {
+        a.load(std.sync.Ordering.Acquire)
+    })
+}
+
+priv fn session_set_closed_flag(s: CdpSession) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(s.closed, |a: std.sync.Atomic<bool>| {
+        a.store(true, std.sync.Ordering.Release)
+    })
+}
+
+priv fn session_next_id(s: CdpSession) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(s.next_id, |a: std.sync.Atomic<u64>| -> u64 {
+        a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    })
+}
+
+priv fn cdp_fail_all_pending(s: CdpSession, reason: str) {
+    session_set_closed_flag(s)
+    let (pending, listeners) = std.sync.Shared.with_mutex<CdpSessionState, (Vec<CdpPending>, Vec<CdpListener>)>(
+        s.state,
+        |mut st: CdpSessionState| -> (Vec<CdpPending>, Vec<CdpListener>) {
+            st.closed = true
+            let p = std.mem.replace<Vec<CdpPending>>(mut st.pending, std.Vec.new_linear<CdpPending>())
+            let l = std.mem.replace<Vec<CdpListener>>(mut st.listeners, std.Vec.new_linear<CdpListener>())
+            (move p, move l)
+        },
+    )
+    drain_pending_with_closed(move pending, reason)
+    drain_listeners_close(move listeners)
+}
+
+priv fn cdp_take_pending(s: CdpSession, id: u64) -> Option<CdpPending> {
+    std.sync.Shared.with_mutex<CdpSessionState, Option<CdpPending>>(
+        s.state,
+        |mut st: CdpSessionState| -> Option<CdpPending> {
+            let found_idx: Option<u64> = .None
+            let items = std.Vec.view_linear<CdpPending>(st.pending)
+            for i in 0u64..items.len() {
+                if items[i].id == id {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            match found_idx {
+                .Some(idx) => std.Vec.try_remove<CdpPending>(mut st.pending, idx),
+                .None => .None,
+            }
+        },
+    )
+}
+
+priv fn cdp_handle_frame(s: CdpSession, text: str) {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(msg) = parsed else {
+        return
+    }
+    if !msg.is_object() {
+        return
+    }
+
+    let id_opt: Option<u64> = match msg.get_view("id") {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+    if id_opt is .Some(id) {
+        let pending_opt = cdp_take_pending(s, id)
+        let .Some(pending) = move pending_opt else {
+            return
+        }
+        let CdpPending { id: _, method, tx } = move pending
+        let err_val = msg.get_view("error")
+        if err_val is .Some(err_obj) && err_obj.is_object() {
+            let code: i64 = match err_obj.get_view("code") {
+                .Some(cv) => cv.as_i64() ?? -1i64,
+                .None => -1i64,
+            }
+            let err_msg: str = match err_obj.get_view("message") {
+                .Some(mv) => mv.as_str() ?? "CDP protocol error",
+                .None => "CDP protocol error",
+            }
+            let _ = tx.try_send(.Err(CdpError.Protocol {
+                method,
+                code,
+                message: redact_text(err_msg),
+            }))
+        } else {
+            let res_val: std.json.Value = match msg.get_view("result") {
+                .Some(rv) => rv.to_owned(),
+                .None => empty_json_object(),
+            }
+            let _ = tx.try_send(.Ok(res_val))
+        }
+        std.sync.Sink.close<Result<std.json.Value, CdpError>>(tx)
+        std.sync.Sink.release<Result<std.json.Value, CdpError>>(move tx)
+        return
+    }
+
+    let method_opt: Option<str> = match msg.get_view("method") {
+        .Some(mv) => mv.as_str(),
+        .None => .None,
+    }
+    if method_opt is .Some(ev_method) {
+        let params: std.json.Value = match msg.get_view("params") {
+            .Some(pv) => pv.to_owned(),
+            .None => empty_json_object(),
+        }
+        std.sync.Shared.with_mutex<CdpSessionState, ()>(s.state, |mut st: CdpSessionState| {
+            let listeners = std.Vec.view_linear<CdpListener>(st.listeners)
+            for i in 0u64..listeners.len() {
+                if listeners[i].method == ev_method {
+                    let _ = listeners[i].tx.try_send(params.clone())
+                }
+            }
+        })
+    }
+}
+
+priv fn cdp_reader_loop(s: CdpSession) needs { CdpSocket } {
+    while !session_is_closed_flag(s) {
+        let recv_res: Result<CdpRecv, CdpError> = try {
+            .Ok(CdpSocket.recv_text(CDP_RECV_SLICE_MS)?)
+        } catch {
+            err => .Err(err),
+        }
+        match recv_res {
+            .Ok(CdpRecv.TimedOut) => {}
+            .Ok(CdpRecv.Closed) => {
+                cdp_fail_all_pending(s, "socket closed")
+                break
+            }
+            .Err(_) => {
+                cdp_fail_all_pending(s, "socket error")
+                break
+            }
+            .Ok(CdpRecv.Frame(text)) => {
+                cdp_handle_frame(s, text)
+            }
+        }
+    }
+}
+
+priv fn cdp_stop_and_join(s: CdpSession, move reader: std.tasks.Task<(), std.tasks.NoError>)
+    needs { CdpSocket, std.tasks.Tasks } {
+    CdpSession.close(s)
+    std.tasks.Task.join_ok<()>(move reader)
+}
+
+pub fn CdpSession.is_closed(s: CdpSession) -> bool {
+    session_is_closed_flag(s)
+}
+
+/// Idempotently closes the session, immediately rejecting all pending RPC commands and
+/// closing all event subscriber channels and the underlying `CdpSocket`.
+pub fn CdpSession.close(s: CdpSession) needs { CdpSocket } {
+    cdp_fail_all_pending(s, "session closed")
+    CdpSocket.close()
+}
+
+/// Subscribes to CDP events matching `method`, returning a buffered channel of event `params`.
+/// Callers must release the returned channel via `std.sync.Channel.release`.
+pub fn CdpSession.subscribe(s: CdpSession, method: str) -> std.sync.Channel<std.json.Value> {
+    let ch = std.sync.Channel.unbounded<std.json.Value>()
+    let tx = ch.sink()
+    let registered = std.sync.Shared.with_mutex<CdpSessionState, bool>(
+        s.state,
+        |mut st: CdpSessionState| -> bool {
+            if st.closed {
+                std.sync.Sink.close<std.json.Value>(tx)
+                std.sync.Sink.release<std.json.Value>(move tx)
+                false
+            } else {
+                std.Vec.push_linear<CdpListener>(mut st.listeners, CdpListener {
+                    method: method.clone(),
+                    tx: move tx,
+                })
+                true
+            }
+        },
+    )
+    if !registered {
+        std.sync.Channel.close<std.json.Value>(ch)
+    }
+    ch
+}
+
+/// Sends a CDP JSON-RPC command and awaits its matching response by `id` up to `timeout_ms`.
+/// Never logs command params or results.
+pub fn CdpSession.send(
+    s: CdpSession,
+    method: str,
+    params_json: str = "{}",
+    timeout_ms: u64 = CDP_DEFAULT_COMMAND_TIMEOUT_MS,
+) -> std.json.Value needs { CdpSocket, std.sys.Clock } fails { CdpError } {
+    let _ = std.sys.Clock.now()
+    let id = session_next_id(s)
+    let rx = std.sync.Channel.new<Result<std.json.Value, CdpError>>(1u64)
+    defer std.sync.Channel.release<Result<std.json.Value, CdpError>>(move rx)
+    let tx = rx.sink()
+
+    let registered = std.sync.Shared.with_mutex<CdpSessionState, bool>(
+        s.state,
+        |mut st: CdpSessionState| -> bool {
+            if st.closed {
+                std.sync.Sink.close<Result<std.json.Value, CdpError>>(tx)
+                std.sync.Sink.release<Result<std.json.Value, CdpError>>(move tx)
+                false
+            } else {
+                std.Vec.push_linear<CdpPending>(mut st.pending, CdpPending {
+                    id,
+                    method: method.clone(),
+                    tx: move tx,
+                })
+                true
+            }
+        },
+    )
+    if !registered {
+        fail CdpError.Closed { method: method.clone(), reason: "session is closed" }
+    }
+
+    let trimmed_params = params_json.trim()
+    let params_body = if trimmed_params.is_empty() { "{}" } else { trimmed_params }
+    let encoded_method = std.json.encode(method)
+    let frame = "{\"id\":${id},\"method\":${encoded_method},\"params\":${params_body}}"
+
+    let send_res: Result<(), CdpError> = try {
+        CdpSocket.send_text(frame)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if send_res is .Err(send_err) {
+        let removed = cdp_take_pending(s, id)
+        match move removed {
+            .Some(CdpPending { id: _, method: _, tx: stale_tx }) => {
+                std.sync.Sink.close<Result<std.json.Value, CdpError>>(stale_tx)
+                std.sync.Sink.release<Result<std.json.Value, CdpError>>(move stale_tx)
+            }
+            .None => {}
+        }
+        match send_err {
+            CdpError.Closed { method: _, reason } => {
+                fail CdpError.Closed { method: method.clone(), reason }
+            }
+            CdpError.Timeout { method: _, timeout_ms: t } => {
+                fail CdpError.Timeout { method: method.clone(), timeout_ms: t }
+            }
+            CdpError.Protocol { method: _, code, message } => {
+                fail CdpError.Protocol { method: method.clone(), code, message }
+            }
+            CdpError.Transport { message } => {
+                fail CdpError.Transport { message }
+            }
+        }
+    }
+
+    let wait_res = rx.recv_timeout(ms_to_ns_sat(timeout_ms))
+
+    match wait_res {
+        .Ok(.Ok(val)) => val.clone(),
+        .Ok(.Err(err)) => fail err.clone(),
+        .Err(std.sync.RecvTimeoutError.Timeout) => {
+            let removed = cdp_take_pending(s, id)
+            match move removed {
+                .Some(CdpPending { id: _, method: _, tx: stale_tx }) => {
+                    std.sync.Sink.close<Result<std.json.Value, CdpError>>(stale_tx)
+                    std.sync.Sink.release<Result<std.json.Value, CdpError>>(move stale_tx)
+                }
+                .None => {}
+            }
+            fail CdpError.Timeout { method: method.clone(), timeout_ms }
+        }
+        .Err(std.sync.RecvTimeoutError.Closed) => {
+            let removed = cdp_take_pending(s, id)
+            match move removed {
+                .Some(CdpPending { id: _, method: _, tx: stale_tx }) => {
+                    std.sync.Sink.close<Result<std.json.Value, CdpError>>(stale_tx)
+                    std.sync.Sink.release<Result<std.json.Value, CdpError>>(move stale_tx)
+                }
+                .None => {}
+            }
+            fail CdpError.Closed { method: method.clone(), reason: "session closed" }
+        }
+    }
+}
+
+/// Runs `body` with an active multiplexing `CdpSession` and a scoped background reader task.
+/// Guarantees that the session is closed and the reader task joins before returning or failing.
+@inline
+pub fn with_cdp_session<R>(body: |CdpSession| -> R from { body } fails E) -> R
+    needs { CdpSocket, std.tasks.Tasks }
+    fails E {
+    let session = cdp_session_new()
+    defer CdpSession.release(move session)
+    scope {
+        let reader = fork { cdp_reader_loop(session) }
+        defer cdp_stop_and_join(session, move reader)
+        body(session)?
+    }
+}

@@ -1,0 +1,555 @@
+namespace slack_blood
+
+pub const CONFIG_DIR_ENV: str = "SLACK_BLOOD_CONFIG_DIR"
+pub const WORKSPACE_ENV: str = "SLACK_BLOOD_WORKSPACE"
+pub const TOKEN_ENV: str = "SLACK_BLOOD_TOKEN"
+pub const BOT_TOKEN_ENV: str = "SLACK_BOT_TOKEN"
+pub const BROWSER_PROFILE_ENV: str = "SLACK_BLOOD_BROWSER_PROFILE"
+pub const KEYCHAIN_SERVICE: str = "slack-blood"
+
+priv fn env_non_empty_trimmed(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                .None
+            } else {
+                .Some(trimmed)
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Resolves the active configuration directory: `SLACK_BLOOD_CONFIG_DIR` if non-empty,
+/// else `<HOME>/.config/slack-blood`.
+pub fn config_dir() -> str needs { std.sys.Env } fails { SlackError } {
+    if env_non_empty_trimmed(CONFIG_DIR_ENV) is .Some(dir) {
+        return dir
+    }
+    if env_non_empty_trimmed("HOME") is .Some(home) {
+        return std.path.join(std.path.join(home, ".config"), "slack-blood")
+    }
+    fail SlackError.invalid_input(
+        "Cannot determine config directory: set ${CONFIG_DIR_ENV} or HOME.",
+    )
+}
+
+pub fn workspaces_file_path(dir: str) -> str {
+    std.path.join(dir, "workspaces.json")
+}
+
+pub fn secrets_file_path(dir: str) -> str {
+    std.path.join(dir, "secrets.json")
+}
+
+pub fn browser_profile_dir() -> str needs { std.sys.Env } fails { SlackError } {
+    if env_non_empty_trimmed(BROWSER_PROFILE_ENV) is .Some(dir) {
+        return dir
+    }
+    let dir = config_dir()?
+    std.path.join(dir, "browser-profile")
+}
+
+/// Persisted `workspaces.json` schema (non-secret metadata only).
+@derive(std.Eq, std.Show, std.Json)
+pub struct WorkspacesFile {
+    @std.Json(omit_empty)
+    pub default_workspace: Option<str> = .None,
+    pub workspaces: Map<str, WorkspaceMetadata> = Map.new<str, WorkspaceMetadata>(),
+}
+
+pub fn empty_workspaces_file() -> WorkspacesFile {
+    WorkspacesFile {
+        default_workspace: .None,
+        workspaces: Map.new<str, WorkspaceMetadata>(),
+    }
+}
+
+/// Loads `workspaces.json`, returning an empty `WorkspacesFile` if missing or corrupt.
+pub fn load_workspaces(path: str) -> WorkspacesFile needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return empty_workspaces_file()
+        }
+        std.Malformed { .. } => {
+            return empty_workspaces_file()
+        }
+    }
+    if text.trim().is_empty() {
+        return empty_workspaces_file()
+    }
+    try {
+        std.json.decode<WorkspacesFile>(text)?
+    } catch {
+        std.json.Bad { .. } => empty_workspaces_file()
+    }
+}
+
+priv fn io_error_to_slack_error(kind: std.sys.IoKind, path: str, action: str) -> SlackError {
+    let code = match kind {
+        .Denied | .NotPermitted => ErrorCode.PermissionDenied,
+        .NotFound => ErrorCode.NotFound,
+        .Invalid => ErrorCode.InvalidInput,
+        .Exists
+        | .NotDir
+        | .IsDir
+        | .Other { .. }
+        | .NotEmpty
+        | .TimedOut
+        | .BrokenPipe
+        | .UnexpectedEof
+        | .WouldBlock => ErrorCode.Unknown,
+    }
+    SlackError {
+        code,
+        message: redact_text("Failed to ${action} ${path}."),
+    }
+}
+
+priv fn secret_error_to_slack_error(err: SecretError) -> SlackError {
+    match err {
+        .Unavailable { backend, message } => {
+            SlackError.auth_failed(
+                "Secret backend '${backend}' is unavailable: ${message}",
+                .None,
+            )
+        }
+        .AccessDenied { backend, message } => {
+            SlackError {
+                code: .PermissionDenied,
+                message: redact_text("Secret backend '${backend}' denied access: ${message}"),
+            }
+        }
+        .InvalidInput { message } => SlackError.invalid_input(message),
+        .Missing { profile, kind } => {
+            SlackError.auth_failed(
+                "Missing '${kind.as_str()}' credential for workspace profile '${profile}'.",
+                .Some("Re-authenticate this workspace to restore stored credentials."),
+            )
+        }
+        .Io { message } => {
+            SlackError {
+                code: .Unknown,
+                message: redact_text("Secret storage error: ${message}"),
+            }
+        }
+    }
+}
+
+/// Persists `workspaces.json` atomically with private (`0600`) file mode.
+pub fn save_workspaces(path: str, data: WorkspacesFile) needs { PrivateFileIo } fails { SlackError } {
+    match std.path.parent_view(path) {
+        .Some(parent) => {
+            if !parent.is_empty() && parent != "." && parent != "/" {
+                try {
+                    PrivateFileIo.ensure_private_dir(parent.to_owned())?
+                } catch {
+                    std.sys.IoError { kind, path: err_path } => {
+                        fail io_error_to_slack_error(kind, err_path, "prepare directory")
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    let encoded = std.json.encode_pretty(data)
+    try {
+        PrivateFileIo.write_private_file(path, std.bytes.of_str(encoded).view_of())?
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            fail io_error_to_slack_error(kind, err_path, "write workspaces file")
+        }
+    }
+}
+
+priv fn same_auth_shape(existing: WorkspaceMetadata, incoming: WorkspaceMetadata) -> bool {
+    if existing.workspace_id != incoming.workspace_id {
+        return false
+    }
+    if existing.auth_type != incoming.auth_type {
+        return false
+    }
+    if incoming.auth_type == "standard" {
+        return existing.token_type == incoming.token_type
+    }
+    true
+}
+
+/// Derives the storage map key for `meta` in `data.workspaces`:
+/// 1. Explicit profile: reuse if free or same `workspace_id`, error on `workspace_id` collision.
+/// 2. Same-identity in-place refresh (`workspace_id`, `auth_type`, `token_type`, and `user_id`;
+///    legacy records without `user_id` refresh in place only when `key == workspace_id`).
+/// 3. Bare `workspace_id` if free.
+/// 4. First free `<workspace_id>-2`, `<workspace_id>-3`, ...
+pub fn derive_storage_key(
+    data: WorkspacesFile,
+    meta: WorkspaceMetadata,
+    explicit_profile: Option<str>,
+) -> str fails { SlackError } {
+    if meta.workspace_id.is_empty() {
+        fail SlackError.invalid_input("Workspace metadata must include a non-empty workspace_id.")
+    }
+    if explicit_profile is .Some(raw) {
+        let name = raw.trim()
+        if name.is_empty() {
+            fail SlackError.invalid_input("Explicit profile name must not be empty.")
+        }
+        if data.workspaces.get_view(name) is .Some(existing) {
+            if existing.workspace_id != meta.workspace_id {
+                fail SlackError.invalid_input(
+                    "Profile '${name}' already belongs to workspace ${existing.workspace_id} and cannot be overwritten by ${meta.workspace_id}.",
+                )
+            }
+        }
+        return name
+    }
+
+    // Pass 1: exact same identity when both records carry user_id.
+    if meta.user_id is .Some(incoming_uid) {
+        for key in data.workspaces.keys_view() {
+            if data.workspaces.get_view(key) is .Some(existing) {
+                if same_auth_shape(existing, meta) && existing.user_id == .Some(incoming_uid.clone()) {
+                    return key.clone()
+                }
+            }
+        }
+    }
+
+    // Pass 2: legacy record at bare workspace_id without user_id.
+    if data.workspaces.get_view(meta.workspace_id) is .Some(existing) {
+        if existing.user_id is .None && same_auth_shape(existing, meta) {
+            return meta.workspace_id.clone()
+        }
+    }
+
+    // Pass 3: bare workspace_id if free.
+    if !data.workspaces.contains(meta.workspace_id) {
+        return meta.workspace_id.clone()
+    }
+
+    // Pass 4: allocate <workspace_id>-2, <workspace_id>-3, ...
+    let suffix: u64 = 2u64
+    while true {
+        let candidate = "${meta.workspace_id}-${suffix}"
+        if !data.workspaces.contains(candidate) {
+            return candidate
+        }
+        suffix = suffix + 1u64
+    }
+    meta.workspace_id.clone()
+}
+
+/// Resolves a workspace selector by exact key -> unique `profile` -> unique `workspace_id`
+/// -> unique `workspace_name`. Fails `InvalidInput` on ambiguity.
+pub fn resolve_workspace_selector(data: WorkspacesFile, selector: str) -> Option<str> fails { SlackError } {
+    if selector.is_empty() {
+        return .None
+    }
+    // 1. Exact map key
+    if data.workspaces.contains(selector) {
+        return .Some(selector.clone())
+    }
+
+    // 2. Unique `profile` field
+    let profile_matches = Vec.new<str>()
+    for key in data.workspaces.keys_view() {
+        if data.workspaces.get_view(key) is .Some(meta) {
+            if meta.profile == .Some(selector.clone()) {
+                profile_matches.push(key.clone())
+            }
+        }
+    }
+    if profile_matches.len() == 1u64 {
+        return .Some(profile_matches[0u64].clone())
+    }
+    if profile_matches.len() > 1u64 {
+        fail SlackError.invalid_input(
+            "Workspace selector '${selector}' is ambiguous across multiple profiles.",
+        )
+    }
+
+    // 3. Unique `workspace_id`
+    let id_matches = Vec.new<str>()
+    for key in data.workspaces.keys_view() {
+        if data.workspaces.get_view(key) is .Some(meta) {
+            if meta.workspace_id == selector {
+                id_matches.push(key.clone())
+            }
+        }
+    }
+    if id_matches.len() == 1u64 {
+        return .Some(id_matches[0u64].clone())
+    }
+    if id_matches.len() > 1u64 {
+        fail SlackError.invalid_input(
+            "Workspace selector '${selector}' is ambiguous (matches multiple profiles for workspace_id '${selector}').",
+        )
+    }
+
+    // 4. Unique `workspace_name`
+    let name_matches = Vec.new<str>()
+    for key in data.workspaces.keys_view() {
+        if data.workspaces.get_view(key) is .Some(meta) {
+            if meta.workspace_name == selector {
+                name_matches.push(key.clone())
+            }
+        }
+    }
+    if name_matches.len() == 1u64 {
+        return .Some(name_matches[0u64].clone())
+    }
+    if name_matches.len() > 1u64 {
+        fail SlackError.invalid_input(
+            "Workspace selector '${selector}' is ambiguous (matches multiple workspaces named '${selector}').",
+        )
+    }
+
+    .None
+}
+
+/// Stores credentials into `SecretStore` BEFORE updating `workspaces.json`.
+pub fn put_workspace(
+    workspaces_path: str,
+    meta: WorkspaceMetadata,
+    creds: WorkspaceCredentials,
+    explicit_profile: Option<str>,
+) -> (str, WorkspaceMetadata) needs { std.sys.Fs, PrivateFileIo, SecretStore } fails { SlackError } {
+    let data = load_workspaces(workspaces_path)
+    let key = derive_storage_key(data, meta, explicit_profile)?
+
+    // Store secrets BEFORE persisting metadata so workspaces.json never references missing secrets.
+    try {
+        store_credentials(key, creds)?
+    } catch {
+        SecretError.Unavailable { backend, message } => {
+            fail secret_error_to_slack_error(SecretError.Unavailable { backend, message })
+        }
+        SecretError.AccessDenied { backend, message } => {
+            fail secret_error_to_slack_error(SecretError.AccessDenied { backend, message })
+        }
+        SecretError.InvalidInput { message } => {
+            fail secret_error_to_slack_error(SecretError.InvalidInput { message })
+        }
+        SecretError.Missing { profile, kind } => {
+            fail secret_error_to_slack_error(SecretError.Missing { profile, kind })
+        }
+        SecretError.Io { message } => {
+            fail secret_error_to_slack_error(SecretError.Io { message })
+        }
+    }
+
+    let stored_profile: Option<str> = if key == meta.workspace_id {
+        .None
+    } else {
+        .Some(key.clone())
+    }
+    let stored_meta = WorkspaceMetadata {
+        workspace_id: meta.workspace_id.clone(),
+        workspace_name: meta.workspace_name.clone(),
+        profile: stored_profile,
+        user_id: meta.user_id.clone(),
+        auth_type: meta.auth_type.clone(),
+        token_type: meta.token_type.clone(),
+        workspace_url: meta.workspace_url.clone(),
+        user_agent: meta.user_agent.clone(),
+        secret_backend: .Some(SecretStore.backend().as_str()),
+    }
+
+    data.workspaces.insert(key.clone(), stored_meta.clone())
+    if data.default_workspace is .None {
+        data.default_workspace = .Some(key.clone())
+    }
+    save_workspaces(workspaces_path, data)?
+    (key, stored_meta)
+}
+
+pub fn set_default_workspace(
+    workspaces_path: str,
+    selector: str,
+) -> str needs { std.sys.Fs, PrivateFileIo } fails { SlackError } {
+    let data = load_workspaces(workspaces_path)
+    let .Some(key) = resolve_workspace_selector(data, selector)? else {
+        fail SlackError.not_found("Workspace '${selector}' not found.")
+    }
+    data.default_workspace = .Some(key.clone())
+    save_workspaces(workspaces_path, data)?
+    key
+}
+
+pub fn remove_workspace(
+    workspaces_path: str,
+    selector: str,
+) -> str needs { std.sys.Fs, PrivateFileIo, SecretStore } fails { SlackError } {
+    let data = load_workspaces(workspaces_path)
+    let .Some(key) = resolve_workspace_selector(data, selector)? else {
+        fail SlackError.not_found("Workspace '${selector}' not found.")
+    }
+    let auth_kind: Option<AuthType> = match data.workspaces.get_view(key) {
+        .Some(meta) => meta.auth_kind(),
+        .None => .None,
+    }
+    try {
+        delete_credentials(key, auth_kind)?
+    } catch {
+        SecretError.Unavailable { backend, message } => {
+            fail secret_error_to_slack_error(SecretError.Unavailable { backend, message })
+        }
+        SecretError.AccessDenied { backend, message } => {
+            fail secret_error_to_slack_error(SecretError.AccessDenied { backend, message })
+        }
+        SecretError.InvalidInput { message } => {
+            fail secret_error_to_slack_error(SecretError.InvalidInput { message })
+        }
+        SecretError.Missing { profile, kind } => {
+            fail secret_error_to_slack_error(SecretError.Missing { profile, kind })
+        }
+        SecretError.Io { message } => {
+            fail secret_error_to_slack_error(SecretError.Io { message })
+        }
+    }
+
+    let _ = data.workspaces.shift_remove(key)
+    if data.default_workspace == .Some(key.clone()) {
+        let remaining = data.workspaces.keys_view()
+        if remaining.len() > 0u64 {
+            data.default_workspace = .Some(remaining[0u64].clone())
+        } else {
+            data.default_workspace = .None
+        }
+    }
+    save_workspaces(workspaces_path, data)?
+    key
+}
+
+pub fn clear_all_workspaces(
+    workspaces_path: str,
+) -> u64 needs { std.sys.Fs, PrivateFileIo, SecretStore } fails { SlackError } {
+    let data = load_workspaces(workspaces_path)
+    let count = data.workspaces.len()
+    let keys = Vec.new<str>()
+    let kinds = Vec.new<Option<AuthType>>()
+    for key in data.workspaces.keys_view() {
+        keys.push(key.clone())
+        let k: Option<AuthType> = match data.workspaces.get_view(key) {
+            .Some(meta) => meta.auth_kind(),
+            .None => .None,
+        }
+        kinds.push(k)
+    }
+    for i in 0u64..keys.len() {
+        try {
+            delete_credentials(keys[i], kinds[i])?
+        } catch {
+            SecretError.Unavailable { backend, message } => {
+                fail secret_error_to_slack_error(SecretError.Unavailable { backend, message })
+            }
+            SecretError.AccessDenied { backend, message } => {
+                fail secret_error_to_slack_error(SecretError.AccessDenied { backend, message })
+            }
+            SecretError.InvalidInput { message } => {
+                fail secret_error_to_slack_error(SecretError.InvalidInput { message })
+            }
+            SecretError.Missing { profile, kind } => {
+                fail secret_error_to_slack_error(SecretError.Missing { profile, kind })
+            }
+            SecretError.Io { message } => {
+                fail secret_error_to_slack_error(SecretError.Io { message })
+            }
+        }
+    }
+    save_workspaces(workspaces_path, empty_workspaces_file())?
+    count
+}
+
+pub enum SelectionDecision {
+    Stored {
+        profile: str,
+        meta: WorkspaceMetadata,
+        source: SelectionSource,
+    },
+    EnvToken {
+        token: std.Redacted<str>,
+        env_var: str,
+    },
+}
+
+/// Resolves the active workspace or environment token with strict 4-tier precedence:
+/// 1. `--workspace` flag (hard error if unknown or ambiguous)
+/// 2. `SLACK_BLOOD_WORKSPACE` env var (hard error if unknown or ambiguous)
+/// 3. `SLACK_BLOOD_TOKEN`, then `SLACK_BOT_TOKEN` (in-memory standard token)
+/// 4. Stored `default_workspace`
+pub fn effective_selection(
+    data: WorkspacesFile,
+    workspace_flag: Option<str>,
+) -> SelectionDecision needs { std.sys.Env } fails { SlackError } {
+    // 1. --workspace flag
+    if workspace_flag is .Some(raw) {
+        let sel = raw.trim()
+        if sel.is_empty() {
+            fail SlackError.invalid_input("Workspace selector flag must not be empty.")
+        }
+        let .Some(key) = resolve_workspace_selector(data, sel)? else {
+            fail SlackError.not_found("Workspace '${sel}' not found.")
+        }
+        let .Some(meta) = data.workspaces.get_view(key) else {
+            fail SlackError.not_found("Workspace '${sel}' not found.")
+        }
+        return SelectionDecision.Stored {
+            profile: key,
+            meta: meta.to_owned(),
+            source: .Flag,
+        }
+    }
+
+    // 2. SLACK_BLOOD_WORKSPACE env var
+    if env_non_empty_trimmed(WORKSPACE_ENV) is .Some(sel) {
+        let .Some(key) = resolve_workspace_selector(data, sel)? else {
+            fail SlackError.not_found("Workspace '${sel}' not found (from ${WORKSPACE_ENV}).")
+        }
+        let .Some(meta) = data.workspaces.get_view(key) else {
+            fail SlackError.not_found("Workspace '${sel}' not found (from ${WORKSPACE_ENV}).")
+        }
+        return SelectionDecision.Stored {
+            profile: key,
+            meta: meta.to_owned(),
+            source: .Env,
+        }
+    }
+
+    // 3. SLACK_BLOOD_TOKEN, then SLACK_BOT_TOKEN
+    if env_non_empty_trimmed(TOKEN_ENV) is .Some(tok) {
+        return SelectionDecision.EnvToken {
+            token: std.Redacted.new(tok),
+            env_var: TOKEN_ENV,
+        }
+    }
+    if env_non_empty_trimmed(BOT_TOKEN_ENV) is .Some(tok) {
+        return SelectionDecision.EnvToken {
+            token: std.Redacted.new(tok),
+            env_var: BOT_TOKEN_ENV,
+        }
+    }
+
+    // 4. Stored default_workspace
+    if data.default_workspace is .Some(def_key) {
+        if data.workspaces.get_view(def_key) is .Some(meta) {
+            return SelectionDecision.Stored {
+                profile: def_key.clone(),
+                meta: meta.to_owned(),
+                source: .Default,
+            }
+        }
+        fail SlackError.auth_failed(
+            "Default workspace '${def_key}' is missing from workspaces.json.",
+            .Some("Run `slack-blood auth login` or set a valid default workspace."),
+        )
+    }
+
+    fail SlackError.auth_failed(
+        "No workspace configured.",
+        .Some("Run `slack-blood auth login` or set ${TOKEN_ENV}."),
+    )
+}

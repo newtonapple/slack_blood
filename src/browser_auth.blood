@@ -1,0 +1,830 @@
+namespace slack_blood
+
+priv const LIVENESS_FAILURES_BEFORE_DEAD: u64 = 4u64
+priv const SETTLE_STABLE_READS_REQUIRED: u64 = 2u64
+priv const CDP_EVAL_TIMEOUT_MS: u64 = 5_000u64
+priv const CDP_COOKIES_TIMEOUT_MS: u64 = 10_000u64
+priv const CDP_CLOSE_ACK_TIMEOUT_MS: u64 = 5_000u64
+
+@derive(std.Eq, std.Show)
+pub struct CdpCookie {
+    pub name: str,
+    pub value: str,
+    pub domain: str,
+    pub path: str,
+    pub partition_top_level_site: Option<str> = .None,
+    pub partition_has_cross_site_ancestor: bool = false,
+    pub partition_opaque: bool = false,
+}
+
+pub struct CapturedWorkspace {
+    pub workspace_url: str,
+    pub xoxc: std.Redacted<str>,
+    pub team_id: Option<str> = .None,
+    pub team_name: Option<str> = .None,
+}
+
+pub struct CapturedWorkspaceAuth {
+    pub workspace_url: str,
+    pub xoxc: std.Redacted<str>,
+    pub team_id: Option<str> = .None,
+    pub team_name: Option<str> = .None,
+    pub dbd: Option<std.Redacted<str>> = .None,
+    pub dbd_scope: Option<DbdDownloadScope> = .None,
+}
+
+pub struct CapturedBrowserAuth {
+    pub xoxd: std.Redacted<str>,
+    pub user_agent: Option<str> = .None,
+    pub workspaces: Vec<CapturedWorkspaceAuth>,
+}
+
+priv fn regex_capture_group(hay: str, pattern: str, group_idx: u64) -> Option<str> {
+    let compiled_opt: Option<regex.Matcher> = try {
+        .Some(regex.Matcher.compile(pattern, regex.CompileOptions { unicode: false })?)
+    } catch {
+        regex.Refused { .. } => .None,
+    }
+    let .Some(matcher) = compiled_opt else {
+        return .None
+    }
+    let .Some(caps) = matcher.captures(hay) else {
+        return .None
+    }
+    caps.text(hay, group_idx)
+}
+
+/// Extracts the canonical Slack workspace origin from a Slack API request URL:
+/// `https://<team>[.enterprise].slack.com/api/...` -> `Some("https://<team>[.enterprise].slack.com")`.
+/// Rejects `app.slack.com` and non-Slack or non-HTTPS URLs via `slack_workspace_origin`.
+pub fn extract_origin_from_api_url(url: str) -> Option<str> {
+    if url.is_empty() {
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(url)
+    let .Some(sub) = regex_capture_group(
+        lower,
+        "^https://([a-z0-9_-]+(\\.enterprise)?)\\.slack\\.com/api/",
+        1u64,
+    ) else {
+        return .None
+    }
+    slack_workspace_origin("https://${sub}.slack.com")
+}
+
+/// Extracts an `xoxc-*` token from an intercepted Slack API POST body across:
+/// 1. `multipart/form-data`
+/// 2. `application/json`
+/// 3. `application/x-www-form-urlencoded`
+pub fn extract_xoxc_from_post_data(post_data: str) -> Option<std.Redacted<str>> {
+    if !post_data.contains("xoxc-") {
+        return .None
+    }
+    // 1. multipart/form-data
+    if regex_capture_group(
+        post_data,
+        "(?s)name=\"token\".*?(xoxc-[A-Za-z0-9-]+)",
+        1u64,
+    ) is .Some(tok) {
+        return .Some(std.Redacted.new(tok))
+    }
+    // 2. application/json
+    if regex_capture_group(
+        post_data,
+        "\"token\"\\s*:\\s*\"(xoxc-[A-Za-z0-9-]+)\"",
+        1u64,
+    ) is .Some(tok) {
+        return .Some(std.Redacted.new(tok))
+    }
+    // 3. application/x-www-form-urlencoded
+    if regex_capture_group(
+        post_data,
+        "(^|&)token=(xoxc-[A-Za-z0-9-]+)",
+        2u64,
+    ) is .Some(tok) {
+        return .Some(std.Redacted.new(tok))
+    }
+    .None
+}
+
+/// Extracts the `xoxd-*` session token from the first `d` cookie on a valid Slack domain,
+/// URL-decoding its value via `std.url.decode_component`.
+pub fn extract_xoxd_from_cookies(cookies: [CdpCookie]) -> Option<std.Redacted<str>> {
+    for c in cookies {
+        if c.name == "d" && !c.value.is_empty() && is_slack_cookie_domain(c.domain) {
+            let decoded: str = ""
+            let ok = try {
+                std.url.decode_component(c.value, mut decoded)?
+                true
+            } catch {
+                std.Malformed { .. } => false,
+            }
+            if ok && decoded.starts_with("xoxd-") {
+                return .Some(std.Redacted.new(decoded))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn dbd_partition_ok(c: CdpCookie) -> bool {
+    if c.partition_opaque || c.partition_has_cross_site_ancestor {
+        return false
+    }
+    match c.partition_top_level_site {
+        .None => true,
+        .Some(site) => site == "https://slack.com",
+    }
+}
+
+priv fn dbd_host_matches(host: str, domain_lower: str) -> bool {
+    if domain_lower.starts_with(".") {
+        let stripped: view str = domain_lower[1u64..domain_lower.len()]
+        host == stripped || host.ends_with(domain_lower)
+    } else {
+        host == domain_lower
+    }
+}
+
+priv fn dbd_path_matches(path: str) -> bool {
+    path.is_empty() || path == "/" || path == "/api" || path == "/api/"
+}
+
+/// Extracts an unambiguous optional `dbd` cookie and its promoted `DbdDownloadScope`
+/// for `workspace_origin`. Returns `.None` if no eligible cookie matches or if multiple
+/// distinct `dbd` values match.
+pub fn extract_dbd_for_workspace(
+    cookies: [CdpCookie],
+    workspace_origin: str,
+) -> Option<(std.Redacted<str>, DbdDownloadScope)> {
+    let .Some(canonical) = slack_workspace_origin(workspace_origin) else {
+        return .None
+    }
+    let parsed_opt: Option<std.url.Url> = try {
+        .Some(std.url.parse(canonical)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(parsed) = parsed_opt else {
+        return .None
+    }
+    let host = std.text.ascii_lower_str(parsed.host)
+
+    let chosen_value: Option<str> = .None
+    let scope: DbdDownloadScope = DbdDownloadScope.Api
+
+    for c in cookies {
+        if c.name != "dbd" || c.domain.is_empty() {
+            continue
+        }
+        if !dbd_partition_ok(c) {
+            continue
+        }
+        if !is_dbd_cookie_value(c.value) {
+            continue
+        }
+        let domain_lower = std.text.ascii_lower_str(c.domain)
+        if !dbd_host_matches(host, domain_lower) || !dbd_path_matches(c.path) {
+            continue
+        }
+        match chosen_value {
+            .None => {
+                chosen_value = .Some(c.value.clone())
+            }
+            .Some(existing) => {
+                if existing != c.value {
+                    return .None
+                }
+            }
+        }
+        if c.path.is_empty() || c.path == "/" {
+            if domain_lower == ".slack.com" {
+                scope = DbdDownloadScope.Files
+            } else if scope == DbdDownloadScope.Api {
+                scope = DbdDownloadScope.Workspace
+            }
+        }
+    }
+
+    match chosen_value {
+        .Some(val) => .Some((std.Redacted.new(val), scope)),
+        .None => .None,
+    }
+}
+
+priv fn workspace_url_for_team(team: std.json.Value) -> Option<str> {
+    let url_opt: Option<str> = match team.get_view("url") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    if url_opt is .Some(raw_url) && !raw_url.is_empty() {
+        // Explicit `url` present: parse origin without falling back to `domain` on failure.
+        let parsed_opt: Option<std.url.Url> = try {
+            .Some(std.url.parse(raw_url)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let .Some(parsed) = parsed_opt else {
+            return .None
+        }
+        return slack_workspace_origin(parsed.origin())
+    }
+
+    let domain_opt: Option<str> = match team.get_view("domain") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    if domain_opt is .Some(raw_domain) && !raw_domain.is_empty() {
+        let encoded: str = ""
+        std.url.encode_component(mut encoded, raw_domain)
+        return slack_workspace_origin("https://${encoded}.slack.com")
+    }
+    .None
+}
+
+/// Parses Slack's `localConfig_v2` JSON string into validated workspace entries.
+pub fn extract_workspaces_from_local_config(raw_json: str) -> Vec<CapturedWorkspace> {
+    let out: Vec<CapturedWorkspace> = []
+    if raw_json.is_empty() {
+        return out
+    }
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.decode<std.json.Value>(raw_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(parsed) = parsed_opt else {
+        return out
+    }
+    let teams_opt = parsed.get_view("teams")
+    let .Some(std.json.Value.Object { keys: _, values }) = teams_opt else {
+        return out
+    }
+    for team in std.buf.view_of(values) {
+        if !team.is_object() {
+            continue
+        }
+        let tok_opt: Option<str> = match team.get_view("token") {
+            .Some(v) => v.as_str(),
+            .None => .None,
+        }
+        let .Some(tok) = tok_opt else {
+            continue
+        }
+        if !tok.starts_with("xoxc-") {
+            continue
+        }
+        let .Some(origin) = workspace_url_for_team(team) else {
+            continue
+        }
+        let team_id: Option<str> = match team.get_view("id") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => if s.is_empty() { .None } else { .Some(s) },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let team_name: Option<str> = match team.get_view("name") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => if s.is_empty() { .None } else { .Some(s) },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        out.push(CapturedWorkspace {
+            workspace_url: origin,
+            xoxc: std.Redacted.new(tok),
+            team_id,
+            team_name,
+        })
+    }
+    out
+}
+
+/// Merges workspaces from `localConfig_v2` and intercepted API requests keyed by `workspace_url`.
+/// Intercepted `xoxc` overrides `localConfig_v2` while preserving `team_id` and `team_name`.
+pub fn merge_captured_workspaces(
+    from_local: Vec<CapturedWorkspace>,
+    intercepted: Vec<CapturedWorkspace>,
+) -> Vec<CapturedWorkspace> {
+    let out: Vec<CapturedWorkspace> = []
+    let index_by_url = Map.new<str, u64>()
+
+    for ws in from_local {
+        let key = ws.workspace_url.clone()
+        let xoxc_val = std.Redacted.new(ws.xoxc.expose().to_owned())
+        let existing_idx: Option<u64> = index_by_url.lookup(key)
+        match existing_idx {
+            .Some(idx) => {
+                out[idx].xoxc = xoxc_val
+                if ws.team_id is .Some(tid) {
+                    out[idx].team_id = .Some(tid.clone())
+                }
+                if ws.team_name is .Some(tname) {
+                    out[idx].team_name = .Some(tname.clone())
+                }
+            }
+            .None => {
+                let idx = out.len()
+                out.push(CapturedWorkspace {
+                    workspace_url: ws.workspace_url.clone(),
+                    xoxc: xoxc_val,
+                    team_id: ws.team_id.clone(),
+                    team_name: ws.team_name.clone(),
+                })
+                index_by_url.insert(move key, idx)
+            }
+        }
+    }
+
+    for ws in intercepted {
+        let key = ws.workspace_url.clone()
+        let xoxc_val = std.Redacted.new(ws.xoxc.expose().to_owned())
+        let existing_idx: Option<u64> = index_by_url.lookup(key)
+        match existing_idx {
+            .Some(idx) => {
+                out[idx].xoxc = xoxc_val
+                if ws.team_id is .Some(tid) {
+                    out[idx].team_id = .Some(tid.clone())
+                }
+                if ws.team_name is .Some(tname) {
+                    out[idx].team_name = .Some(tname.clone())
+                }
+            }
+            .None => {
+                let idx = out.len()
+                out.push(CapturedWorkspace {
+                    workspace_url: ws.workspace_url.clone(),
+                    xoxc: xoxc_val,
+                    team_id: ws.team_id.clone(),
+                    team_name: ws.team_name.clone(),
+                })
+                index_by_url.insert(move key, idx)
+            }
+        }
+    }
+
+    out
+}
+
+/// Parses a CDP `Storage.getCookies` or `Network.getCookies` result payload into `CdpCookie` records.
+pub fn parse_cdp_cookies(result: std.json.Value) -> Vec<CdpCookie> {
+    let out: Vec<CdpCookie> = []
+    let .Some(cookies_val) = result.get_view("cookies") else {
+        return out
+    }
+    if !cookies_val.is_array() {
+        return out
+    }
+    let count = cookies_val.len()
+    for i in 0u64..count {
+        let .Some(item) = cookies_val.at_view(i) else {
+            continue
+        }
+        if !item.is_object() {
+            continue
+        }
+        let name: str = match item.get_view("name") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let value: str = match item.get_view("value") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let domain: str = match item.get_view("domain") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let path: str = match item.get_view("path") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let partition_opaque: bool = match item.get_view("partitionKeyOpaque") {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        }
+        let partition_top_level_site: Option<str> = .None
+        let partition_has_cross_site_ancestor: bool = false
+        if item.get_view("partitionKey") is .Some(pk) {
+            if pk.is_object() {
+                partition_top_level_site = match pk.get_view("topLevelSite") {
+                    .Some(v) => match v.as_str() {
+                        .Some(s) => if s.is_empty() { .None } else { .Some(s) },
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                partition_has_cross_site_ancestor = match pk.get_view("hasCrossSiteAncestor") {
+                    .Some(v) => v.as_bool() ?? false,
+                    .None => false,
+                }
+            } else if pk.as_str() is .Some(pk_str) && !pk_str.is_empty() {
+                partition_top_level_site = .Some(pk_str)
+            }
+        }
+        out.push(CdpCookie {
+            name,
+            value,
+            domain,
+            path,
+            partition_top_level_site,
+            partition_has_cross_site_ancestor,
+            partition_opaque,
+        })
+    }
+    out
+}
+
+/// Sends CDP `Browser.close` with a 5s acknowledgment timeout.
+/// Returns `true` iff the browser acknowledged graceful shutdown before timeout.
+pub fn request_browser_close(session: CdpSession) -> bool needs { CdpSocket, std.sys.Clock } {
+    try {
+        let _ = session.send("Browser.close", "{}", CDP_CLOSE_ACK_TIMEOUT_MS)?
+        true
+    } catch {
+        CdpError.Closed { .. }
+        | CdpError.Timeout { .. }
+        | CdpError.Protocol { .. }
+        | CdpError.Transport { .. } => false,
+    }
+}
+
+priv fn is_rejected_token(tok: str, rejected: [str]) -> bool {
+    for r in rejected {
+        if r == tok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_workspace_origin(list: [CapturedWorkspace], origin: str) -> bool {
+    for ws in list {
+        if ws.workspace_url == origin {
+            return true
+        }
+    }
+    false
+}
+
+priv fn drain_intercepted_requests(
+    sub: std.sync.Channel<std.json.Value>,
+    mut intercepted: Vec<CapturedWorkspace>,
+    rejected: [str],
+) {
+    loop {
+        match sub.try_recv() {
+            .Ok(params) => {
+                let .Some(req) = params.get_view("request") else {
+                    continue
+                }
+                let url_opt: Option<str> = match req.get_view("url") {
+                    .Some(v) => v.as_str(),
+                    .None => .None,
+                }
+                let .Some(url) = url_opt else {
+                    continue
+                }
+                let .Some(origin) = extract_origin_from_api_url(url) else {
+                    continue
+                }
+                if has_workspace_origin(intercepted.view_of(), origin) {
+                    continue
+                }
+                let post_opt: Option<str> = match req.get_view("postData") {
+                    .Some(v) => v.as_str(),
+                    .None => .None,
+                }
+                let .Some(post_data) = post_opt else {
+                    continue
+                }
+                let .Some(tok) = extract_xoxc_from_post_data(post_data) else {
+                    continue
+                }
+                let tok_view: view str = tok.expose()
+                if is_rejected_token(tok_view.to_owned(), rejected) {
+                    continue
+                }
+                intercepted.push(CapturedWorkspace {
+                    workspace_url: origin,
+                    xoxc: tok,
+                })
+            }
+            .Err(std.sync.TryRecvError.Empty) | .Err(std.sync.TryRecvError.Closed) => {
+                break
+            }
+        }
+    }
+}
+
+priv enum LocalConfigPoll {
+    Ok(Vec<CapturedWorkspace>),
+    TransientErr,
+    Closed,
+}
+
+priv fn read_local_config_workspaces(
+    session: CdpSession,
+    rejected: [str],
+) -> LocalConfigPoll needs { CdpSocket, std.sys.Clock } {
+    let params = "{\"expression\":\"localStorage.getItem('localConfig_v2')\",\"returnByValue\":true}"
+    let res: Result<std.json.Value, CdpError> = try {
+        .Ok(session.send("Runtime.evaluate", params, CDP_EVAL_TIMEOUT_MS)?)
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Err(CdpError.Closed { .. }) => LocalConfigPoll.Closed,
+        .Err(CdpError.Timeout { .. })
+        | .Err(CdpError.Protocol { .. })
+        | .Err(CdpError.Transport { .. }) => LocalConfigPoll.TransientErr,
+        .Ok(val) => {
+            if val.get_view("exceptionDetails") is .Some(_) {
+                return LocalConfigPoll.TransientErr
+            }
+            let raw_opt: Option<str> = match val.get_view("result") {
+                .Some(r) => match r.get_view("value") {
+                    .Some(v) => v.as_str(),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            let .Some(raw) = raw_opt else {
+                return LocalConfigPoll.Ok([])
+            }
+            let all_ws = extract_workspaces_from_local_config(raw)
+            let filtered: Vec<CapturedWorkspace> = []
+            for ws in move all_ws {
+                let tok_view: view str = ws.xoxc.expose()
+                if !is_rejected_token(tok_view.to_owned(), rejected) {
+                    filtered.push(move ws)
+                }
+            }
+            LocalConfigPoll.Ok(filtered)
+        }
+    }
+}
+
+priv fn probe_page_liveness(session: CdpSession) -> bool needs { CdpSocket, std.sys.Clock } {
+    let params = "{\"expression\":\"1\",\"returnByValue\":true}"
+    try {
+        let _ = session.send("Runtime.evaluate", params, CDP_EVAL_TIMEOUT_MS)?
+        true
+    } catch {
+        CdpError.Closed { .. }
+        | CdpError.Timeout { .. }
+        | CdpError.Protocol { .. }
+        | CdpError.Transport { .. } => false,
+    }
+}
+
+priv fn read_browser_cookies(session: CdpSession) -> (Vec<CdpCookie>, Option<std.Redacted<str>>)
+    needs { CdpSocket, std.sys.Clock } {
+    let storage_res: Result<std.json.Value, CdpError> = try {
+        .Ok(session.send("Storage.getCookies", "{}", CDP_COOKIES_TIMEOUT_MS)?)
+    } catch {
+        err => .Err(err),
+    }
+    if storage_res is .Ok(storage_val) {
+        let storage_cookies = parse_cdp_cookies(storage_val)
+        let storage_xoxd = extract_xoxd_from_cookies(storage_cookies.view_of())
+        if storage_xoxd is .Some(_) {
+            return (storage_cookies, storage_xoxd)
+        }
+    }
+
+    let net_res: Result<std.json.Value, CdpError> = try {
+        .Ok(session.send("Network.getCookies", "{}", CDP_COOKIES_TIMEOUT_MS)?)
+    } catch {
+        err => .Err(err),
+    }
+    if net_res is .Ok(net_val) {
+        let net_cookies = parse_cdp_cookies(net_val)
+        let net_xoxd = extract_xoxd_from_cookies(net_cookies.view_of())
+        return (net_cookies, net_xoxd)
+    }
+
+    ([], .None)
+}
+
+priv fn read_page_user_agent(session: CdpSession) -> Option<str> needs { CdpSocket, std.sys.Clock } {
+    let params = "{\"expression\":\"navigator.userAgent\",\"returnByValue\":true}"
+    let res: Result<std.json.Value, CdpError> = try {
+        .Ok(session.send("Runtime.evaluate", params, CDP_EVAL_TIMEOUT_MS)?)
+    } catch {
+        err => .Err(err),
+    }
+    let .Ok(val) = res else {
+        return .None
+    }
+    let raw_opt: Option<str> = match val.get_view("result") {
+        .Some(r) => match r.get_view("value") {
+            .Some(v) => v.as_str(),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    match raw_opt {
+        .Some(raw) => sanitize_user_agent(raw),
+        .None => .None,
+    }
+}
+
+priv fn map_cdp_to_browser_error(err: CdpError) -> BrowserError {
+    match err {
+        CdpError.Closed { .. } => BrowserError.BrowserClosed,
+        CdpError.Timeout { method, timeout_ms } => BrowserError.Cdp {
+            message: "CDP command ${method} timed out after ${timeout_ms}ms",
+        },
+        CdpError.Protocol { method, code, message } => BrowserError.Cdp {
+            message: redact_text("CDP protocol error in ${method} (${code}): ${message}"),
+        },
+        CdpError.Transport { message } => BrowserError.Cdp {
+            message: redact_text("CDP transport error: ${message}"),
+        },
+    }
+}
+
+priv fn add_ns_sat(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a <= b { std.u64.MAX } else { a + b }
+}
+
+priv fn ms_to_ns_budget(ms: u64) -> u64 {
+    let max_ms = std.u64.MAX / 1_000_000u64
+    if ms >= max_ms { std.u64.MAX } else { ms * 1_000_000u64 }
+}
+
+priv fn capture_on_session(
+    session: CdpSession,
+    start_url: str,
+    timeout_ms: u64,
+    rejected_xoxc: [str],
+    poll_interval_ms: u64,
+    settle_budget_ms: u64,
+) -> CapturedBrowserAuth needs { CdpSocket, std.sys.Clock } fails { BrowserError } {
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = add_ns_sat(start_ns, ms_to_ns_budget(timeout_ms))
+
+    // Subscribe BEFORE enabling Network so early API requests are never missed.
+    let req_sub = session.subscribe("Network.requestWillBeSent")
+    defer std.sync.Channel.release<std.json.Value>(move req_sub)
+
+    try {
+        let _ = session.send("Network.enable", "{}")?
+        let _ = session.send("Runtime.enable", "{}")?
+        let nav_params = "{\"url\":${std.json.encode(start_url)}}"
+        let _ = session.send("Page.navigate", nav_params)?
+    } catch {
+        err => fail map_cdp_to_browser_error(err),
+    }
+
+    let intercepted: Vec<CapturedWorkspace> = []
+    let from_local: Vec<CapturedWorkspace> = []
+    let liveness_failures: u64 = 0u64
+
+    // 1. Wait until at least one non-rejected workspace is captured.
+    loop {
+        drain_intercepted_requests(req_sub, mut intercepted, rejected_xoxc)
+        match read_local_config_workspaces(session, rejected_xoxc) {
+            LocalConfigPoll.Closed => fail BrowserError.BrowserClosed,
+            LocalConfigPoll.Ok(ws) => {
+                from_local = ws
+            }
+            LocalConfigPoll.TransientErr => {}
+        }
+        drain_intercepted_requests(req_sub, mut intercepted, rejected_xoxc)
+        if !from_local.is_empty() || !intercepted.is_empty() {
+            break
+        }
+        if session.is_closed() {
+            fail BrowserError.BrowserClosed
+        }
+        if probe_page_liveness(session) {
+            liveness_failures = 0u64
+        } else {
+            if session.is_closed() {
+                fail BrowserError.BrowserClosed
+            }
+            liveness_failures = liveness_failures + 1u64
+            if liveness_failures >= LIVENESS_FAILURES_BEFORE_DEAD {
+                fail BrowserError.BrowserClosed
+            }
+        }
+
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            fail BrowserError.CaptureTimeout { timeout_ms }
+        }
+        let rem_ms = (deadline_ns - now + 999_999u64) / 1_000_000u64
+        let sleep_ms = std.num.min(poll_interval_ms, rem_ms)
+        if sleep_ms > 0u64 {
+            std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
+        }
+        drain_intercepted_requests(req_sub, mut intercepted, rejected_xoxc)
+        if !intercepted.is_empty() {
+            break
+        }
+    }
+
+    // 2. Settle loop: wait up to `settle_budget_ms` until 2 consecutive `localConfig_v2` reads
+    //    show no workspace count growth.
+    let settle_now = std.sys.Clock.now()
+    let settle_end_ns = std.num.min(add_ns_sat(settle_now, ms_to_ns_budget(settle_budget_ms)), deadline_ns)
+    let stable_reads: u64 = 0u64
+    while stable_reads < SETTLE_STABLE_READS_REQUIRED {
+        let now = std.sys.Clock.now()
+        if now >= settle_end_ns {
+            break
+        }
+        let rem_ms = (settle_end_ns - now + 999_999u64) / 1_000_000u64
+        let sleep_ms = std.num.min(poll_interval_ms, rem_ms)
+        if sleep_ms > 0u64 {
+            std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
+        }
+        drain_intercepted_requests(req_sub, mut intercepted, rejected_xoxc)
+        match read_local_config_workspaces(session, rejected_xoxc) {
+            LocalConfigPoll.Closed => fail BrowserError.BrowserClosed,
+            LocalConfigPoll.Ok(latest) => {
+                if latest.len() > from_local.len() {
+                    from_local = latest
+                    stable_reads = 0u64
+                } else {
+                    if !latest.is_empty() {
+                        from_local = latest
+                    }
+                    stable_reads = stable_reads + 1u64
+                }
+            }
+            LocalConfigPoll.TransientErr => {
+                stable_reads = stable_reads + 1u64
+            }
+        }
+    }
+    drain_intercepted_requests(req_sub, mut intercepted, rejected_xoxc)
+
+    // 3. Merge workspaces.
+    let merged = merge_captured_workspaces(from_local, intercepted)
+    if merged.is_empty() {
+        fail BrowserError.NoWorkspaces
+    }
+
+    // 4. Fetch cookies (`Storage.getCookies`, falling back to `Network.getCookies`).
+    let (cookies, xoxd_opt) = read_browser_cookies(session)
+    let .Some(xoxd) = xoxd_opt else {
+        if session.is_closed() {
+            fail BrowserError.BrowserClosed
+        }
+        fail BrowserError.NoCookie
+    }
+
+    // 5. Attach per-workspace optional `dbd` cookie and download scope.
+    let workspaces: Vec<CapturedWorkspaceAuth> = []
+    for ws in move merged {
+        let (dbd, dbd_scope): (Option<std.Redacted<str>>, Option<DbdDownloadScope>) = match extract_dbd_for_workspace(cookies.view_of(), ws.workspace_url) {
+            .Some((d, sc)) => (.Some(d), .Some(sc)),
+            .None => (.None, .None),
+        }
+        workspaces.push(CapturedWorkspaceAuth {
+            workspace_url: ws.workspace_url,
+            xoxc: ws.xoxc,
+            team_id: ws.team_id,
+            team_name: ws.team_name,
+            dbd,
+            dbd_scope,
+        })
+    }
+
+    // 6. Read and sanitize page `navigator.userAgent`.
+    let user_agent = read_page_user_agent(session)
+
+    CapturedBrowserAuth {
+        xoxd,
+        user_agent,
+        workspaces,
+    }
+}
+
+/// Captures Slack browser session credentials (`xoxc`, `xoxd`, optional `dbd`, `user_agent`)
+/// over the ambient `CdpSocket` using only the 7 approved CDP methods + `Network.requestWillBeSent`.
+pub fn capture_slack_tokens_over_cdp(
+    start_url: str,
+    timeout_ms: u64,
+    rejected_xoxc: Vec<str>,
+    poll_interval_ms: u64 = 500u64,
+    settle_budget_ms: u64 = 3_000u64,
+) -> CapturedBrowserAuth
+    needs { CdpSocket, std.tasks.Tasks, std.sys.Clock }
+    fails { BrowserError } {
+    with_cdp_session<CapturedBrowserAuth>(|session: CdpSession| -> CapturedBrowserAuth {
+        capture_on_session(
+            session,
+            start_url,
+            timeout_ms,
+            rejected_xoxc.view_of(),
+            poll_interval_ms,
+            settle_budget_ms,
+        )?
+    })
+}
