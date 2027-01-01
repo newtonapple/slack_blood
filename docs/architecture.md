@@ -6,6 +6,61 @@ It is ported from [`shaharia-lab/slackcli`](https://github.com/shaharia-lab/slac
 
 ---
 
+## File & Folder Structure
+
+### Repository Layout
+
+```text
+.
+├── AGENTS.md                   # Coding-agent instructions, Blood workflow, and commit conventions
+├── LICENSE                     # MIT License (upstream slackcli + slack-blood)
+├── README.md                   # Project overview, auth guide, CLI/MCP reference, and benchmarks
+├── SKILL.md                    # Agent skill doc for operating slack-blood safely
+├── package.blood               # Blood package manifest, dependencies, and capabilities
+├── package.lock                # Locked Blood package graph
+├── bin/                        # Compiled native binary output (gitignored; bin/slack-blood)
+├── docs/
+│   ├── architecture.md         # System architecture, module map, and data flows (this file)
+│   ├── authentication.md       # Auth types, CDP capture, Keychain/file store, headless refresh
+│   └── benchmarks.md           # Offline benchmark methodology and slack-blood vs slackcli results
+└── src/
+    ├── main.blood              # Entrypoint providing live OS, HTTP, MCP, and refresh layers
+    ├── cli.blood               # CLI subcommands, flag parsing, NDJSON --stream, watch, SecretStoreRouter
+    ├── mcp_server.blood        # 30-tool MCP stdio JSON-RPC server
+    ├── guide.blood             # Built-in 12-topic `slack-blood guide` engine
+    ├── json_fields.blood       # `--fields` dot-path parser and envelope-preserving JSON projector
+    ├── slack_client.blood      # Dual-auth Slack HTTP transport, rate limiter, retry split
+    ├── workflows.blood         # Drafts, unread catch-up/streaming, watch polling, search, users, team
+    ├── files.blood             # Secure file downloads, inline text read, 3-step external uploads
+    ├── targets.blood           # Slack URL/ID/#channel/@user resolution and bounded 900s cache.json
+    ├── mrkdwn.blood            # Mention resolution and Slack mrkdwn <-> Block Kit rich_text
+    ├── session_refresh.blood   # SingleFlight + 0600 OS flock automatic headless session renewal
+    ├── browser_auth.blood      # 7-call CDP token capture and interactive stale-session retry
+    ├── browser_launcher.blood  # Chromium discovery, .slack-blood-owned sentinel, isolated spawn
+    ├── cdp.blood               # Minimal Chrome DevTools Protocol multiplexer over http.WsConn
+    ├── workspaces.blood        # workspaces.json CRUD, key derivation, 4-tier workspace selection
+    ├── secrets.blood           # PrivateFileIo (0700/0600) and SecretStore (File, Keychain, Memory)
+    ├── multipart.blood         # Collision-free multipart form-data encoder
+    ├── redaction.blood         # Secret scrubbing and strict Slack origin/cookie validators
+    ├── errors.blood            # SlackError, 9 ErrorCodes, retryability, JSON stderr serialization
+    ├── types.blood             # Shared auth, workspace metadata, and Redacted credential types
+    └── *_tests.blood           # Colocated offline unit/integration tests (+ 1 network api.test smoke)
+```
+
+### Runtime Config Layout (`~/.config/slack-blood/`, override via `SLACK_BLOOD_CONFIG_DIR`)
+
+```text
+~/.config/slack-blood/                  # 0700 directory
+├── workspaces.json                     # 0600 non-secret profile metadata & default_workspace
+├── secrets.json                        # 0600 file-backend secrets (empty `{}` when using Keychain)
+├── cache.json                          # 0600 bounded 900s TTL channel/user lookup cache
+├── browser-profile.refresh.lock        # 0600 OS flock lockfile for cross-process refresh serialization
+└── browser-profile/                    # 0700 dedicated Chromium profile (isolated from personal Chrome)
+    └── .slack-blood-owned              # Ownership sentinel required before launch or cleanup
+```
+
+---
+
 ## Module Map (`src/`)
 
 | Module | Responsibility | Tests |
