@@ -346,6 +346,60 @@ pub fn SlackClient.origin(c: SlackClient) -> Option<str> {
     c.browser_origin.clone()
 }
 
+pub fn SlackClient.with_credentials(c: SlackClient, creds: WorkspaceCredentials) -> SlackClient fails { SlackError } {
+    SlackClient.new(creds, c.workspace_name, c.retry)?
+}
+
+pub fn SlackClient.credentials_match(c: SlackClient, other: WorkspaceCredentials) -> bool {
+    same_workspace_creds(c.creds, other)
+}
+
+/// Builds authenticated HTTP headers for a validated `https://*.slack.com` file download hop.
+/// Enforces `dbd_download_scope`:
+/// - `Api`: never sends `dbd` on file downloads
+/// - `Workspace`: sends `dbd` only to the workspace's exact canonical origin
+/// - `Files` (or `None` default): sends `dbd` to the workspace origin or `https://files.slack.com`
+pub fn SlackClient.file_auth_headers(c: SlackClient, target_origin: str) -> Vec<(str, str)> {
+    let lower_origin = std.text.ascii_lower_str(target_origin)
+    match c.creds {
+        .Standard { token, token_type: _ } => {
+            let tok: view str = token.expose()
+            [("Authorization", "Bearer ${tok}")]
+        }
+        .Browser { workspace_url: _, xoxc: _, xoxd, dbd, dbd_scope, user_agent: _ } => {
+            let scope = dbd_scope ?? DbdDownloadScope.Files
+            let include_dbd = match scope {
+                .Api => false,
+                .Workspace => match c.browser_origin {
+                    .Some(ws_origin) => lower_origin == std.text.ascii_lower_str(ws_origin),
+                    .None => false,
+                },
+                .Files => {
+                    let is_ws = match c.browser_origin {
+                        .Some(ws_origin) => lower_origin == std.text.ascii_lower_str(ws_origin),
+                        .None => false,
+                    }
+                    is_ws || lower_origin == "https://files.slack.com"
+                }
+            }
+            let dbd_for_hop: Option<std.Redacted<str>> = if include_dbd {
+                match dbd {
+                    .Some(r) => .Some(std.Redacted.new<str>(r.expose().to_owned())),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            let cookie = build_browser_cookie_header(xoxd.expose(), dbd_for_hop)
+            [
+                ("Cookie", cookie),
+                ("Origin", "https://app.slack.com"),
+                ("User-Agent", c.browser_ua.clone()),
+            ]
+        }
+    }
+}
+
 priv fn validate_method_name(method: str) fails { SlackError } {
     let n: u64 = method.len()
     if n == 0u64 {

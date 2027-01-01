@@ -176,6 +176,30 @@ pub fn WorkspaceCredentials.auth_type(creds: WorkspaceCredentials) -> AuthType {
     }
 }
 
+/// Returns true iff two `WorkspaceCredentials` values hold identical secret tokens/cookies.
+pub fn same_workspace_creds(a: WorkspaceCredentials, b: WorkspaceCredentials) -> bool {
+    match (a, b) {
+        (
+            .Standard { token: ta, token_type: tta },
+            .Standard { token: tb, token_type: ttb },
+        ) => tta == ttb && ta.eq_str(tb.expose()),
+        (
+            .Browser { workspace_url: ua, xoxc: ca, xoxd: da, dbd: dbda, dbd_scope: _, user_agent: _ },
+            .Browser { workspace_url: ub, xoxc: cb, xoxd: db, dbd: dbdb, dbd_scope: _, user_agent: _ },
+        ) => {
+            if ua != ub || !ca.eq_str(cb.expose()) || !da.eq_str(db.expose()) {
+                return false
+            }
+            match (dbda, dbdb) {
+                (.None, .None) => true,
+                (.Some(x), .Some(y)) => x.eq_str(y.expose()),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Fully resolved workspace ready to construct a `SlackClient`.
 pub struct ResolvedWorkspace {
     pub profile: str,
