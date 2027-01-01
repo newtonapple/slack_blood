@@ -1,6 +1,6 @@
 Package {
     name: "slack_blood"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "slack_blood.main"
     ffi: Ffi {}
     deps: [

@@ -178,11 +178,11 @@ test "cli: --help, subcommand --help, --version, and parse errors respect exit c
         assert help_out.contains("Examples:")
         assert std.sys.Stdio.Capture.stderr_text()? == ""
 
-        // --version -> exit 0, stdout has 0.1.0
+        // --version -> exit 0, stdout has 0.1.1
         std.sys.Stdio.Capture.clear_stdout()
         let rc_ver = run_cli_with_store(["--version"], lim)
         assert rc_ver == 0u8
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("0.1.0")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("0.1.1")
 
         // Subcommand --help shows alias set-default on auth use
         std.sys.Stdio.Capture.clear_stdout()

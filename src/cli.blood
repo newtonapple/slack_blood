@@ -1,7 +1,7 @@
 namespace slack_blood
 
 pub const CLI_NAME: str = "slack-blood"
-pub const CLI_VERSION: str = "0.1.0"
+pub const CLI_VERSION: str = "0.1.1"
 
 priv const NS_PER_MS_CLI: u64 = 1_000_000u64
 
@@ -12,7 +12,7 @@ priv const NS_PER_MS_CLI: u64 = 1_000_000u64
 @derive(cli.Command)
 @cli.Command(
     name: "slack-blood",
-    version: "0.1.0",
+    version: "0.1.1",
     about: "Slack CLI for agents and humans supporting standard tokens and browser session auth.",
     after_help: "Examples:\n  slack-blood guide\n  slack-blood guide list\n  slack-blood auth login --token xoxb-... --workspace-name Acme\n  slack-blood auth login-auto --workspace-url https://acme.slack.com\n  slack-blood auth remove Acme --yes --json\n  slack-blood auth whoami --json\n  slack-blood conversations list --team T01234567 --json --fields id,name\n  slack-blood conversations history #engineering --limit 20 --stream --fields ts,user,text\n  slack-blood conversations unread --messages --stream --fields channel.id,channel.name,messages.text\n  slack-blood conversations watch #incidents --interval 5 --max-events 5 --json --fields ts,user,text\n  slack-blood conversations mark-read C01234567 --ts 1712345678.123456 --yes --json\n  slack-blood messages send @alice -m \"Hello from slack-blood\" --file report.pdf --json\n  slack-blood messages unreact C01234567 1712345678.123456 --emoji thumbsup --json\n  slack-blood messages draft #engineering -m \"Draft update\" --json\n  slack-blood messages send-draft Dr01234567 --yes --json\n  slack-blood files read F01234567 --json --fields id,name,content\n  slack-blood files download F01234567 -o ./report.pdf --json\n  slack-blood users info @alice --json --fields id,name,profile.email\n  slack-blood team info --json --fields id,name,domain\n  slack-blood search messages \"deploy\" --in engineering --json --fields ts,username,text\n  slack-blood search channels \"eng\" --json --fields id,name\n  slack-blood search people \"alice\" --json --fields id,name,profile.email\n  slack-blood mcp",
 )
