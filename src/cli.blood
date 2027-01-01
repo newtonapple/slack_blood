@@ -663,7 +663,8 @@ pub layer SecretStoreRouter.Live: SecretStoreRouter needs { std.sys.Env, std.sys
         explicit_profile: Option<str>,
         backend: SecretBackend,
     ) -> (str, WorkspaceMetadata) fails { SlackError } {
-        match backend {
+        let prior_data = load_workspaces(workspaces_path)
+        let (stored_key, stored_meta) = match backend {
             .File => {
                 let sec_path = secrets_file_path(config_dir()?)
                 provide { SecretStore.File(move sec_path) } {
@@ -676,6 +677,26 @@ pub layer SecretStoreRouter.Live: SecretStoreRouter needs { std.sys.Env, std.sys
                 }
             }
         }
+        // If this profile previously stored credentials in the other backend, wipe them now.
+        if prior_data.workspaces.get_view(stored_key) is .Some(prev_meta) {
+            let prev_backend = prev_meta.backend_kind()
+            if prev_backend != backend {
+                match prev_backend {
+                    .File => {
+                        let sec_path = secrets_file_path(config_dir()?)
+                        provide { SecretStore.File(move sec_path) } {
+                            delete_creds_ambient(stored_key, .None)?
+                        }
+                    }
+                    .Keychain => {
+                        provide { SecretStore.Keychain(KEYCHAIN_SERVICE.clone()) } {
+                            delete_creds_ambient(stored_key, .None)?
+                        }
+                    }
+                }
+            }
+        }
+        (stored_key, stored_meta)
     }
 
     fn load_workspace_creds(
@@ -722,12 +743,12 @@ pub layer SecretStoreRouter.Live: SecretStoreRouter needs { std.sys.Env, std.sys
                 .File => {
                     let sp = sec_path.clone()
                     provide { SecretStore.File(move sp) } {
-                        delete_creds_ambient(keys[i], auth_kinds[i])?
+                        delete_creds_ambient(keys[i], .None)?
                     }
                 }
                 .Keychain => {
                     provide { SecretStore.Keychain(KEYCHAIN_SERVICE.clone()) } {
-                        delete_creds_ambient(keys[i], auth_kinds[i])?
+                        delete_creds_ambient(keys[i], .None)?
                     }
                 }
             }
@@ -870,6 +891,7 @@ pub fn login_auto_on_session(
     let start_ns = std.sys.Clock.now()
     let deadline_ns = add_ns_sat_cli(start_ns, ms_to_ns_cli(timeout_ms))
     let rejected_xoxc: Vec<str> = []
+    let first_attempt = true
 
     loop {
         let now = std.sys.Clock.now()
@@ -880,7 +902,7 @@ pub fn login_auto_on_session(
             )
         }
         let rem_ns = deadline_ns - now
-        let rem_ms_raw = (rem_ns + (NS_PER_MS_CLI - 1u64)) / NS_PER_MS_CLI
+        let rem_ms_raw = std.u64.saturating_add(rem_ns, NS_PER_MS_CLI - 1u64) / NS_PER_MS_CLI
         let rem_ms = if rem_ms_raw == 0u64 { 1u64 } else { rem_ms_raw }
 
         let captured = try {
@@ -891,6 +913,7 @@ pub fn login_auto_on_session(
                 rejected_xoxc.view_of(),
                 poll_interval_ms,
                 settle_budget_ms,
+                first_attempt,
             )?
         } catch {
             BrowserError.BrowserNotFound { message } => {
@@ -1057,6 +1080,7 @@ pub fn login_auto_on_session(
                     rejected_xoxc.push(attempt_xoxc[i].clone())
                 }
             }
+            first_attempt = false
             continue
         }
 
@@ -1757,7 +1781,7 @@ priv fn handle_auth_login_auto(
             match slack_workspace_origin(raw) {
                 .Some(origin) => origin,
                 .None => fail SlackError.invalid_input(
-                    "Invalid Slack workspace URL '${redact_text(raw)}'. Expected https://<workspace>.slack.com.",
+                    "Invalid Slack workspace URL. Expected https://<workspace>.slack.com.",
                 ),
             }
         }
@@ -2512,6 +2536,12 @@ priv fn handle_search_messages(
     }
 
     let active = resolve_active_client(args.workspace)?
+    if active.is_bot_token {
+        fail SlackError.unsupported_auth(
+            "`search messages` requires a user token (xoxp-) or browser session; bot tokens (xoxb-) are not supported by Slack.",
+            .Some("Authenticate with a user token (`slack-blood auth login --token xoxp-...`) or browser session (`slack-blood auth login-auto`)."),
+        )
+    }
     let resp = active.client.search_messages(
         lim,
         full_query,
@@ -2693,7 +2723,7 @@ pub fn run_cli_with_router(
                         let err = SlackError.invalid_input(usage.message.trim())
                         std.sys.Stdio.eprintln(render_json_error(err))
                     } else {
-                        std.sys.Stdio.eprintln(usage.message.trim_end())
+                        std.sys.Stdio.eprintln(redact_text(usage.message.trim_end()))
                     }
                     return 2u8
                 }

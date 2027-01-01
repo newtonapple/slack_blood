@@ -59,6 +59,19 @@ pub fn MultipartBuilder.field(mut b: MultipartBuilder, name: str, value: str) {
     b.body.push_str("\r\n")
 }
 
+/// Strips CR/LF from header values to prevent CRLF header injection in multipart parts.
+priv fn push_header_value_safe(mut out: std.bytes.Bytes, value: str) {
+    let n = value.len()
+    for i in 0u64..n {
+        let b = value.byte(i)
+        if b == 13u8 || b == 10u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
 pub fn MultipartBuilder.file(
     mut b: MultipartBuilder,
     name: str,
@@ -73,7 +86,7 @@ pub fn MultipartBuilder.file(
     b.body.push_str("\"; filename=\"")
     push_quoted_disposition(mut b.body, filename)
     b.body.push_str("\"\r\nContent-Type: ")
-    b.body.push_str(content_type)
+    push_header_value_safe(mut b.body, content_type)
     b.body.push_str("\r\n\r\n")
     b.body.push_bytes(data)
     b.body.push_str("\r\n")

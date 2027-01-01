@@ -163,7 +163,7 @@ test "cli: --help, subcommand --help, --version, and parse errors respect exit c
         SecretStore.Memory,
         http.Client.Stub(move cfg),
     } {
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         // Root --help -> exit 0, stdout has subcommands + examples
@@ -237,7 +237,7 @@ test "cli: auth login verifies via auth.test, stores credentials, and redacts er
         CliScriptedReplies(move replies),
     } {
         std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg")
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         // 1. Bot token login with explicit --workspace-name, --profile, --json
@@ -342,7 +342,7 @@ test "cli: auth login-auto validates flags, workspace-url, and reports actionabl
     } {
         std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg")
         std.sys.Env.Test.set(BROWSER_ENV, "/nonexistent/chromium")
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         // 1. --timeout 0 -> invalid_input
@@ -413,7 +413,7 @@ test "cli: login_auto_on_session retries stale interactive session on same CDP s
             CliScriptedReplies(move replies),
         } {
         std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg-auto")
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let (outcome, acked, nav_count): (LoginAutoOutcome, bool, u64) =
@@ -422,6 +422,7 @@ test "cli: login_auto_on_session retries stale interactive session on same CDP s
                     scope {
                         let mock_browser = fork {
                             let navs: u64 = 0u64
+                            let cookie_reads: u64 = 0u64
                             loop {
                                 let .Some(frame) = CdpStubCtrl.recv_outbound(5_000u64) else {
                                     break
@@ -434,8 +435,9 @@ test "cli: login_auto_on_session retries stale interactive session on same CDP s
                                 } else if method == "Runtime.evaluate" {
                                     let expr = cli_cdp_expr(frame)
                                     if expr.contains("localConfig_v2") {
-                                        // 1st navigate exposes stale token; 2nd navigate exposes stale + fresh token.
-                                        let cfg_val = if navs <= 1u64 {
+                                        // 1st attempt exposes stale token; after 1st Storage.getCookies (stale auth.test fails),
+                                        // user completes sign-in on the same tab without re-navigation, exposing fresh token.
+                                        let cfg_val = if cookie_reads == 0u64 {
                                             "{\\\"teams\\\":{\\\"T1\\\":{\\\"id\\\":\\\"T1\\\",\\\"name\\\":\\\"Stale\\\",\\\"url\\\":\\\"https://stale.slack.com/\\\",\\\"token\\\":\\\"xoxc-stale-1\\\"}}}"
                                         } else {
                                             "{\\\"teams\\\":{\\\"T1\\\":{\\\"id\\\":\\\"T1\\\",\\\"name\\\":\\\"Stale\\\",\\\"url\\\":\\\"https://stale.slack.com/\\\",\\\"token\\\":\\\"xoxc-stale-1\\\"},\\\"T2\\\":{\\\"id\\\":\\\"T_FRESH\\\",\\\"name\\\":\\\"Fresh Corp\\\",\\\"url\\\":\\\"https://fresh.slack.com/\\\",\\\"token\\\":\\\"xoxc-fresh-2\\\"}}}"
@@ -447,6 +449,7 @@ test "cli: login_auto_on_session retries stale interactive session on same CDP s
                                         CdpStubCtrl.push_incoming("{\"id\":${id},\"result\":{\"result\":{\"type\":\"number\",\"value\":1}}}")
                                     }
                                 } else if method == "Storage.getCookies" {
+                                    cookie_reads = cookie_reads + 1u64
                                     CdpStubCtrl.push_incoming("{\"id\":${id},\"result\":{\"cookies\":[{\"name\":\"d\",\"value\":\"xoxd-cookie-val\",\"domain\":\".slack.com\",\"path\":\"/\"}]}}")
                                 } else if method == "Browser.close" {
                                     CdpStubCtrl.push_incoming("{\"id\":${id},\"result\":{}}")
@@ -481,7 +484,7 @@ test "cli: login_auto_on_session retries stale interactive session on same CDP s
             )
 
         assert acked
-        assert nav_count == 2u64
+        assert nav_count == 1u64
         assert outcome.saved.len() == 1u64
         assert outcome.saved[0u64].workspace_id == "T_FRESH"
         assert outcome.saved[0u64].workspace_name == "Fresh Corp"
@@ -527,7 +530,7 @@ test "cli: login_auto_on_session saves partial success with warnings and headles
             CliScriptedReplies(move replies1),
         } {
             std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg-partial")
-            let lim = SlackRateLimiter.unthrottled()
+            let lim = unthrottled_rate_limiter()
             defer SlackRateLimiter.close(move lim)
 
             let outcome = with_cdp_session<LoginAutoOutcome>(|session: CdpSession| -> LoginAutoOutcome {
@@ -600,7 +603,7 @@ test "cli: login_auto_on_session saves partial success with warnings and headles
             CliScriptedReplies(move replies2),
         } {
             std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg-headless-fail")
-            let lim = SlackRateLimiter.unthrottled()
+            let lim = unthrottled_rate_limiter()
             defer SlackRateLimiter.close(move lim)
 
             let (res, acked, navs): (Result<LoginAutoOutcome, SlackError>, bool, u64) =
@@ -695,7 +698,7 @@ test "cli: auth whoami covers stored ok/auth_failed/unreachable, env_token ok/re
     } {
         std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg")
         let _ = cli_seed_standard_workspace("/cfg", .Some("acme"), "T1", "Acme", .Some("U1"), "xoxb-acme-tok", .Bot)?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         // 1. Stored default ok -> exit 0, JSON on stdout
@@ -807,7 +810,7 @@ test "cli: auth list (--check), auth use / set-default alias, and auth logout (w
             "xoxc-alpha",
             "xoxd-alpha",
         )?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         // 1. auth list --json -> sorted deterministically (alpha then zeta), no check key
@@ -925,7 +928,7 @@ test "cli: SecretStoreRouter.Live routes file credentials through secrets.json a
         CliScriptedReplies(move replies),
     } {
         std.sys.Env.Test.set(CONFIG_DIR_ENV, "/live-cfg")
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let rc_in = run_cli_with_router(
@@ -966,7 +969,7 @@ test "cli: conversations list enriches unique DM users best-effort and normalize
     } {
         std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg")
         let _ = cli_seed_standard_workspace("/cfg", .None, "T1", "Acme", .Some("U_ME"), "xoxb-tok", .Bot)?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let rc = run_cli_with_store(
@@ -1019,7 +1022,7 @@ test "cli: conversations history reverses to oldest-first, computes next_oldest 
         std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg")
         // User token with stored U_SELF -> resolves self without extra auth.test call
         let _ = cli_seed_standard_workspace("/cfg", .None, "T1", "Acme", .Some("U_SELF"), "xoxp-user-tok", .User)?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let rc = run_cli_with_store(
@@ -1080,7 +1083,7 @@ test "cli: conversations thread normalizes p-form ts, filters strict > oldest, a
     } {
         std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg")
         let _ = cli_seed_standard_workspace("/cfg", .None, "T1", "Acme", .Some("U_ME"), "xoxp-tok", .User)?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let rc = run_cli_with_store(
@@ -1145,7 +1148,7 @@ test "cli: messages get fetches message and enriches author" {
             "xoxc-1",
             "xoxd-1",
         )?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let rc = run_cli_with_store(["messages", "get", "C99", "p1712345678123456", "--json"], lim)
@@ -1197,7 +1200,7 @@ test "cli: messages send, reply (--broadcast), edit (parse=none), delete (--yes 
     } {
         std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg")
         let _ = cli_seed_standard_workspace("/cfg", .None, "T1", "Acme", .Some("U1"), "xoxb-tok", .Bot)?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         // 0. messages delete WITHOUT --yes fails confirmation_required with ZERO HTTP requests
@@ -1309,7 +1312,7 @@ test "cli: search messages builds composite query, emits valid JSON on 0 matches
     } {
         std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg")
         let _ = cli_seed_standard_workspace("/cfg", .None, "T1", "Acme", .Some("U1"), "xoxp-tok", .User)?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         // 1. Empty query + no filters -> invalid_input before HTTP
@@ -1456,7 +1459,8 @@ test "cli: human text formatters, bot --exclude-self, auth login-auto CLI output
         std.sys.write_text("/bin/fake-chrome", "")?
         std.sys.Env.Test.set(BROWSER_ENV, "/bin/fake-chrome")
         let _ = cli_seed_standard_workspace("/cfg", .Some("acme"), "T1", "Acme", .Some("U_BOT"), "xoxb-secret-human", .Bot)?
-        let lim = SlackRateLimiter.unthrottled()
+        let _ = cli_seed_standard_workspace("/cfg", .Some("acme-user"), "T1", "Acme", .Some("U_USER"), "xoxp-secret-user", .User)?
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         // 1. Bot --exclude-self resolves bot_id via auth.test and filters bot's own message
@@ -1466,9 +1470,9 @@ test "cli: human text formatters, bot --exclude-self, auth login-auto CLI output
         assert hist_out.contains("@grace: hi bot")
         assert !hist_out.contains("bot echo")
 
-        // 2. search messages human 0 matches
+        // 2. search messages human 0 matches (using user-token profile)
         std.sys.Stdio.Capture.clear_stdout()
-        let rc_srch = run_cli_with_router(["search", "messages", "nothing"], lim)
+        let rc_srch = run_cli_with_router(["search", "messages", "nothing", "--workspace", "acme-user"], lim)
         assert rc_srch == 0u8
         assert std.sys.Stdio.Capture.stdout_text()?.contains("No matching messages")
 
@@ -1504,5 +1508,58 @@ test "cli: human text formatters, bot --exclude-self, auth login-auto CLI output
         assert err_txt.contains("Error:")
         assert err_txt.contains("Hint:")
         assert err_txt.contains("--yes")
+
+        // 6. Plain-text CLI parse error scrubs embedded xoxb token on stderr
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_parse = run_cli_with_router(["auth", "login", "xoxb-secret-leak-9999"], lim)
+        assert rc_parse == 2u8
+        let parse_err = std.sys.Stdio.Capture.stderr_text()?
+        assert !parse_err.contains("secret-leak-9999")
+    }
+}
+
+test "cli: search messages fails fast on bot token without calling Slack" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        AutoLoginRunner.Unavailable,
+        http.Client.Stub(http.ClientStubConfig {}),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg-bot-guard")
+        let ws_path = workspaces_file_path("/cfg-bot-guard")
+        let _ = put_workspace(
+            ws_path,
+            WorkspaceMetadata {
+                workspace_id: "T_BOT",
+                workspace_name: "BotWS",
+                auth_type: "standard",
+                token_type: .Some("bot"),
+                user_id: .Some("U_BOT"),
+            },
+            WorkspaceCredentials.Standard {
+                token: std.Redacted.new("xoxb-bot-token"),
+                token_type: .Bot,
+            },
+            .None,
+        )?
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let rc = run_cli_with_router(["search", "messages", "deploy", "--json"], lim)
+        assert rc == 1u8
+        assert http.ClientStubCtrl.request_count() == 0u64
+        let err_json = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stderr_text()?.trim())?
+        if err_json.get_view("error") is .Some(e) {
+            assert e.get_view("code") is .Some(std.json.Value.Str { value: "unsupported_auth_type" })
+            assert e.get_view("retryable") is .Some(std.json.Value.Bool { value: false })
+        } else {
+            assert false
+        }
     }
 }

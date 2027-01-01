@@ -643,3 +643,33 @@ test "browser_launcher: launch_browser validates start URL, detects early exit, 
         LaunchedBrowser.stop(move browser, false)
     }
 }
+
+test "browser_auth: extract_xoxd_from_cookies skips invalid d cookies before valid xoxd" {
+    let cookies: Vec<CdpCookie> = [
+        CdpCookie { name: "d", value: "not-a-valid-token", domain: ".acme.slack.com", path: "/" },
+        CdpCookie { name: "d", value: "%ZZinvalid-pct", domain: ".slack.com", path: "/" },
+        CdpCookie { name: "d", value: "xoxd-good%2Bvalue", domain: ".slack.com", path: "/" },
+    ]
+    let got = extract_xoxd_from_cookies(cookies.view_of())
+    assert got is .Some(_)
+    if got is .Some(tok) {
+        assert tok.eq_str("xoxd-good+value")
+    }
+}
+
+test "browser_launcher: select_page_target_ws_url rejects non-loopback endpoints and profile_dir normalizes trailing slash" {
+    assert select_page_target_ws_url("[{\"type\":\"page\",\"webSocketDebuggerUrl\":\"ws://evil.example:9222/devtools/page/1\"}]") == .None
+    assert select_page_target_ws_url("[{\"type\":\"page\",\"webSocketDebuggerUrl\":\"wss://127.0.0.1:9222/devtools/page/1\"}]") == .None
+    assert select_page_target_ws_url("[{\"type\":\"page\",\"webSocketDebuggerUrl\":\"ws://user:pass@127.0.0.1:9222/devtools/page/1\"}]") == .None
+    assert select_page_target_ws_url("[{\"type\":\"page\",\"webSocketDebuggerUrl\":\"ws://localhost:9222/devtools/page/1\"}]") == .Some("ws://localhost:9222/devtools/page/1")
+
+    provide { std.sys.MemFs } {
+        assert !is_owned_profile_dir("/")
+        assert !is_owned_profile_dir("///")
+        claim_profile_dir("/tmp/profile-slash///")?
+        assert is_owned_profile_dir("/tmp/profile-slash")
+        assert is_owned_profile_dir("/tmp/profile-slash/")
+        assert remove_owned_profile_dir("/tmp/profile-slash/")?
+        assert !is_owned_profile_dir("/tmp/profile-slash")
+    }
+}

@@ -96,16 +96,6 @@ pub fn CredentialKind.as_str(k: CredentialKind) -> str {
     }
 }
 
-pub fn CredentialKind.from_str(raw: str) -> Option<CredentialKind> {
-    match raw {
-        "token" => .Some(.Token),
-        "xoxc" => .Some(.Xoxc),
-        "xoxd" => .Some(.Xoxd),
-        "dbd" => .Some(.Dbd),
-        _ => .None,
-    }
-}
-
 @derive(Copy, std.Eq, std.Show)
 pub enum SelectionSource {
     Flag,

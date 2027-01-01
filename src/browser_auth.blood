@@ -122,7 +122,6 @@ pub fn extract_xoxd_from_cookies(cookies: [CdpCookie]) -> Option<std.Redacted<st
             if ok && decoded.starts_with("xoxd-") {
                 return .Some(std.Redacted.new(decoded))
             }
-            return .None
         }
     }
     .None
@@ -656,6 +655,11 @@ priv fn ms_to_ns_budget(ms: u64) -> u64 {
     if ms >= max_ms { std.u64.MAX } else { ms * 1_000_000u64 }
 }
 
+priv fn close_and_release_event_chan(move ch: std.sync.Channel<std.json.Value>) {
+    std.sync.Channel.close<std.json.Value>(ch)
+    std.sync.Channel.release<std.json.Value>(move ch)
+}
+
 priv fn capture_on_session(
     session: CdpSession,
     start_url: str,
@@ -663,21 +667,24 @@ priv fn capture_on_session(
     rejected_xoxc: [str],
     poll_interval_ms: u64,
     settle_budget_ms: u64,
+    navigate: bool,
 ) -> CapturedBrowserAuth needs { CdpSocket, std.sys.Clock } fails { BrowserError } {
     let start_ns = std.sys.Clock.now()
     let deadline_ns = add_ns_sat(start_ns, ms_to_ns_budget(timeout_ms))
 
     // Subscribe BEFORE enabling Network so early API requests are never missed.
     let req_sub = session.subscribe("Network.requestWillBeSent")
-    defer std.sync.Channel.release<std.json.Value>(move req_sub)
+    defer close_and_release_event_chan(move req_sub)
 
-    try {
-        let _ = session.send("Network.enable", "{}")?
-        let _ = session.send("Runtime.enable", "{}")?
-        let nav_params = "{\"url\":${std.json.encode(start_url)}}"
-        let _ = session.send("Page.navigate", nav_params)?
-    } catch {
-        err => fail map_cdp_to_browser_error(err),
+    if navigate {
+        try {
+            let _ = session.send("Network.enable", "{}")?
+            let _ = session.send("Runtime.enable", "{}")?
+            let nav_params = "{\"url\":${std.json.encode(start_url)}}"
+            let _ = session.send("Page.navigate", nav_params)?
+        } catch {
+            err => fail map_cdp_to_browser_error(err),
+        }
     }
 
     let intercepted: Vec<CapturedWorkspace> = []
@@ -717,7 +724,7 @@ priv fn capture_on_session(
         if now >= deadline_ns {
             fail BrowserError.CaptureTimeout { timeout_ms }
         }
-        let rem_ms = (deadline_ns - now + 999_999u64) / 1_000_000u64
+        let rem_ms = std.u64.saturating_add(deadline_ns - now, 999_999u64) / 1_000_000u64
         let sleep_ms = std.num.min(poll_interval_ms, rem_ms)
         if sleep_ms > 0u64 {
             std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
@@ -738,7 +745,7 @@ priv fn capture_on_session(
         if now >= settle_end_ns {
             break
         }
-        let rem_ms = (settle_end_ns - now + 999_999u64) / 1_000_000u64
+        let rem_ms = std.u64.saturating_add(settle_end_ns - now, 999_999u64) / 1_000_000u64
         let sleep_ms = std.num.min(poll_interval_ms, rem_ms)
         if sleep_ms > 0u64 {
             std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
@@ -816,6 +823,7 @@ pub fn capture_slack_tokens_in_session(
     rejected_xoxc: [str],
     poll_interval_ms: u64 = 500u64,
     settle_budget_ms: u64 = 3_000u64,
+    navigate: bool = true,
 ) -> CapturedBrowserAuth
     needs { CdpSocket, std.sys.Clock }
     fails { BrowserError } {
@@ -826,12 +834,13 @@ pub fn capture_slack_tokens_in_session(
         rejected_xoxc,
         poll_interval_ms,
         settle_budget_ms,
+        navigate,
     )?
 }
 
 /// Captures Slack browser session credentials (`xoxc`, `xoxd`, optional `dbd`, `user_agent`)
 /// over the ambient `CdpSocket` using only the 7 approved CDP methods + `Network.requestWillBeSent`.
-pub fn capture_slack_tokens_over_cdp(
+priv fn capture_slack_tokens_over_cdp(
     start_url: str,
     timeout_ms: u64,
     rejected_xoxc: Vec<str>,
@@ -848,6 +857,7 @@ pub fn capture_slack_tokens_over_cdp(
             rejected_xoxc.view_of(),
             poll_interval_ms,
             settle_budget_ms,
+            true,
         )?
     })
 }

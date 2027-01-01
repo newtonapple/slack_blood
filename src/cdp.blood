@@ -231,7 +231,7 @@ priv fn cdp_live_recv(store: std.sync.Mutex<Option<http.WsConn>>, waiters: std.s
             return CdpRecv.TimedOut
         }
         let rem_ns = if budget_ns > elapsed_ns { budget_ns - elapsed_ns } else { 0u64 }
-        let rem_ms = (rem_ns + 999_999u64) / 1_000_000u64
+        let rem_ms = std.u64.saturating_add(rem_ns, 999_999u64) / 1_000_000u64
         let slice_ms = if rem_ms == 0u64 {
             1u64
         } else {
@@ -415,7 +415,7 @@ priv fn cdp_session_new() -> CdpSession {
     }
 }
 
-pub fn CdpSession.share(s: CdpSession) -> CdpSession {
+priv fn cdp_session_share(s: CdpSession) -> CdpSession {
     CdpSession {
         state: s.state.share(),
         next_id: s.next_id.share(),
@@ -564,12 +564,25 @@ priv fn cdp_handle_frame(s: CdpSession, text: str) {
             .None => empty_json_object(),
         }
         std.sync.Shared.with_mutex<CdpSessionState, ()>(s.state, |mut st: CdpSessionState| {
-            let listeners = std.Vec.view_linear<CdpListener>(st.listeners)
-            for i in 0u64..listeners.len() {
-                if listeners[i].method == ev_method {
-                    let _ = listeners[i].tx.try_send(params.clone())
+            let old = std.mem.replace<Vec<CdpListener>>(mut st.listeners, std.Vec.new_linear<CdpListener>())
+            let kept: Vec<CdpListener> = std.Vec.new_linear<CdpListener>()
+            std.Vec.drain_with<CdpListener>(move old, |move entry: CdpListener| {
+                if entry.method == ev_method {
+                    match entry.tx.try_send(params.clone()) {
+                        .Err(.Closed { .. }) => {
+                            let CdpListener { method: _, tx } = move entry
+                            std.sync.Sink.release<std.json.Value>(move tx)
+                        }
+                        .Ok(()) | .Err(.Full { .. }) => {
+                            std.Vec.push_linear<CdpListener>(mut kept, move entry)
+                        }
+                    }
+                } else {
+                    std.Vec.push_linear<CdpListener>(mut kept, move entry)
                 }
-            }
+            })
+            let dead = std.mem.replace<Vec<CdpListener>>(mut st.listeners, move kept)
+            drain_listeners_close(move dead)
         })
     }
 }

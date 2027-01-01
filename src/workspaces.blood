@@ -319,6 +319,11 @@ pub fn put_workspace(
 ) -> (str, WorkspaceMetadata) needs { std.sys.Fs, PrivateFileIo, SecretStore } fails { SlackError } {
     let data = load_workspaces(workspaces_path)
     let key = derive_storage_key(data, meta, explicit_profile)?
+    let prior_auth: Option<AuthType> = match data.workspaces.get_view(key) {
+        .Some(existing) => existing.auth_kind(),
+        .None => .None,
+    }
+    let new_auth = creds.auth_type()
 
     // Store secrets BEFORE persisting metadata so workspaces.json never references missing secrets.
     try {
@@ -363,6 +368,29 @@ pub fn put_workspace(
         data.default_workspace = .Some(key.clone())
     }
     save_workspaces(workspaces_path, data)?
+
+    // Remove stale credential kinds if the profile switched auth_type (e.g. browser <-> standard).
+    if prior_auth is .Some(old_auth) && old_auth != new_auth {
+        try {
+            delete_credentials(key, .Some(old_auth))?
+        } catch {
+            SecretError.Unavailable { backend, message } => {
+                fail secret_error_to_slack_error(SecretError.Unavailable { backend, message })
+            }
+            SecretError.AccessDenied { backend, message } => {
+                fail secret_error_to_slack_error(SecretError.AccessDenied { backend, message })
+            }
+            SecretError.InvalidInput { message } => {
+                fail secret_error_to_slack_error(SecretError.InvalidInput { message })
+            }
+            SecretError.Missing { profile, kind } => {
+                fail secret_error_to_slack_error(SecretError.Missing { profile, kind })
+            }
+            SecretError.Io { message } => {
+                fail secret_error_to_slack_error(SecretError.Io { message })
+            }
+        }
+    }
     (key, stored_meta)
 }
 
@@ -379,7 +407,7 @@ pub fn set_default_workspace(
     key
 }
 
-pub fn remove_workspace(
+priv fn remove_workspace(
     workspaces_path: str,
     selector: str,
 ) -> str needs { std.sys.Fs, PrivateFileIo, SecretStore } fails { SlackError } {
@@ -387,12 +415,8 @@ pub fn remove_workspace(
     let .Some(key) = resolve_workspace_selector(data, selector)? else {
         fail SlackError.not_found("Workspace '${selector}' not found.")
     }
-    let auth_kind: Option<AuthType> = match data.workspaces.get_view(key) {
-        .Some(meta) => meta.auth_kind(),
-        .None => .None,
-    }
     try {
-        delete_credentials(key, auth_kind)?
+        delete_credentials(key, .None)?
     } catch {
         SecretError.Unavailable { backend, message } => {
             fail secret_error_to_slack_error(SecretError.Unavailable { backend, message })
@@ -424,24 +448,18 @@ pub fn remove_workspace(
     key
 }
 
-pub fn clear_all_workspaces(
+priv fn clear_all_workspaces(
     workspaces_path: str,
 ) -> u64 needs { std.sys.Fs, PrivateFileIo, SecretStore } fails { SlackError } {
     let data = load_workspaces(workspaces_path)
     let count = data.workspaces.len()
     let keys = Vec.new<str>()
-    let kinds = Vec.new<Option<AuthType>>()
     for key in data.workspaces.keys_view() {
         keys.push(key.clone())
-        let k: Option<AuthType> = match data.workspaces.get_view(key) {
-            .Some(meta) => meta.auth_kind(),
-            .None => .None,
-        }
-        kinds.push(k)
     }
     for i in 0u64..keys.len() {
         try {
-            delete_credentials(keys[i], kinds[i])?
+            delete_credentials(keys[i], .None)?
         } catch {
             SecretError.Unavailable { backend, message } => {
                 fail secret_error_to_slack_error(SecretError.Unavailable { backend, message })

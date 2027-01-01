@@ -33,7 +33,7 @@ priv fn parse_frame_method(frame: str) -> str {
 test "cdp: out-of-order concurrent RPC multiplexing matches responses by id" {
     provide { std.sys.Host, std.tasks.PoolTasks, CdpSocket.Stub() } {
         let (r1, r2, r3): (str, str, str) = with_cdp_session<(str, str, str)>(|session: CdpSession| -> (str, str, str) {
-            let s = session.share()
+            let s = cdp_session_share(session)
             defer CdpSession.release(move s)
             scope {
                 let peer = fork {
@@ -217,7 +217,7 @@ test "cdp: session.close immediately rejects pending and subsequent commands" {
     provide { std.sys.Host, std.tasks.PoolTasks, CdpSocket.Stub() } {
         let (saw_req, outcome, elapsed_ms, after_res): (bool, str, u64, Result<std.json.Value, CdpError>) = with_cdp_session<(bool, str, u64, Result<std.json.Value, CdpError>)>(
             |session: CdpSession| -> (bool, str, u64, Result<std.json.Value, CdpError>) {
-                let s = session.share()
+                let s = cdp_session_share(session)
                 defer CdpSession.release(move s)
                 let started = std.sys.Clock.now()
                 let (got_req, out): (bool, str) = scope {
@@ -262,7 +262,7 @@ test "cdp: remote socket close immediately rejects pending commands" {
     provide { std.sys.Host, std.tasks.PoolTasks, CdpSocket.Stub() } {
         let (saw_req, outcome, elapsed_ms): (bool, str, u64) = with_cdp_session<(bool, str, u64)>(
             |session: CdpSession| -> (bool, str, u64) {
-                let s = session.share()
+                let s = cdp_session_share(session)
                 defer CdpSession.release(move s)
                 let started = std.sys.Clock.now()
                 let (got_req, out): (bool, str) = scope {

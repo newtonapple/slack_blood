@@ -382,3 +382,42 @@ test "put_workspace does not write workspaces.json when SecretStore.set fails" {
         assert !std.sys.Fs.exists(ws_path)?
     }
 }
+
+test "put_workspace wipes stale credentials when explicit profile switches auth_type" {
+    provide { std.sys.MemFs(), PrivateFileIo.Mem, SecretStore.Memory } {
+        let ws_path = "/cfg/workspaces.json"
+        let (k1, _) = put_workspace(
+            ws_path,
+            make_meta("T888", "SwitchCo", "browser", .None, .Some("U8"), .Some("https://switch.slack.com")),
+            WorkspaceCredentials.Browser {
+                workspace_url: "https://switch.slack.com",
+                xoxc: std.Redacted.new("xoxc-old-browser"),
+                xoxd: std.Redacted.new("xoxd-old-browser"),
+                dbd: .Some(std.Redacted.new("dbd-old")),
+                dbd_scope: .Some(.Workspace),
+                user_agent: .None,
+            },
+            .Some("shared-prof"),
+        )?
+        assert k1 == "shared-prof"
+        assert SecretStore.get("shared-prof:xoxc")? is .Some(_)
+        assert SecretStore.get("shared-prof:xoxd")? is .Some(_)
+        assert SecretStore.get("shared-prof:dbd")? is .Some(_)
+
+        // Overwrite same profile key with standard auth for the same workspace_id
+        let (k2, _) = put_workspace(
+            ws_path,
+            make_meta("T888", "SwitchCo", "standard", .Some("bot"), .Some("U8"), .None),
+            WorkspaceCredentials.Standard {
+                token: std.Redacted.new("xoxb-new-standard"),
+                token_type: .Bot,
+            },
+            .Some("shared-prof"),
+        )?
+        assert k2 == "shared-prof"
+        assert SecretStore.get("shared-prof:token")? is .Some(_)
+        assert SecretStore.get("shared-prof:xoxc")? is .None
+        assert SecretStore.get("shared-prof:xoxd")? is .None
+        assert SecretStore.get("shared-prof:dbd")? is .None
+    }
+}

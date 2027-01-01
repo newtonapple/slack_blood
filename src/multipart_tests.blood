@@ -21,4 +21,11 @@ test "MultipartBuilder builds valid RFC 7578 text and binary parts" {
     assert text.contains("------SlackBloodTestBoundary\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\nxoxc-test\r\n")
     assert text.contains("Content-Disposition: form-data; name=\"file\"; filename=\"note%221.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\x00world\r\n")
     assert text.ends_with("------SlackBloodTestBoundary--\r\n")
+
+    let mb2 = MultipartBuilder.new("----CRLFGuard")
+    mb2.file("file", "a.txt", "text/plain\r\nX-Injected: yes", b"ok")
+    let (_ct2, body2) = MultipartBuilder.finish(move mb2)
+    let text2 = std.text.from_utf8_slice(body2.view_of())?
+    assert !text2.contains("text/plain\r\nX-Injected:")
+    assert text2.contains("Content-Type: text/plain  X-Injected: yes\r\n\r\n")
 }

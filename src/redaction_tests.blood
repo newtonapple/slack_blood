@@ -20,6 +20,9 @@ test "slack_workspace_origin rejects insecure, off-origin, and decorated URLs" {
     assert slack_workspace_origin("https://acme.slack.com/?foo=bar") == .None
     assert slack_workspace_origin("https://acme.slack.com/#hash") == .None
     assert slack_workspace_origin(" https://acme.slack.com ") == .None
+    assert slack_workspace_origin("https:/é.slack.com") == .None
+    assert slack_workspace_origin("https:/acme.slack.com") == .None
+    assert slack_workspace_origin("https:a") == .None
 }
 
 test "sanitize_user_agent rejects control chars and enforces bounds" {

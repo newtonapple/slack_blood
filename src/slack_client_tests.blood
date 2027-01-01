@@ -107,7 +107,7 @@ test "standard auth wire format sends Bearer header and form-urlencoded body to 
     }
     provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
         let client = standard_client()?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let resp = client.request_with_limiter(
@@ -143,7 +143,7 @@ test "browser auth wire format sends origin URL, encoded d + raw dbd cookies, Or
             .Some("dbd_raw_value_123!#$%&"),
             .Some("  Mozilla/5.0 TestAgent  "),
         )?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let _ = client.request_with_limiter(
@@ -183,7 +183,7 @@ test "browser auth omits dbd when absent and falls back to default User-Agent on
             .None,
             .Some("BadAgent\r\nX-Injected: yes"),
         )?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let _ = client.request_with_limiter(lim, "auth.test", [])?
@@ -204,7 +204,7 @@ test "browser multipart wire format emits multipart/form-data with token field f
     }
     provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
         let client = browser_client("https://acme.slack.com", .None, .None)?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let png_bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8]
@@ -262,7 +262,7 @@ test "standard multipart wire format encodes file uploads with Bearer auth" {
     }
     provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
         let client = standard_client()?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let _ = client.request_with_limiter(
@@ -383,7 +383,7 @@ test "3xx redirect responses (301, 302, 307) fail immediately and are never retr
         }
         provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
             let client = browser_client("https://acme.slack.com", .None, .None)?
-            let lim = SlackRateLimiter.unthrottled()
+            let lim = unthrottled_rate_limiter()
             defer SlackRateLimiter.close(move lim)
 
             let res = try client.request_with_limiter(lim, "conversations.list", [])
@@ -411,7 +411,7 @@ test "401 and 403 on browser auth classify as AuthFailed with session_rejected a
         }
         provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
             let client = browser_client("https://acme.slack.com", .None, .None)?
-            let lim = SlackRateLimiter.unthrottled()
+            let lim = unthrottled_rate_limiter()
             defer SlackRateLimiter.close(move lim)
 
             let res = try client.request_with_limiter(lim, "auth.test", [])
@@ -437,7 +437,7 @@ test "401 on standard auth classifies as AuthFailed without session_rejected and
     }
     provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
         let client = standard_client()?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let res = try client.request_with_limiter(lim, "auth.test", [])
@@ -471,7 +471,7 @@ test "Slack ok:false auth errors and ok:false ratelimited are never retried" {
         }
         provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
             let client = browser_client("https://acme.slack.com", .None, .None)?
-            let lim = SlackRateLimiter.unthrottled()
+            let lim = unthrottled_rate_limiter()
             defer SlackRateLimiter.close(move lim)
 
             let res = try client.request_with_limiter(lim, "conversations.list", [])
@@ -501,7 +501,7 @@ test "HTTP 400, 404, and non-JSON 200 fail immediately without retrying" {
         }
         provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
             let client = standard_client()?
-            let lim = SlackRateLimiter.unthrottled()
+            let lim = unthrottled_rate_limiter()
             defer SlackRateLimiter.close(move lim)
 
             let res = try client.request_with_limiter(lim, "conversations.list", [])
@@ -522,7 +522,7 @@ test "HTTP 400, 404, and non-JSON 200 fail immediately without retrying" {
     }
     provide { std.sys.Clock.Test, http.Client.Stub(move html_cfg) } {
         let client = standard_client()?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let res = try client.request_with_limiter(lim, "auth.test", [])
@@ -554,7 +554,7 @@ test "HTTP 429 with Retry-After retries read method and honors Retry-After delay
         ScriptedReplies(move replies),
     } {
         let client = browser_client("https://acme.slack.com", .None, .None)?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let before_ns = std.sys.Clock.Test.reading()
@@ -578,7 +578,7 @@ test "HTTP 429 with Retry-After: 0 falls back to exponential backoff" {
         ScriptedReplies(move replies),
     } {
         let client = standard_client()?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let _ = client.request_with_limiter(lim, "auth.test", [])?
@@ -600,7 +600,7 @@ test "HTTP 429 with Retry-After also retries write method chat.postMessage" {
         ScriptedReplies(move replies),
     } {
         let client = standard_client()?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let before_ns = std.sys.Clock.Test.reading()
@@ -625,7 +625,7 @@ test "HTTP 503 retries read method conversations.history and does NOT retry writ
         ScriptedReplies(move read_replies),
     } {
         let client = browser_client("https://acme.slack.com", .None, .None)?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let resp = client.conversations_history(lim, "C123", 10u64, .None, .None)?
@@ -645,7 +645,7 @@ test "HTTP 503 retries read method conversations.history and does NOT retry writ
         ScriptedReplies(move write_replies),
     } {
         let client = browser_client("https://acme.slack.com", .None, .None)?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let res = try client.chat_post_message(lim, "C123", "never duplicate", .None, false)
@@ -672,7 +672,7 @@ test "transient transport errors retry read methods and never retry write method
         ScriptedReplies(move read_replies),
     } {
         let client = standard_client()?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let resp = client.users_info(lim, "U1")?
@@ -690,7 +690,7 @@ test "transient transport errors retry read methods and never retry write method
         ScriptedReplies(move write_replies),
     } {
         let client = standard_client()?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let res = try client.reactions_add(lim, "C1", "1712345678.000100", "thumbsup")
@@ -724,7 +724,7 @@ test "retry budget enforces max_retries, max_wait_ms cap, and max_total_wait_ms"
         ScriptedReplies(move replies),
     } {
         let client = standard_client(retry_cfg)?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         // First 429: Retry-After 60s capped to max_wait_ms=5s (elapsed 0+5s <= 8s) -> retries once.
@@ -824,7 +824,7 @@ test "SlackRateLimiter enforces 200ms start-to-start spacing under Clock.Test" {
         assert t2 >= 400_000_000u64
         assert t1 - t0 >= 200_000_000u64
         assert t2 - t1 >= 200_000_000u64
-        assert lim.available_permits() == SLACK_MAX_CONCURRENT_REQUESTS
+        assert rate_limiter_available_permits(lim) == SLACK_MAX_CONCURRENT_REQUESTS
     }
 }
 
@@ -833,20 +833,20 @@ test "SlackRateLimiter always releases semaphore permit when body fails" {
         let lim = SlackRateLimiter.new(1u64, 0u64)
         defer SlackRateLimiter.close(move lim)
 
-        assert lim.available_permits() == 1u64
+        assert rate_limiter_available_permits(lim) == 1u64
         let res = try {
             SlackRateLimiter.run<u64>(lim) {
-                assert lim.available_permits() == 0u64
+                assert rate_limiter_available_permits(lim) == 0u64
                 fail SlackError.invalid_input("boom")
             }
         }
         assert res.is_err()
-        assert lim.available_permits() == 1u64
+        assert rate_limiter_available_permits(lim) == 1u64
 
         // Subsequent call must acquire cleanly without deadlocking.
         let val = SlackRateLimiter.run<u64>(lim) { 77u64 }
         assert val == 77u64
-        assert lim.available_permits() == 1u64
+        assert rate_limiter_available_permits(lim) == 1u64
     }
 }
 
@@ -918,7 +918,7 @@ test "SlackRateLimiter caps concurrent in-flight callers under PoolTasks" {
         }
         assert done.load(std.sync.Ordering.SeqCst) == 4u64
         assert peak.load(std.sync.Ordering.SeqCst) <= 2u64
-        assert lim.available_permits() == 2u64
+        assert rate_limiter_available_permits(lim) == 2u64
     }
 }
 
@@ -932,7 +932,7 @@ test "SlackClient.request convenience wrapper executes single request" {
     }
     provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
         let client = standard_client()?
-        let resp = client.request("auth.test", [])?
+        let resp = slack_client_request_single(client, "auth.test", [])?
         assert resp.get_view("team_id") is .Some(std.json.Value.Str { value: "T1" })
         assert http.ClientStubCtrl.request_count() == 1u64
     }
@@ -946,7 +946,7 @@ test "auth_test parses AuthTestResult with optional bot_id" {
     }
     provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
         let client = standard_client()?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let res = client.auth_test(lim)?
@@ -966,7 +966,7 @@ test "chat_update always sends parse=none to preserve mrkdwn links" {
     }
     provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
         let client = standard_client()?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let _ = client.chat_update(lim, "C1", "1712345678.000100", "see <https://example.com|docs>")?
@@ -992,7 +992,7 @@ test "chat_delete returns deleted on success, already_deleted on message_not_fou
         ScriptedReplies(move replies),
     } {
         let client = standard_client()?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let r1 = client.chat_delete(lim, "C1", "1712345678.000100")?
@@ -1033,7 +1033,7 @@ test "fetch_message uses messages.list on browser auth with team_is_restricted f
         ScriptedReplies(move ok_replies),
     } {
         let client = browser_client("https://acme.slack.com", .None, .None)?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let msg = client.fetch_message(lim, "C100", "1712345678.000200")?
@@ -1057,7 +1057,7 @@ test "fetch_message uses messages.list on browser auth with team_is_restricted f
         ScriptedReplies(move fallback_replies),
     } {
         let client = browser_client("https://acme.slack.com", .None, .None)?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let msg = client.fetch_message(lim, "C100", "1712345678.000200")?
@@ -1083,7 +1083,7 @@ test "fetch_message uses messages.list on browser auth with team_is_restricted f
         ScriptedReplies(move std_replies),
     } {
         let client = standard_client()?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let res = try client.fetch_message(lim, "C100", "1712345678.000200")
@@ -1116,7 +1116,7 @@ test "conversations_replies resolves a reply timestamp to the parent thread" {
         ScriptedReplies(move replies),
     } {
         let client = standard_client()?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let resp = client.conversations_replies(lim, "C1", "1712345678.000200", 50u64, .None, .None)?
@@ -1145,7 +1145,7 @@ test "conversations_replies does not refetch when already called with parent thr
     }
     provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
         let client = standard_client()?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let _ = client.conversations_replies(lim, "C1", "1712345600.000001", 50u64, .None, .None)?
@@ -1164,7 +1164,7 @@ test "chat_get_permalink returns Some on success and None on error" {
         ScriptedReplies(move replies),
     } {
         let client = standard_client()?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let p1 = client.chat_get_permalink(lim, "C1", "1712345678.000100")
@@ -1188,7 +1188,7 @@ test "search_messages, conversations_list, chat_post_message, and reactions_add 
         ScriptedReplies(move replies),
     } {
         let client = standard_client()?
-        let lim = SlackRateLimiter.unthrottled()
+        let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
         let _ = client.conversations_list(lim, "public_channel", 100u64, true, .Some("cur123"))?

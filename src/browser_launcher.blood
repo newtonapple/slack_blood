@@ -153,14 +153,28 @@ pub fn is_safe_start_url(url: str) -> bool {
     (parsed.scheme == "https" || parsed.scheme == "http") && !parsed.host.is_empty()
 }
 
+/// Strips trailing `/` bytes so POSIX `lstat` never dereferences a symlinked directory path,
+/// and rejects empty paths or bare `"/"`.
+priv fn normalize_profile_dir(raw: str) -> Option<str> {
+    let end = raw.len()
+    while end > 0u64 && raw.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let trimmed: view str = raw[0u64..end]
+    .Some(trimmed.to_owned())
+}
+
 /// Returns true iff `profile_dir` is a real directory (not a symlink) containing a real
 /// sentinel file (not a symlink) named `.slack-blood-browser-profile`.
 pub fn is_owned_profile_dir(profile_dir: str) -> bool needs { std.sys.Fs } {
-    if profile_dir.is_empty() {
+    let .Some(norm) = normalize_profile_dir(profile_dir) else {
         return false
     }
     let dir_stat: Option<std.sys.Stat> = try {
-        .Some(std.sys.Fs.lstat(profile_dir)?)
+        .Some(std.sys.Fs.lstat(norm)?)
     } catch {
         std.sys.IoError { .. } => .None,
     }
@@ -170,7 +184,7 @@ pub fn is_owned_profile_dir(profile_dir: str) -> bool needs { std.sys.Fs } {
     if ds.kind != std.sys.FileKind.Dir {
         return false
     }
-    let sentinel_path = std.path.join(profile_dir, PROFILE_SENTINEL_NAME)
+    let sentinel_path = std.path.join(norm, PROFILE_SENTINEL_NAME)
     let sentinel_stat: Option<std.sys.Stat> = try {
         .Some(std.sys.Fs.lstat(sentinel_path)?)
     } catch {
@@ -216,32 +230,32 @@ priv fn remove_stale_active_port(profile_dir: str) needs { std.sys.Fs } fails { 
 /// - If existing and unowned non-empty directory (or non-directory / symlink) -> fails `ProfileUnowned`.
 /// - Always deletes any stale `DevToolsActivePort` file.
 pub fn claim_profile_dir(profile_dir: str) needs { std.sys.Fs } fails { BrowserError } {
-    if profile_dir.is_empty() {
-        fail BrowserError.ProfileUnowned { path: "" }
+    let .Some(norm) = normalize_profile_dir(profile_dir) else {
+        fail BrowserError.ProfileUnowned { path: profile_dir.clone() }
     }
-    if is_owned_profile_dir(profile_dir) {
-        stamp_profile_sentinel(profile_dir)?
-        remove_stale_active_port(profile_dir)?
+    if is_owned_profile_dir(norm) {
+        stamp_profile_sentinel(norm)?
+        remove_stale_active_port(norm)?
         return
     }
 
     let stat_res: Result<std.sys.Stat, std.sys.IoError> = try {
-        .Ok(std.sys.Fs.lstat(profile_dir)?)
+        .Ok(std.sys.Fs.lstat(norm)?)
     } catch {
         err => .Err(err),
     }
     match stat_res {
         .Ok(st) => {
             if st.kind != std.sys.FileKind.Dir {
-                fail BrowserError.ProfileUnowned { path: profile_dir.clone() }
+                fail BrowserError.ProfileUnowned { path: norm }
             }
             let entries: Vec<std.sys.DirEntry> = try {
-                std.sys.Fs.list(profile_dir)?
+                std.sys.Fs.list(norm)?
             } catch {
                 err => fail browser_io_error("failed to inspect browser profile directory", err),
             }
             if !entries.is_empty() {
-                fail BrowserError.ProfileUnowned { path: profile_dir.clone() }
+                fail BrowserError.ProfileUnowned { path: norm }
             }
         }
         .Err(err) => {
@@ -249,7 +263,7 @@ pub fn claim_profile_dir(profile_dir: str) needs { std.sys.Fs } fails { BrowserE
                 fail browser_io_error("failed to inspect browser profile directory", err)
             }
             let parent_opt: Option<str> = try {
-                .Some(std.path.parent(profile_dir)?)
+                .Some(std.path.parent(norm)?)
             } catch {
                 std.NotFound {} => .None,
             }
@@ -261,25 +275,28 @@ pub fn claim_profile_dir(profile_dir: str) needs { std.sys.Fs } fails { BrowserE
                 }
             }
             try {
-                std.sys.Fs.create_dir_mode(profile_dir, 0o700u32)?
+                std.sys.Fs.create_dir_mode(norm, 0o700u32)?
             } catch {
                 mk_err => fail browser_io_error("failed to create browser profile directory", mk_err),
             }
         }
     }
 
-    stamp_profile_sentinel(profile_dir)?
-    remove_stale_active_port(profile_dir)?
+    stamp_profile_sentinel(norm)?
+    remove_stale_active_port(norm)?
 }
 
 /// Removes `profile_dir` recursively ONLY if it passes `is_owned_profile_dir`.
 /// Returns `true` if deleted, `false` if absent or unowned.
 pub fn remove_owned_profile_dir(profile_dir: str) -> bool needs { std.sys.Fs } fails { BrowserError } {
-    if !is_owned_profile_dir(profile_dir) {
+    let .Some(norm) = normalize_profile_dir(profile_dir) else {
+        return false
+    }
+    if !is_owned_profile_dir(norm) {
         return false
     }
     try {
-        std.sys.Fs.remove_tree(profile_dir)?
+        std.sys.Fs.remove_tree(norm)?
     } catch {
         err => fail browser_io_error("failed to remove browser profile directory", err),
     }
@@ -353,12 +370,43 @@ pub fn select_page_target_ws_url(json_body: str) -> Option<str> {
         }
         if ws_opt is .Some(ws) {
             let trimmed = ws.trim()
-            if !trimmed.is_empty() {
+            if is_loopback_ws_url(trimmed, .None) {
                 return .Some(trimmed)
             }
         }
     }
     .None
+}
+
+priv fn is_loopback_ws_url(candidate: str, expected_port: Option<u16>) -> bool {
+    if candidate.is_empty() {
+        return false
+    }
+    let parsed_opt: Option<std.url.Url> = try {
+        .Some(std.url.parse(candidate)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(parsed) = parsed_opt else {
+        return false
+    }
+    if parsed.scheme != "ws" || !parsed.userinfo.is_empty() {
+        return false
+    }
+    let host = std.text.ascii_lower_str(parsed.host)
+    if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
+        return false
+    }
+    let .Some(p) = parsed.port else {
+        return false
+    }
+    if p == 0u16 {
+        return false
+    }
+    match expected_port {
+        .Some(want) => p == want,
+        .None => true,
+    }
 }
 
 /// Live launched browser process handle (linear via `std.sys.IoChild`).
@@ -516,7 +564,9 @@ priv fn poll_page_target(mut child: std.sys.IoChild, port: u16) -> Result<str, B
         }
         if body_opt is .Some(body) {
             if select_page_target_ws_url(body) is .Some(ws_url) {
-                return .Ok(ws_url)
+                if is_loopback_ws_url(ws_url, .Some(port)) {
+                    return .Ok(ws_url)
+                }
             }
         }
         let exited: Option<std.sys.Exit> = try {

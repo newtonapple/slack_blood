@@ -88,7 +88,10 @@ pub fn slack_workspace_origin(candidate: str) -> Option<str> {
     if parsed.port is .Some(_) {
         return .None
     }
-    // Reject explicit `:443` even though WHATWG normalizes default port to None.
+    // Reject explicit `:443` and non-`https://` prefix shapes (prevents mid-UTF-8 slicing).
+    if n < 8u64 || !std.text.ascii_lower_str(candidate).starts_with("https://") {
+        return .None
+    }
     let after_scheme: view str = candidate[8u64..n]
     let slash_idx = after_scheme.find("/") ?? after_scheme.len()
     let raw_authority: view str = after_scheme[0u64..slash_idx]
