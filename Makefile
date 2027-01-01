@@ -6,7 +6,7 @@ BIN_DIR := bin
 
 UNAME_S := $(shell uname -s 2>/dev/null || echo Unknown)
 ifeq ($(UNAME_S),Darwin)
-  DEFAULT_PREFIX := $(shell if [ -d /opt/homebrew/bin ] && [ -w /opt/homebrew/bin ]; then echo /opt/homebrew/bin; elif [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; then echo /usr/local/bin; else echo "$(HOME)/.local/bin"; fi)
+  DEFAULT_PREFIX := $(shell if [ -w /usr/local/bin ] && [ "$$(id -u)" = "0" ]; then echo /usr/local/bin; else echo "$(HOME)/.local/bin"; fi)
   BIN_EXT :=
 else ifeq ($(UNAME_S),Linux)
   DEFAULT_PREFIX := $(shell if [ -n "$$XDG_BIN_HOME" ]; then echo "$$XDG_BIN_HOME"; elif [ -w /usr/local/bin ] && [ "$$(id -u)" = "0" ]; then echo /usr/local/bin; else echo "$(HOME)/.local/bin"; fi)

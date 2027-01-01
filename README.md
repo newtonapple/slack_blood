@@ -36,8 +36,9 @@ make build
 # Run typecheck, offline tests, and linter
 make verify
 
-# Install release binary to OS-native bin dir (/opt/homebrew/bin or /usr/local/bin on macOS,
-# ~/.local/bin on Linux, %LOCALAPPDATA%\Programs\slack-blood on Windows; override with PREFIX=...)
+# Install release binary to OS-native user bin dir (~/.local/bin on macOS/Linux,
+# $XDG_BIN_HOME on Linux if set, /usr/local/bin as root, %LOCALAPPDATA%\Programs\slack-blood
+# on Windows; override with PREFIX=...)
 # AND install SKILL.md globally via `skills` / `npx skills` (fallback: ~/.agents/skills/slack-blood)
 make install
 
