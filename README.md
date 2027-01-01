@@ -253,8 +253,13 @@ Measured locally on **Apple M3 Max (`Darwin arm64`)** comparing release builds o
 | Peak RSS memory (`auth list --json`) | **3.12 MiB** | 47.78 MiB | **15.3x lower** |
 | `slack-blood guide overview` (median) | **5.91 ms** | — | built-in |
 | `slack-blood mcp` init + `tools/list` (30 tools) | **5.28 ms** | — | built-in |
+| Live HTTPS peak RSS (`auth whoami`, `search`, `unread`) | **18–20 MiB** | 53–56 MiB | **~2.9x lower** |
+| Live `conversations unread --types dms --json` | **398.8 ms** | 13,666.8 ms | **34.3x faster** |
+| Live `conversations unread --messages` (5 ch, cold / warm) | **4.43 s / 1.45 s** (69 KB) | 16.88 s (246 KB) | **3.8x / 11.7x faster** (**3.5x smaller**) |
+| Live `conversations unread --messages --stream` (TTFE) | **589.7 ms** | 16,880.8 ms (batch) | **28.6x faster first channel** |
+| Live 4-call agent sequence (`mcp` vs 4x CLI) | **925.7 ms** (19.9 MiB) | 14,369.6 ms | **15.5x faster** |
 
-On live Slack API calls, network RTT and Slack's rate-limit pacing (200 ms start-to-start, max 2 concurrent) dominate equally for both CLIs; `slack-blood` additionally avoids redundant `conversations.info` / `users.info` calls on repeated unread/target commands via its 900s bounded `cache.json` and top-N pre-selection.
+On single-shot CLI HTTPS calls (`auth whoami`, `users info`, `search`, `list-drafts`), `slackcli` is currently ~50–190 ms faster per invocation because Bun bundles CA certificates in-binary and requests gzip compression, while `slack-blood` loads macOS system TLS roots per process and uses ~2.9x less RAM. Over a persistent `slack-blood mcp` session, TLS setup is paid once (~184 ms per warm Slack API call), matching or beating `slackcli` even on single-endpoint sequences. See [docs/benchmarks.md](docs/benchmarks.md) for the full offline and live comparison tables.
 
 ---
 
@@ -263,7 +268,7 @@ On live Slack API calls, network RTT and Slack's rate-limit pacing (200 ms start
 - [SKILL.md](SKILL.md) — Agent skill instructions for discovering and safely operating `slack-blood`
 - [docs/architecture.md](docs/architecture.md) — Module layout, Blood service/layer architecture, transport, caching, streaming, and MCP design
 - [docs/authentication.md](docs/authentication.md) — Credential types, CDP token capture, Keychain/file secret storage, `dbd_download_scope`, and headless auto-refresh
-- [docs/benchmarks.md](docs/benchmarks.md) — Reproducible offline benchmark methodology and results vs `slackcli`
+- [docs/benchmarks.md](docs/benchmarks.md) — Offline and live read-only benchmark methodology and results vs `slackcli`
 
 ---
 
