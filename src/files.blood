@@ -636,6 +636,182 @@ pub fn download_slack_file(
     }
 }
 
+@derive(std.Eq, std.Show, std.Json)
+pub struct ReadFileResult {
+    pub id: str,
+    pub name: str,
+    pub title: str,
+    pub mimetype: str,
+    pub source: str,
+    pub content: str,
+}
+
+priv fn files_normalize_mime(raw: str) -> str {
+    let semi: Option<u64> = try {
+        .Some(raw.find(";")?)
+    } catch {
+        NotFound => .None,
+    }
+    let base: str = match semi {
+        .Some(idx) => if raw.is_char_boundary(idx) {
+            raw[0u64..idx].clone()
+        } else {
+            raw.clone()
+        },
+        .None => raw.clone(),
+    }
+    std.text.ascii_lower_str(base.trim())
+}
+
+priv fn files_is_textual_mime(raw_mime: str) -> bool {
+    let mime: str = files_normalize_mime(raw_mime)
+    if mime.is_empty() {
+        return false
+    }
+    if mime.starts_with("text/") && mime.len() > 5u64 {
+        return true
+    }
+    match mime {
+        "application/json"
+        | "application/javascript"
+        | "application/xml"
+        | "application/xhtml+xml"
+        | "application/yaml"
+        | "application/x-yaml"
+        | "application/sql"
+        | "application/x-sh"
+        | "application/csv"
+        | "application/rtf"
+        | "image/svg+xml" => true,
+        _ => false,
+    }
+}
+
+priv fn files_is_textual_filetype(raw_ft: str) -> bool {
+    let ft: str = std.text.ascii_lower_str(raw_ft.trim())
+    match ft {
+        "text"
+        | "txt"
+        | "md"
+        | "markdown"
+        | "json"
+        | "yaml"
+        | "yml"
+        | "toml"
+        | "xml"
+        | "html"
+        | "css"
+        | "js"
+        | "ts"
+        | "tsx"
+        | "jsx"
+        | "py"
+        | "rb"
+        | "rs"
+        | "go"
+        | "java"
+        | "c"
+        | "cpp"
+        | "h"
+        | "sh"
+        | "bash"
+        | "zsh"
+        | "sql"
+        | "csv"
+        | "tsv"
+        | "log"
+        | "ini"
+        | "cfg"
+        | "conf"
+        | "env"
+        | "diff"
+        | "patch"
+        | "blood"
+        | "dockerfile"
+        | "makefile"
+        | "post" => true,
+        _ => false,
+    }
+}
+
+/// Reads a Slack file's text content: returns embedded `plain_text` directly
+/// without downloading when present; otherwise verifies textual MIME/filetype
+/// before downloading up to `max_bytes` (default 10 MiB) and decoding UTF-8.
+pub fn read_slack_file_text(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    file_id: str,
+    max_bytes: u64 = DEFAULT_MAX_TEXT_DOWNLOAD_BYTES,
+) -> ReadFileResult needs { http.Client, std.sys.Clock } fails { SlackError } {
+    if max_bytes == 0u64 {
+        fail SlackError.invalid_input("max_bytes must be greater than 0.")
+    }
+    let file_obj = files_info(client, lim, file_id)?
+    let resolved_id: str = files_json_nonempty_str(file_obj, "id") ?? file_id.trim()
+    let name: str = match files_json_nonempty_str(file_obj, "name") {
+        .Some(n) => n,
+        .None => files_json_nonempty_str(file_obj, "title") ?? resolved_id.clone(),
+    }
+    let title: str = files_json_nonempty_str(file_obj, "title") ?? name.clone()
+    let meta_mime: str = files_json_nonempty_str(file_obj, "mimetype") ?? ""
+    let filetype: str = files_json_nonempty_str(file_obj, "filetype") ?? ""
+
+    if files_json_nonempty_str(file_obj, "plain_text") is .Some(plain) {
+        return ReadFileResult {
+            id: resolved_id,
+            name,
+            title,
+            mimetype: meta_mime,
+            source: "plain_text",
+            content: plain,
+        }
+    }
+
+    if !files_is_textual_mime(meta_mime) && !files_is_textual_filetype(filetype) {
+        let kind_label: str = if !meta_mime.is_empty() {
+            meta_mime.clone()
+        } else if !filetype.is_empty() {
+            filetype.clone()
+        } else {
+            "unknown"
+        }
+        fail SlackError.invalid_input(
+            "File '${name}' (${kind_label}) is binary or non-textual and cannot be read as text.",
+        )
+    }
+
+    let download_url_opt: Option<str> = match files_json_nonempty_str(file_obj, "url_private_download") {
+        .Some(u) => .Some(u),
+        .None => files_json_nonempty_str(file_obj, "url_private"),
+    }
+    let .Some(download_url) = download_url_opt else {
+        fail SlackError.not_found("File metadata does not contain a private download URL.")
+    }
+
+    let (bytes, ct) = download_file_bytes(client, lim, download_url, max_bytes)?
+    let mimetype: str = if !meta_mime.is_empty() {
+        meta_mime
+    } else {
+        ct ?? ""
+    }
+    let content: str = try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            fail SlackError.invalid_input("Downloaded file '${name}' is not valid UTF-8 text.")
+        }
+    }
+
+    ReadFileResult {
+        id: resolved_id,
+        name,
+        title,
+        mimetype,
+        source: "original",
+        content,
+    }
+}
+
 // ============================================================================
 // 3. 3-Step External File Upload (`upload_files_external`)
 // ============================================================================

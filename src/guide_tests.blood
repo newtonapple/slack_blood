@@ -1,0 +1,112 @@
+namespace slack_blood
+
+test "guide: guide_topics returns all 12 expected unique topics with non-empty content" {
+    let topics = guide_topics()
+    let expected = [
+        "overview",
+        "auth",
+        "conversations",
+        "streaming",
+        "messages",
+        "files",
+        "users",
+        "search",
+        "fields",
+        "mcp",
+        "errors",
+        "recipes",
+    ]
+    assert topics.len() == 12u64
+    assert topics.len() == expected.len()
+
+    let seen = Set.new<str>()
+    for i in 0u64..topics.len() {
+        let t = topics[i]
+        assert t.name == expected[i]
+        assert !seen.contains(t.name)
+        seen.insert(t.name.clone())
+        assert !t.summary.trim().is_empty()
+        assert !t.body.trim().is_empty()
+    }
+}
+
+test "guide: find_guide_topic trims, matches case-insensitively, and returns None on unknown" {
+    let .Some(ov) = find_guide_topic("overview") else {
+        assert false
+        return
+    }
+    assert ov.name == "overview"
+    assert ov.body.contains("SLACK_BLOOD_WORKSPACE")
+    assert ov.body.contains("--team")
+
+    let .Some(upper) = find_guide_topic("  MCP  ") else {
+        assert false
+        return
+    }
+    assert upper.name == "mcp"
+    assert upper.body.contains("slack_conversations_watch")
+    assert upper.body.contains("slack_guide")
+    assert upper.body.contains("29-tool")
+
+    let .Some(mixed) = find_guide_topic("StReAmInG") else {
+        assert false
+        return
+    }
+    assert mixed.name == "streaming"
+    assert mixed.body.contains("next_oldest")
+
+    assert find_guide_topic("") is .None
+    assert find_guide_topic("   ") is .None
+    assert find_guide_topic("nonexistent") is .None
+}
+
+test "guide: format_guide_list includes header and all 12 aligned topics" {
+    let rendered = format_guide_list()
+    assert rendered.starts_with("slack-blood guide topics")
+    let lines = rendered.lines()
+    assert lines.len() == 13u64
+
+    let topics = guide_topics()
+    for i in 0u64..topics.len() {
+        let line = lines[i + 1u64]
+        assert line.starts_with("  ${topics[i].name}  ")
+        assert line.contains(topics[i].summary)
+    }
+}
+
+test "guide: topic content covers key slack-blood capabilities and JSON schemas round-trip" {
+    let .Some(files_topic) = find_guide_topic("files") else {
+        assert false
+        return
+    }
+    assert files_topic.body.contains("10 MiB")
+    assert files_topic.body.contains("50 MiB")
+    assert files_topic.body.contains("0600")
+    assert files_topic.body.contains("dbd_download_scope")
+
+    let .Some(fields_topic) = find_guide_topic("fields") else {
+        assert false
+        return
+    }
+    assert fields_topic.body.contains("conversations")
+    assert fields_topic.body.contains("unread_channels")
+    assert fields_topic.body.contains("matches")
+
+    let .Some(errors_topic) = find_guide_topic("errors") else {
+        assert false
+        return
+    }
+    assert errors_topic.body.contains("confirmation_required")
+    assert errors_topic.body.contains("--team")
+
+    let summary = GuideTopicSummary { name: "overview", summary: "Default cheat sheet" }
+    let list_json = GuideListJson { topics: [summary] }
+    assert std.json.decode<GuideListJson>(std.json.encode(list_json))? == list_json
+
+    let topic_json = GuideJson {
+        topic: "overview",
+        summary: "Default cheat sheet",
+        content: "body",
+    }
+    assert std.json.decode<GuideJson>(std.json.encode(topic_json))? == topic_json
+}

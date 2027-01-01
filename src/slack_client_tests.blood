@@ -782,6 +782,7 @@ test "is_read_method matches all 27 upstream read methods and rejects write meth
         "chat.delete",
         "reactions.add",
         "reactions.remove",
+        "conversations.mark",
         "conversations.open",
         "files.getUploadURLExternal",
         "files.completeUploadExternal",
@@ -1245,4 +1246,131 @@ test "normalize_slack_ts handles dotted, permalink p-form, bare 16-digit, and in
     assert normalize_slack_ts("171234567812345") == .None
     assert normalize_slack_ts("17123456781234567") == .None
     assert normalize_slack_ts("-1712345678.123456") == .None
+}
+
+// ============================================================================
+// 8. Sweep APIs (`team_id`, `conversations_mark`, `reactions_remove`, `team_info`, `search_modules`)
+// ============================================================================
+
+test "conversations_list appends trimmed team_id when present and omits blank or None" {
+    let replies: Vec<http.StubReply> = [
+        ok_json_reply("{\"ok\":true,\"channels\":[]}")?,
+        ok_json_reply("{\"ok\":true,\"channels\":[]}")?,
+        ok_json_reply("{\"ok\":true,\"channels\":[]}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        ScriptedReplies(move replies),
+    } {
+        let client = standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let _ = client.conversations_list(lim, "public_channel", 50u64, true, .None, .Some(" T999 "))?
+        let _ = client.conversations_list(lim, "public_channel", 50u64, false, .None, .Some("   "))?
+        let _ = client.conversations_list(lim, "public_channel", 50u64, true, .None)?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert request_body_text(reqs[0u64])? == "types=public_channel&limit=50&exclude_archived=true&team_id=T999"
+        assert request_body_text(reqs[1u64])? == "types=public_channel&limit=50&exclude_archived=false"
+        assert request_body_text(reqs[2u64])? == "types=public_channel&limit=50&exclude_archived=true"
+    }
+}
+
+test "conversations_mark, reactions_remove, team_info, and search_modules send expected params and validate inputs" {
+    let replies: Vec<http.StubReply> = [
+        ok_json_reply("{\"ok\":true}")?,
+        ok_json_reply("{\"ok\":true}")?,
+        ok_json_reply("{\"ok\":true}")?,
+        ok_json_reply("{\"ok\":true,\"team\":{\"id\":\"T1\",\"name\":\"Acme\"}}")?,
+        ok_json_reply("{\"ok\":true,\"team\":{\"id\":\"T42\",\"name\":\"Grid\"}}")?,
+        ok_json_reply("{\"ok\":true,\"items\":[]}")?,
+        ok_json_reply("{\"ok\":true,\"items\":[]}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        ScriptedReplies(move replies),
+    } {
+        let client = standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let _ = client.conversations_mark(lim, " C1 ", " 1712345678.000100 ")?
+        let _ = client.reactions_remove(lim, "C1", "1712345678.000100", ":thumbsup:")?
+        let _ = client.reactions_add(lim, "C1", "1712345678.000100", "::rocket::")?
+        let _ = client.team_info(lim)?
+        let _ = client.team_info(lim, .Some(" T42 "))?
+        let _ = client.search_modules(lim, "eng", "channels", 15u64, .Some(" cur9 "))?
+        let _ = client.search_modules(lim, "alice", "people")?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 7u64
+        assert reqs[0u64].url == "https://slack.com/api/conversations.mark"
+        assert request_body_text(reqs[0u64])? == "channel=C1&ts=1712345678.000100"
+        assert reqs[1u64].url == "https://slack.com/api/reactions.remove"
+        assert request_body_text(reqs[1u64])? == "channel=C1&timestamp=1712345678.000100&name=thumbsup"
+        assert reqs[2u64].url == "https://slack.com/api/reactions.add"
+        assert request_body_text(reqs[2u64])? == "channel=C1&timestamp=1712345678.000100&name=rocket"
+        assert reqs[3u64].url == "https://slack.com/api/team.info"
+        assert request_body_text(reqs[3u64])? == ""
+        assert reqs[4u64].url == "https://slack.com/api/team.info"
+        assert request_body_text(reqs[4u64])? == "team=T42"
+        assert reqs[5u64].url == "https://slack.com/api/search.modules"
+        assert request_body_text(reqs[5u64])? == "query=eng&module=channels&count=15&cursor=cur9"
+        assert reqs[6u64].url == "https://slack.com/api/search.modules"
+        assert request_body_text(reqs[6u64])? == "query=alice&module=people&count=20"
+
+        // Validation failures make zero additional HTTP calls.
+        assert (try client.conversations_mark(lim, "  ", "1712345678.000100")) is .Err(SlackError { code: .InvalidInput, .. })
+        assert (try client.conversations_mark(lim, "C1", "  ")) is .Err(SlackError { code: .InvalidInput, .. })
+        assert (try client.reactions_remove(lim, "C1", "1712345678.000100", ":::")) is .Err(SlackError { code: .InvalidInput, .. })
+        assert (try client.search_modules(lim, "  ", "channels")) is .Err(SlackError { code: .InvalidInput, .. })
+        assert (try client.search_modules(lim, "eng", "  ")) is .Err(SlackError { code: .InvalidInput, .. })
+        assert (try client.search_modules(lim, "eng", "channels", 0u64)) is .Err(SlackError { code: .InvalidInput, .. })
+        assert http.ClientStubCtrl.request_count() == 7u64
+    }
+}
+
+test "retry policy retries 500 on team.info and search.modules but never on conversations.mark or reactions.remove" {
+    let retry_cfg = RetryConfig { max_retries: 1u64, base_delay_ms: 10u64, max_wait_ms: 100u64, max_total_wait_ms: 1_000u64 }
+    let replies: Vec<http.StubReply> = [
+        // team.info 500 -> retried -> 200
+        status_reply(500u16, "boom", [])?,
+        ok_json_reply("{\"ok\":true,\"team\":{\"id\":\"T1\"}}")?,
+        // search.modules 503 -> retried -> 200
+        status_reply(503u16, "busy", [])?,
+        ok_json_reply("{\"ok\":true,\"items\":[]}")?,
+        // conversations.mark 500 -> NOT retried
+        status_reply(500u16, "boom", [])?,
+        // reactions.remove 500 -> NOT retried
+        status_reply(500u16, "boom", [])?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig {}),
+        ScriptedReplies(move replies),
+    } {
+        let client = standard_client(retry_cfg)?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let t = client.team_info(lim)?
+        assert t.get_view("ok") is .Some(std.json.Value.Bool { value: true })
+        assert http.ClientStubCtrl.request_count() == 2u64
+
+        let sm = client.search_modules(lim, "ops", "channels")?
+        assert sm.get_view("ok") is .Some(std.json.Value.Bool { value: true })
+        assert http.ClientStubCtrl.request_count() == 4u64
+
+        let mr = try client.conversations_mark(lim, "C1", "1712345678.000100")
+        assert mr is .Err(SlackError { code: .Network, http_status: .Some(500u16), .. })
+        assert http.ClientStubCtrl.request_count() == 5u64
+
+        let rr = try client.reactions_remove(lim, "C1", "1712345678.000100", "rocket")
+        assert rr is .Err(SlackError { code: .Network, http_status: .Some(500u16), .. })
+        assert http.ClientStubCtrl.request_count() == 6u64
+    }
 }

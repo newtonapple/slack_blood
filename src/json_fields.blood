@@ -1,0 +1,326 @@
+namespace slack_blood
+
+/// Shared help description for the `--fields` option across CLI read commands.
+pub const FIELDS_DESCRIPTION: str = "With --json (or --stream), include only these comma-separated fields (dot paths allowed)."
+
+/// Parses a comma-separated `--fields` specification into ordered, deduplicated dot-path segments.
+///
+/// Trims each entry and each `.`-separated segment, keeps first-occurrence order, and fails
+/// with `SlackError.invalid_input` on an empty list or any empty entry/segment.
+pub fn parse_fields(input: str) -> Vec<Vec<str>> fails { SlackError } {
+    let raw_entries = input.split(",")
+    let trimmed_entries: Vec<str> = []
+    let all_empty = true
+    for i in 0u64..raw_entries.len() {
+        let entry = raw_entries[i].trim()
+        if !entry.is_empty() {
+            all_empty = false
+        }
+        trimmed_entries.push(entry)
+    }
+    if all_empty {
+        fail SlackError.invalid_input(
+            "--fields needs at least one field name, e.g. --fields ts,user,text",
+        )
+    }
+
+    let seen = Set.new<str>()
+    let paths: Vec<Vec<str>> = []
+    for i in 0u64..trimmed_entries.len() {
+        let entry = trimmed_entries[i]
+        let raw_segments = entry.split(".")
+        let segments: Vec<str> = []
+        let has_empty_segment = for j in 0u64..raw_segments.len() {
+            let seg = raw_segments[j].trim()
+            if seg.is_empty() {
+                break true
+            }
+            segments.push(seg)
+        } else {
+            false
+        }
+        if has_empty_segment || segments.is_empty() {
+            fail SlackError.invalid_input(
+                "Invalid --fields entry '${entry}': use comma-separated field names, with dots for nested fields and no empty names (e.g. ts,user,profile.email)",
+            )
+        }
+        let key = std.text.join(segments, ".")
+        if seen.contains(key) {
+            continue
+        }
+        seen.insert(key)
+        paths.push(move segments)
+    }
+    paths
+}
+
+/// Validates and parses an optional `--fields` argument before any Slack API call.
+///
+/// Returns `.None` when `--fields` was not provided. Fails with `invalid_input`
+/// when provided without JSON/stream output enabled (`!allow_output`) or malformed.
+pub fn validate_fields_option(
+    raw: Option<str>,
+    allow_output: bool,
+) -> Option<Vec<Vec<str>>> fails { SlackError } {
+    match raw {
+        .None => .None,
+        .Some(s) => {
+            if !allow_output {
+                fail SlackError.invalid_input("--fields only applies to --json output; add --json")
+            }
+            .Some(parse_fields(s)?)
+        }
+    }
+}
+
+priv struct FieldEntry {
+    key: str,
+    node: FieldNode,
+}
+
+priv enum FieldNode {
+    All,
+    Sub { entries: Vec<FieldEntry> },
+}
+
+priv fn jf_insert_path_entries(
+    move entries: Vec<FieldEntry>,
+    path: [str],
+    idx: u64,
+) -> Vec<FieldEntry> {
+    if idx >= path.len() {
+        return entries
+    }
+    let key = path[idx]
+    let is_last = idx + 1u64 == path.len()
+    let found = false
+    let out: Vec<FieldEntry> = []
+    for entry in move entries {
+        if entry.key == key {
+            found = true
+            let new_node = match move entry.node {
+                .All => FieldNode.All,
+                .Sub { entries: child_entries } => {
+                    if is_last {
+                        FieldNode.All
+                    } else {
+                        FieldNode.Sub {
+                            entries: jf_insert_path_entries(move child_entries, path, idx + 1u64),
+                        }
+                    }
+                }
+            }
+            out.push(FieldEntry {
+                key: entry.key,
+                node: move new_node,
+            })
+        } else {
+            out.push(move entry)
+        }
+    }
+    if !found {
+        let node = if is_last {
+            FieldNode.All
+        } else {
+            FieldNode.Sub {
+                entries: jf_insert_path_entries([], path, idx + 1u64),
+            }
+        }
+        out.push(FieldEntry {
+            key: key.clone(),
+            node: move node,
+        })
+    }
+    out
+}
+
+priv fn jf_build_field_tree(fields: [Vec<str>]) -> Vec<FieldEntry> {
+    let root: Vec<FieldEntry> = []
+    for i in 0u64..fields.len() {
+        root = jf_insert_path_entries(move root, fields[i].view_of(), 0u64)
+    }
+    root
+}
+
+priv fn jf_empty_json_object() -> std.json.Value {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.end_object()
+    let encoded = w.finish()
+    try {
+        std.json.Value.parse(encoded)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}
+
+priv fn jf_parse_json_writer(move w: std.json.Writer, fallback: std.json.Value) -> std.json.Value {
+    let encoded = w.finish()
+    try {
+        std.json.Value.parse(encoded)?
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+priv fn jf_project_value(val: view std.json.Value, entries: [FieldEntry]) -> Option<std.json.Value> {
+    if val.is_array() {
+        let w = std.json.Writer.new()
+        w.begin_array()
+        let n: u64 = val.len()
+        for i in 0u64..n {
+            if val.at_view(i) is .Some(elem) {
+                if elem.is_object() {
+                    match jf_project_value(elem, entries) {
+                        .Some(proj) => w.value<std.json.Value>(proj),
+                        .None => {
+                            w.begin_object()
+                            w.end_object()
+                        }
+                    }
+                } else if elem.is_array() {
+                    match jf_project_value(elem, entries) {
+                        .Some(proj) => w.value<std.json.Value>(proj),
+                        .None => {
+                            w.begin_array()
+                            w.end_array()
+                        }
+                    }
+                }
+            }
+        }
+        w.end_array()
+        return .Some(jf_parse_json_writer(move w, val.to_owned()))
+    }
+
+    if !val.is_object() {
+        return .None
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let kept = false
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        let .Some(field_val) = val.get_view(entry.key) else {
+            continue
+        }
+        match entry.node {
+            .All => {
+                w.field<std.json.Value>(entry.key, field_val.to_owned())
+                kept = true
+            }
+            .Sub { entries: child_entries } => {
+                if jf_project_value(field_val, child_entries.view_of()) is .Some(proj) {
+                    w.field<std.json.Value>(entry.key, proj)
+                    kept = true
+                }
+            }
+        }
+    }
+    if !kept {
+        return .None
+    }
+    w.end_object()
+    .Some(jf_parse_json_writer(move w, jf_empty_json_object()))
+}
+
+priv fn jf_project_item(item: view std.json.Value, entries: [FieldEntry]) -> std.json.Value {
+    if !item.is_object() {
+        return item.to_owned()
+    }
+    match jf_project_value(item, entries) {
+        .Some(v) => v,
+        .None => jf_empty_json_object(),
+    }
+}
+
+/// Projects a JSON value according to parsed `--fields` dot paths.
+///
+/// - When `list_key` is `.None`, projects the top-level object itself (non-objects returned unchanged).
+/// - When `list_key` is `.Some(k)`, preserves all other top-level envelope keys in original order
+///   and projects `val[k]` (element-by-element if an array, or as a single object).
+/// - Items matching zero requested fields become `{}` and are never dropped.
+pub fn project_json_fields(
+    val: std.json.Value,
+    fields: [Vec<str>],
+    list_key: Option<str>,
+) -> std.json.Value {
+    let tree = jf_build_field_tree(fields)
+    match list_key {
+        .None => jf_project_item(val, tree.view_of()),
+        .Some(target_key) => {
+            if !val.is_object() || val.get_view(target_key) is .None {
+                return val.clone()
+            }
+            match val {
+                std.json.Value.Object { keys, values } => {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                    for i in 0u64..n {
+                        let k = keys[i]
+                        if k != target_key {
+                            w.field<std.json.Value>(k, values[i])
+                        } else if values[i].is_array() {
+                            w.key(k)
+                            w.begin_array()
+                            let m: u64 = values[i].len()
+                            for j in 0u64..m {
+                                if values[i].at_view(j) is .Some(elem) {
+                                    let proj = jf_project_item(elem, tree.view_of())
+                                    w.value<std.json.Value>(proj)
+                                }
+                            }
+                            w.end_array()
+                        } else {
+                            let proj = jf_project_item(values[i], tree.view_of())
+                            w.field<std.json.Value>(k, proj)
+                        }
+                    }
+                    w.end_object()
+                    jf_parse_json_writer(move w, val)
+                }
+                other => other.clone(),
+            }
+        }
+    }
+}
+
+priv fn jf_format_json_output(move compact: str, pretty: bool) -> str {
+    if !pretty {
+        return compact
+    }
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact,
+    }
+}
+
+/// Encodes `val` as JSON, optionally projecting fields and formatting pretty or compact NDJSON.
+pub fn encode_projected_json<T: std.Json>(
+    val: T,
+    fields: Option<Vec<Vec<str>>>,
+    list_key: Option<str>,
+    pretty: bool = true,
+) -> str {
+    let raw = std.json.encode<T>(val)
+    match fields {
+        .None => jf_format_json_output(move raw, pretty),
+        .Some(paths) => {
+            let parsed_opt: Option<std.json.Value> = try {
+                .Some(std.json.Value.parse(raw)?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            match parsed_opt {
+                .Some(parsed) => {
+                    let projected = project_json_fields(parsed, paths.view_of(), list_key)
+                    jf_format_json_output(projected.encode(), pretty)
+                }
+                .None => jf_format_json_output(move raw, pretty),
+            }
+        }
+    }
+}

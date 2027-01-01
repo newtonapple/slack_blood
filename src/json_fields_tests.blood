@@ -1,0 +1,257 @@
+namespace slack_blood
+
+priv fn jf_parse_json(raw: str) -> std.json.Value {
+    try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            std.json.Value.Null
+        }
+    }
+}
+
+priv fn jf_expect_invalid_input(res: Result<Vec<Vec<str>>, SlackError>, needle: str) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.code == ErrorCode.InvalidInput
+            assert !err.retryable
+            assert err.message.contains(needle)
+        }
+    }
+}
+
+priv fn jf_read_output() -> std.json.Value {
+    jf_parse_json(
+        r#"{"channel_id":"C0123456789","message_count":3,"next_oldest":"1712345678.000300","has_more":false,"messages":[{"ts":"1712345678.000100","user":"U0123456789","text":"hi","type":"message","blocks":[{"type":"rich_text"}]},{"ts":"1712345678.000200","bot_id":"B0123456789","text":"bot","type":"message"},{"ts":"1712345678.000300","user":"U0123456789","text":"third","reactions":[{"name":"tada","count":2,"users":["U1"]}]}],"users":[{"id":"U0123456789","name":"alice","real_name":"Alice","email":"alice@example.com"}]}"#,
+    )
+}
+
+test "json_fields: parse_fields splits, trims, deduplicates, and preserves order" {
+    let parsed = parse_fields("ts, user ,profile.email")?
+    assert parsed == [["ts"], ["user"], ["profile", "email"]]
+
+    let dedup = parse_fields("user,ts,user, ts")?
+    assert dedup == [["user"], ["ts"]]
+
+    let labels = parse_fields("id,fields.Start Date, fields . T-shirt size/EU ")?
+    assert labels == [["id"], ["fields", "Start Date"], ["fields", "T-shirt size/EU"]]
+
+    let spaced = parse_fields("a.b, a . b")?
+    assert spaced == [["a", "b"]]
+
+    let chars = parse_fields("thread_ts,x-1,a.b_2")?
+    assert chars == [["thread_ts"], ["x-1"], ["a", "b_2"]]
+}
+
+test "json_fields: parse_fields rejects empty and malformed inputs" {
+    let empty_cases = ["", "   ", ",", " , , "]
+    for i in 0u64..empty_cases.len() {
+        let res: Result<Vec<Vec<str>>, SlackError> = try {
+            .Ok(parse_fields(empty_cases[i])?)
+        } catch {
+            e => .Err(e),
+        }
+        jf_expect_invalid_input(res, "--fields needs at least one field name")
+    }
+
+    let bad_cases = ["ts,,user", "ts,", ",ts", "profile.", ".email", "a..b", "a. .b", "ts, ,user"]
+    for i in 0u64..bad_cases.len() {
+        let res: Result<Vec<Vec<str>>, SlackError> = try {
+            .Ok(parse_fields(bad_cases[i])?)
+        } catch {
+            e => .Err(e),
+        }
+        jf_expect_invalid_input(res, "Invalid --fields entry")
+    }
+}
+
+test "json_fields: validate_fields_option checks output flag and parses" {
+    assert validate_fields_option(.None, false)? == .None
+    assert validate_fields_option(.None, true)? == .None
+    assert validate_fields_option(.Some("ts,user"), true)? == .Some([["ts"], ["user"]])
+
+    let no_json: Result<Option<Vec<Vec<str>>>, SlackError> = try {
+        .Ok(validate_fields_option(.Some("ts"), false)?)
+    } catch {
+        e => .Err(e),
+    }
+    match no_json {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.code == ErrorCode.InvalidInput
+            assert err.message == "--fields only applies to --json output; add --json"
+        }
+    }
+
+    let empty_with_json: Result<Option<Vec<Vec<str>>>, SlackError> = try {
+        .Ok(validate_fields_option(.Some(""), true)?)
+    } catch {
+        e => .Err(e),
+    }
+    match empty_with_json {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.code == ErrorCode.InvalidInput
+            assert err.message.contains("--fields needs at least one field name")
+        }
+    }
+}
+
+test "json_fields: project_json_fields preserves envelope order and requested key order" {
+    let input = jf_read_output()
+    let fields = parse_fields("text,ts,user")?
+    let out = project_json_fields(input, fields.view_of(), .Some("messages"))
+
+    let expected = jf_parse_json(
+        r#"{"channel_id":"C0123456789","message_count":3,"next_oldest":"1712345678.000300","has_more":false,"messages":[{"text":"hi","ts":"1712345678.000100","user":"U0123456789"},{"text":"bot","ts":"1712345678.000200"},{"text":"third","ts":"1712345678.000300","user":"U0123456789"}],"users":[{"id":"U0123456789","name":"alice","real_name":"Alice","email":"alice@example.com"}]}"#,
+    )
+    assert out.encode() == expected.encode()
+}
+
+test "json_fields: items matching zero fields become empty objects and are never dropped" {
+    let input = jf_read_output()
+    let fields = parse_fields("bot_id")?
+    let out = project_json_fields(input, fields.view_of(), .Some("messages"))
+    let .Some(msgs) = out.get_view("messages") else {
+        assert false
+        return
+    }
+    assert msgs.encode() == r#"[{},{"bot_id":"B0123456789"},{}]"#
+
+    let single = jf_parse_json(r#"{"id":"T1"}"#)
+    let single_out = project_json_fields(single, parse_fields("name")?.view_of(), .None)
+    assert single_out.encode() == "{}"
+}
+
+test "json_fields: merges dot paths and absorbs narrower paths in either order" {
+    let user = jf_parse_json(r#"{"profile":{"email":"a@example.com","phone":"1","title":"t"}}"#)
+    let merged = project_json_fields(user, parse_fields("profile.title,profile.email")?.view_of(), .None)
+    assert merged.encode() == r#"{"profile":{"title":"t","email":"a@example.com"}}"#
+
+    let narrow_first = project_json_fields(user, parse_fields("profile.email,profile")?.view_of(), .None)
+    assert narrow_first.encode() == user.encode()
+
+    let wide_first = project_json_fields(user, parse_fields("profile,profile.email")?.view_of(), .None)
+    assert wide_first.encode() == user.encode()
+
+    // Interleaved sibling paths preserve first-occurrence order of parent key.
+    let obj = jf_parse_json(r#"{"a":{"x":1,"y":2,"z":3},"b":9}"#)
+    let ordered = project_json_fields(obj, parse_fields("a.x,b,a.y")?.view_of(), .None)
+    assert ordered.encode() == r#"{"a":{"x":1,"y":2},"b":9}"#
+}
+
+test "json_fields: missing nested paths omitted and null/falsy values preserved" {
+    let user = jf_parse_json(r#"{"id":"U1","profile":{"phone":"1"},"name":"alice","tz":null}"#)
+    let out = project_json_fields(
+        user,
+        parse_fields("id,profile.email,name.first,tz.offset")?.view_of(),
+        .None,
+    )
+    assert out.encode() == r#"{"id":"U1"}"#
+
+    let falsy = jf_parse_json(r#"{"a":null,"b":0,"c":"","d":false}"#)
+    let kept = project_json_fields(falsy, parse_fields("a,b,c,d")?.view_of(), .None)
+    assert kept.encode() == falsy.encode()
+}
+
+test "json_fields: projects through nested arrays and drops scalars on dot paths" {
+    let input = jf_read_output()
+    let out = project_json_fields(input, parse_fields("ts,reactions.name")?.view_of(), .Some("messages"))
+    let .Some(msgs) = out.get_view("messages") else {
+        assert false
+        return
+    }
+    let .Some(third) = msgs.at_view(2u64) else {
+        assert false
+        return
+    }
+    assert third.encode() == r#"{"ts":"1712345678.000300","reactions":[{"name":"tada"}]}"#
+
+    let mixed = jf_parse_json(
+        r#"{"files":[{"id":"F1","name":"a.txt"},{"id":"F2"},"stray",null],"tags":["x","y"]}"#,
+    )
+    let mixed_out = project_json_fields(mixed, parse_fields("files.name,tags.value")?.view_of(), .None)
+    assert mixed_out.encode() == r#"{"files":[{"name":"a.txt"},{}],"tags":[]}"#
+
+    let whole_arr = jf_parse_json(r#"{"editors":["U1","U2"],"id":"F1"}"#)
+    let whole_out = project_json_fields(whole_arr, parse_fields("editors")?.view_of(), .None)
+    assert whole_out.encode() == r#"{"editors":["U1","U2"]}"#
+
+    let nested_arr = jf_parse_json(r#"{"matrix":[[{"id":1,"extra":2},{"extra":3},"scalar"]]}"#)
+    let nested_out = project_json_fields(nested_arr, parse_fields("matrix.id")?.view_of(), .None)
+    assert nested_out.encode() == r#"{"matrix":[[{"id":1},{}]]}"#
+
+    let before = input.encode()
+    let _ = project_json_fields(input, parse_fields("ts,reactions.name,profile.email")?.view_of(), .Some("messages"))
+    assert input.encode() == before
+}
+
+test "json_fields: handles single object list_key, scalar lists, missing list_key, and non-objects" {
+    let single_wrap = jf_parse_json(
+        r#"{"channel_id":"C1","message":{"ts":"1","text":"hi","blocks":[]},"users":[]}"#,
+    )
+    let single_out = project_json_fields(single_wrap, parse_fields("text")?.view_of(), .Some("message"))
+    assert single_out.encode() == r#"{"channel_id":"C1","message":{"text":"hi"},"users":[]}"#
+
+    let scalar_list = jf_parse_json(r#"{"members":["U1","U2"]}"#)
+    let scalar_out = project_json_fields(scalar_list, parse_fields("id")?.view_of(), .Some("members"))
+    assert scalar_out.encode() == r#"{"members":["U1","U2"]}"#
+
+    let missing_key = jf_parse_json(r#"{"other":[1]}"#)
+    let missing_out = project_json_fields(missing_key, parse_fields("id")?.view_of(), .Some("messages"))
+    assert missing_out.encode() == r#"{"other":[1]}"#
+
+    let null_out = project_json_fields(std.json.Value.Null, parse_fields("id")?.view_of(), .Some("messages"))
+    assert null_out == std.json.Value.Null
+
+    let arr_val = jf_parse_json(r#"[{"id":1}]"#)
+    let arr_out = project_json_fields(arr_val, parse_fields("id")?.view_of(), .Some("messages"))
+    assert arr_out.encode() == r#"[{"id":1}]"#
+    let arr_top = project_json_fields(arr_val, parse_fields("id")?.view_of(), .None)
+    assert arr_top.encode() == r#"[{"id":1}]"#
+
+    let proto_item = jf_parse_json(r#"{"items":[{"__proto__":{"polluted":true},"id":"U1"}]}"#)
+    let proto_out = project_json_fields(proto_item, parse_fields("__proto__,id")?.view_of(), .Some("items"))
+    assert proto_out.encode() == r#"{"items":[{"__proto__":{"polluted":true},"id":"U1"}]}"#
+}
+
+@derive(std.Json)
+priv struct JfSampleItem {
+    id: str,
+    name: str,
+    extra: str,
+}
+
+@derive(std.Json)
+priv struct JfSampleEnvelope {
+    count: u64,
+    items: Vec<JfSampleItem>,
+}
+
+test "json_fields: encode_projected_json supports None/Some and pretty/compact modes" {
+    let payload = JfSampleEnvelope {
+        count: 1u64,
+        items: [JfSampleItem { id: "C1", name: "general", extra: "drop" }],
+    }
+
+    let full_compact = encode_projected_json(payload, .None, .Some("items"), false)
+    assert !full_compact.contains("\n")
+    assert full_compact == r#"{"count":1,"items":[{"id":"C1","name":"general","extra":"drop"}]}"#
+
+    let full_pretty = encode_projected_json(payload, .None, .Some("items"), true)
+    assert full_pretty.contains("\n")
+    assert jf_parse_json(full_pretty).encode() == full_compact
+
+    let fields = parse_fields("name,id")?
+    let proj_compact = encode_projected_json(payload, .Some(fields), .Some("items"), false)
+    assert !proj_compact.contains("\n")
+    assert proj_compact == r#"{"count":1,"items":[{"name":"general","id":"C1"}]}"#
+
+    let proj_pretty = encode_projected_json(payload, .Some(parse_fields("id")?), .Some("items"), true)
+    assert proj_pretty.contains("\n")
+    assert jf_parse_json(proj_pretty).encode() == r#"{"count":1,"items":[{"id":"C1"}]}"#
+
+    assert FIELDS_DESCRIPTION == "With --json (or --stream), include only these comma-separated fields (dot paths allowed)."
+}

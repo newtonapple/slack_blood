@@ -1000,6 +1000,7 @@ pub fn SlackClient.conversations_list(
     limit: u64,
     exclude_archived: bool,
     cursor: Option<str>,
+    team_id: Option<str> = .None,
 ) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
     let params: Vec<SlackParam> = []
     if !types.is_empty() {
@@ -1013,7 +1014,34 @@ pub fn SlackClient.conversations_list(
     if cursor is .Some(cur) && !cur.is_empty() {
         params.push(SlackParam.Text { name: "cursor", value: cur.clone() })
     }
+    if team_id is .Some(t) {
+        let trimmed: str = t.trim()
+        if !trimmed.is_empty() {
+            params.push(SlackParam.Text { name: "team_id", value: trimmed })
+        }
+    }
     c.request_with_limiter(lim, "conversations.list", params)?
+}
+
+pub fn SlackClient.conversations_mark(
+    c: SlackClient,
+    lim: SlackRateLimiter,
+    channel: str,
+    ts: str,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let trimmed_ch: str = channel.trim()
+    if trimmed_ch.is_empty() {
+        fail SlackError.invalid_input("Channel ID must not be empty.")
+    }
+    let trimmed_ts: str = ts.trim()
+    if trimmed_ts.is_empty() {
+        fail SlackError.invalid_input("Timestamp must not be empty.")
+    }
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "channel", value: trimmed_ch },
+        SlackParam.Text { name: "ts", value: trimmed_ts },
+    ]
+    c.request_with_limiter(lim, "conversations.mark", params)?
 }
 
 pub fn SlackClient.conversations_history(
@@ -1268,6 +1296,27 @@ pub fn SlackClient.chat_delete(
     }
 }
 
+priv fn normalize_reaction_name(raw: str) -> str fails { SlackError } {
+    let trimmed: str = raw.trim()
+    let start: u64 = 0u64
+    let end: u64 = trimmed.len()
+    // 58u8 = ':' (ASCII single byte, guaranteed UTF-8 boundaries)
+    while start < end && trimmed.byte(start) == 58u8 {
+        start += 1u64
+    }
+    while end > start && trimmed.byte(end - 1u64) == 58u8 {
+        end -= 1u64
+    }
+    if !trimmed.is_char_boundary(start) || !trimmed.is_char_boundary(end) {
+        fail SlackError.invalid_input("Invalid emoji name.")
+    }
+    let cleaned: view str = trimmed[start..end]
+    if cleaned.is_empty() {
+        fail SlackError.invalid_input("Emoji name must not be empty.")
+    }
+    cleaned.to_owned()
+}
+
 pub fn SlackClient.reactions_add(
     c: SlackClient,
     lim: SlackRateLimiter,
@@ -1275,12 +1324,52 @@ pub fn SlackClient.reactions_add(
     ts: str,
     emoji: str,
 ) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let clean_emoji: str = normalize_reaction_name(emoji)?
     let params: Vec<SlackParam> = [
         SlackParam.Text { name: "channel", value: channel.clone() },
         SlackParam.Text { name: "timestamp", value: ts.clone() },
-        SlackParam.Text { name: "name", value: emoji.clone() },
+        SlackParam.Text { name: "name", value: clean_emoji },
     ]
     c.request_with_limiter(lim, "reactions.add", params)?
+}
+
+pub fn SlackClient.reactions_remove(
+    c: SlackClient,
+    lim: SlackRateLimiter,
+    channel: str,
+    ts: str,
+    name: str,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let trimmed_ch: str = channel.trim()
+    if trimmed_ch.is_empty() {
+        fail SlackError.invalid_input("Channel ID must not be empty.")
+    }
+    let trimmed_ts: str = ts.trim()
+    if trimmed_ts.is_empty() {
+        fail SlackError.invalid_input("Timestamp must not be empty.")
+    }
+    let clean_name: str = normalize_reaction_name(name)?
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "channel", value: trimmed_ch },
+        SlackParam.Text { name: "timestamp", value: trimmed_ts },
+        SlackParam.Text { name: "name", value: clean_name },
+    ]
+    c.request_with_limiter(lim, "reactions.remove", params)?
+}
+
+pub fn SlackClient.team_info(
+    c: SlackClient,
+    lim: SlackRateLimiter,
+    team: Option<str> = .None,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let params: Vec<SlackParam> = []
+    if team is .Some(t) {
+        let trimmed: str = t.trim()
+        if !trimmed.is_empty() {
+            params.push(SlackParam.Text { name: "team", value: trimmed })
+        }
+    }
+    c.request_with_limiter(lim, "team.info", params)?
 }
 
 pub fn SlackClient.search_messages(
@@ -1300,6 +1389,39 @@ pub fn SlackClient.search_messages(
         SlackParam.Text { name: "sort_dir", value: sort_dir.clone() },
     ]
     c.request_with_limiter(lim, "search.messages", params)?
+}
+
+pub fn SlackClient.search_modules(
+    c: SlackClient,
+    lim: SlackRateLimiter,
+    query: str,
+    module: str,
+    count: u64 = 20u64,
+    cursor: Option<str> = .None,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let trimmed_q: str = query.trim()
+    if trimmed_q.is_empty() {
+        fail SlackError.invalid_input("Search query must not be empty.")
+    }
+    let trimmed_mod: str = module.trim()
+    if trimmed_mod.is_empty() {
+        fail SlackError.invalid_input("Search module must not be empty.")
+    }
+    if count == 0u64 {
+        fail SlackError.invalid_input("Search count must be greater than 0.")
+    }
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "query", value: trimmed_q },
+        SlackParam.Text { name: "module", value: trimmed_mod },
+        SlackParam.Text { name: "count", value: "${count}" },
+    ]
+    if cursor is .Some(cur) {
+        let trimmed_cur: str = cur.trim()
+        if !trimmed_cur.is_empty() {
+            params.push(SlackParam.Text { name: "cursor", value: trimmed_cur })
+        }
+    }
+    c.request_with_limiter(lim, "search.modules", params)?
 }
 
 // ============================================================================

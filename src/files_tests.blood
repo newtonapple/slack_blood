@@ -808,3 +808,122 @@ test "upload_files_external refreshes mid-batch 401 without re-uploading earlier
         assert ftest_body_text(reqs[5u64])?.contains("token=xoxc-fresh-up")
     }
 }
+
+// ============================================================================
+// 5. Text File Reader (`read_slack_file_text`) Tests
+// ============================================================================
+
+test "read_slack_file_text returns plain_text directly with zero download calls" {
+    let info_json = "{\"ok\":true,\"file\":{\"id\":\"F_POST\",\"name\":\"notes.md\",\"title\":\"Sprint Notes\",\"mimetype\":\"application/vnd.slack-docs\",\"filetype\":\"post\",\"plain_text\":\"Hello from Slack plain_text!\",\"url_private_download\":\"https://files.slack.com/files-pri/T1-F_POST/notes.md\"}}"
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig { default_reply: .Some(ftest_json_reply(info_json)?) }),
+    } {
+        let client = ftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let res = read_slack_file_text(client, lim, "F_POST")?
+        assert res == ReadFileResult {
+            id: "F_POST",
+            name: "notes.md",
+            title: "Sprint Notes",
+            mimetype: "application/vnd.slack-docs",
+            source: "plain_text",
+            content: "Hello from Slack plain_text!",
+        }
+        // Only files.info executed; 0 download HTTP calls.
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "read_slack_file_text downloads textual MIME and filetype files as UTF-8 with source original" {
+    let info_mime = "{\"ok\":true,\"file\":{\"id\":\"F_TXT\",\"name\":\"log.txt\",\"title\":\"App Log\",\"mimetype\":\"text/plain; charset=utf-8\",\"filetype\":\"\",\"url_private_download\":\"https://files.slack.com/files-pri/T1-F_TXT/log.txt\"}}"
+    let info_ft = "{\"ok\":true,\"file\":{\"id\":\"F_BLD\",\"name\":\"main.blood\",\"title\":\"Main Source\",\"mimetype\":\"application/octet-stream\",\"filetype\":\"blood\",\"url_private\":\"https://files.slack.com/files-pri/T1-F_BLD/main.blood\"}}"
+    let replies: Vec<http.StubReply> = [
+        ftest_json_reply(info_mime)?,
+        ftest_reply(200u16, std.bytes.of_str("line 1\nline 2\n"), [("Content-Type", "text/plain")])?,
+        ftest_json_reply(info_ft)?,
+        ftest_reply(200u16, std.bytes.of_str("pub fn main() {}\n"), [("Content-Type", "application/octet-stream")])?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        FScriptedReplies(move replies),
+    } {
+        let client = ftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let r1 = read_slack_file_text(client, lim, "F_TXT")?
+        assert r1 == ReadFileResult {
+            id: "F_TXT",
+            name: "log.txt",
+            title: "App Log",
+            mimetype: "text/plain; charset=utf-8",
+            source: "original",
+            content: "line 1\nline 2\n",
+        }
+
+        let r2 = read_slack_file_text(client, lim, "F_BLD")?
+        assert r2 == ReadFileResult {
+            id: "F_BLD",
+            name: "main.blood",
+            title: "Main Source",
+            mimetype: "application/octet-stream",
+            source: "original",
+            content: "pub fn main() {}\n",
+        }
+
+        assert http.ClientStubCtrl.request_count() == 4u64
+    }
+}
+
+test "read_slack_file_text rejects binary files with InvalidInput before downloading" {
+    let info_png = "{\"ok\":true,\"file\":{\"id\":\"F_PNG\",\"name\":\"shot.png\",\"title\":\"Screenshot\",\"mimetype\":\"image/png\",\"filetype\":\"png\",\"url_private_download\":\"https://files.slack.com/files-pri/T1-F_PNG/shot.png\"}}"
+    let info_pdf = "{\"ok\":true,\"file\":{\"id\":\"F_PDF\",\"name\":\"spec.pdf\",\"title\":\"Spec\",\"mimetype\":\"application/pdf\",\"filetype\":\"pdf\",\"url_private_download\":\"https://files.slack.com/files-pri/T1-F_PDF/spec.pdf\"}}"
+    let replies: Vec<http.StubReply> = [
+        ftest_json_reply(info_png)?,
+        ftest_json_reply(info_pdf)?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        FScriptedReplies(move replies),
+    } {
+        let client = ftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let r_png = try read_slack_file_text(client, lim, "F_PNG")
+        assert r_png is .Err(SlackError { code: .InvalidInput, .. })
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        let r_pdf = try read_slack_file_text(client, lim, "F_PDF")
+        assert r_pdf is .Err(SlackError { code: .InvalidInput, .. })
+        // Only the 2 files.info requests occurred; zero downloads!
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "read_slack_file_text rejects invalid UTF-8 bytes with InvalidInput" {
+    let info_txt = "{\"ok\":true,\"file\":{\"id\":\"F_BAD\",\"name\":\"corrupt.txt\",\"title\":\"Corrupt\",\"mimetype\":\"text/plain\",\"filetype\":\"txt\",\"url_private_download\":\"https://files.slack.com/files-pri/T1-F_BAD/corrupt.txt\"}}"
+    let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8, 0x80u8, 0x41u8]
+    let replies: Vec<http.StubReply> = [
+        ftest_json_reply(info_txt)?,
+        ftest_reply(200u16, bad_utf8, [("Content-Type", "text/plain")])?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        FScriptedReplies(move replies),
+    } {
+        let client = ftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let res = try read_slack_file_text(client, lim, "F_BAD")
+        assert res is .Err(SlackError { code: .InvalidInput, .. })
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
