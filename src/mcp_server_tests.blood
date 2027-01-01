@@ -1,0 +1,1498 @@
+namespace slack_blood
+
+// ============================================================================
+// Offline MCP Test Helpers & Mock Layers
+// ============================================================================
+
+priv fn mcp_test_release_counter(move a: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.release_atomic<u64>(move a)
+}
+
+priv layer McpTestScriptedReplies(move replies: Vec<http.StubReply>): http.Client
+    needs { http.Client, http.ClientStubCtrl } {
+    let idx: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    defer mcp_test_release_counter(move idx)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let i: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(idx) { a =>
+            a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        }
+        let chosen: http.StubReply = if i < replies.len() {
+            replies[i].clone()
+        } else {
+            replies[replies.len() - 1u64].clone()
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.set_default_reply(.Some(chosen))
+        http.Client.open(req)?
+    }
+
+    ..
+}
+
+priv struct McpTestRefreshState {
+    stored: Option<WorkspaceCredentials>,
+    renewed_on_capture: Option<WorkspaceCredentials>,
+    capture_succeeds: bool,
+    wall_ns: i64,
+    lookup_calls: u64,
+    capture_calls: u64,
+    last_capture_url: str,
+}
+
+priv fn mcp_test_release_refresh_state(
+    move s: std.sync.Shared<std.sync.Mutex<McpTestRefreshState>>,
+) {
+    std.sync.Shared.release_mutex<McpTestRefreshState>(move s)
+}
+
+priv layer McpTestRefreshHooks(
+    move state: std.sync.Shared<std.sync.Mutex<McpTestRefreshState>>,
+): SessionRefreshHooks {
+    defer mcp_test_release_refresh_state(move state)
+
+    fn lookup_credentials(_profile: str) -> Option<WorkspaceCredentials> {
+        std.sync.Shared.with_mutex<McpTestRefreshState, Option<WorkspaceCredentials>>(
+            state,
+            |mut s: McpTestRefreshState| -> Option<WorkspaceCredentials> {
+                s.lookup_calls += 1u64
+                s.stored.clone()
+            },
+        )
+    }
+
+    fn capture_headless(workspace_url: str, _timeout_ms: u64) -> bool {
+        std.sync.Shared.with_mutex<McpTestRefreshState, bool>(
+            state,
+            |mut s: McpTestRefreshState| -> bool {
+                s.capture_calls += 1u64
+                s.last_capture_url = workspace_url.clone()
+                if s.capture_succeeds {
+                    if s.renewed_on_capture is .Some(fresh) {
+                        s.stored = .Some(fresh.clone())
+                    }
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+    }
+
+    fn now_wall_ns() -> i64 {
+        std.sync.Shared.with_mutex<McpTestRefreshState, i64>(
+            state,
+            |mut s: McpTestRefreshState| -> i64 { s.wall_ns },
+        )
+    }
+}
+
+priv layer McpTestNoopRefreshHooks: SessionRefreshHooks {
+    fn lookup_credentials(_profile: str) -> Option<WorkspaceCredentials> {
+        .None
+    }
+
+    fn capture_headless(_workspace_url: str, _timeout_ms: u64) -> bool {
+        false
+    }
+
+    fn now_wall_ns() -> i64 {
+        1_700_000_000_000_000_000i64
+    }
+}
+
+priv fn mcp_test_json_reply(body: str, status: u16 = 200u16) -> http.StubReply
+    fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", "application/json")?
+    http.StubReply.Ok {
+        status,
+        headers,
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv fn mcp_test_bytes_reply(
+    body: str,
+    content_type: str,
+    status: u16 = 200u16,
+) -> http.StubReply fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", content_type)?
+    http.StubReply.Ok {
+        status,
+        headers,
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv fn mcp_test_req_body(req: http.ClientRequest) -> str fails { std.Malformed } {
+    match req.body {
+        .Empty => "",
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_slice(data.view_of())?,
+    }
+}
+
+priv fn mcp_test_init_line() -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"mcp-test\",\"version\":\"1.0\"}}}\n"
+}
+
+priv fn mcp_test_initialized_line() -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+}
+
+priv fn mcp_test_tools_list_line(id: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/list\",\"params\":{}}\n"
+}
+
+priv fn mcp_test_tool_call_line(id: u64, name: str, args_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args_json}}}\n"
+}
+
+priv fn mcp_test_seed_standard_ws(
+    cfg_dir: str,
+    profile: str,
+    workspace_id: str,
+    workspace_name: str,
+    user_id: str,
+    token: str,
+    token_type: TokenType,
+) needs { std.sys.Fs, PrivateFileIo, SecretStore } fails { SlackError } {
+    let meta = WorkspaceMetadata {
+        workspace_id: workspace_id.clone(),
+        workspace_name: workspace_name.clone(),
+        profile: .None,
+        user_id: .Some(user_id.clone()),
+        auth_type: AuthType.Standard.as_str(),
+        token_type: .Some(token_type.as_str()),
+    }
+    let creds = WorkspaceCredentials.Standard {
+        token: std.Redacted.new(token.clone()),
+        token_type,
+    }
+    let _ = put_workspace(workspaces_file_path(cfg_dir), meta, creds, .Some(profile.clone()))?
+}
+
+priv fn mcp_test_seed_browser_ws(
+    cfg_dir: str,
+    profile: str,
+    workspace_id: str,
+    workspace_name: str,
+    user_id: str,
+    workspace_url: str,
+    xoxc: str,
+    xoxd: str,
+) needs { std.sys.Fs, PrivateFileIo, SecretStore } fails { SlackError } {
+    let meta = WorkspaceMetadata {
+        workspace_id: workspace_id.clone(),
+        workspace_name: workspace_name.clone(),
+        profile: .None,
+        user_id: .Some(user_id.clone()),
+        auth_type: AuthType.Browser.as_str(),
+        workspace_url: .Some(workspace_url.clone()),
+    }
+    let creds = WorkspaceCredentials.Browser {
+        workspace_url: workspace_url.clone(),
+        xoxc: std.Redacted.new(xoxc.clone()),
+        xoxd: std.Redacted.new(xoxd.clone()),
+        dbd: .None,
+        dbd_scope: .None,
+        user_agent: .Some("Mozilla/5.0 McpTest"),
+    }
+    let _ = put_workspace(workspaces_file_path(cfg_dir), meta, creds, .Some(profile.clone()))?
+}
+
+priv fn mcp_test_parse_tool_text_json(
+    rpc_line: str,
+) -> (bool, std.json.Value) fails { std.json.Bad } {
+    let envelope = std.json.Value.parse(rpc_line)?
+    let .Some(res) = envelope.get_view("result") else {
+        return (true, envelope)
+    }
+    let is_err: bool = match res.get_view("isError") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    let text: str = match res.get_view("content") {
+        .Some(content) => match content.at_view(0u64) {
+            .Some(first) => match first.get_view("text") {
+                .Some(tv) => tv.as_str() ?? "{}",
+                .None => "{}",
+            },
+            .None => "{}",
+        },
+        .None => "{}",
+    }
+    let payload = std.json.Value.parse(text)?
+    (is_err, payload)
+}
+
+// ============================================================================
+// 1. Catalog Validation & tools/list
+// ============================================================================
+
+test "mcp: build_mcp_catalog validates and tools/list exposes all 20 tools" {
+    let catalog = build_mcp_catalog()?
+    assert catalog.tools().len() == 20u64
+
+    let cfg = http.ClientStubConfig { default_reply: .None }
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        RefreshLockIo.Mem,
+        McpTestNoopRefreshHooks,
+        http.Client.Stub(move cfg),
+    } {
+        std.sys.Stdio.Capture.feed_text(mcp_test_init_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_initialized_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_tools_list_line(2u64))
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        let rc = run_mcp_stdio_server(lim, refresher)
+        assert rc == 0u8
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 2u64
+
+        let init_resp = std.json.Value.parse(lines[0u64])?
+        assert init_resp.get_view("id") is .Some(id1) && id1.as_u64() == .Some(1u64)
+        assert init_resp.get_view("result") is .Some(_)
+
+        let list_resp = std.json.Value.parse(lines[1u64])?
+        assert list_resp.get_view("id") is .Some(id2) && id2.as_u64() == .Some(2u64)
+        let .Some(list_res) = list_resp.get_view("result") else {
+            assert false
+            return
+        }
+        let .Some(tools_arr) = list_res.get_view("tools") else {
+            assert false
+            return
+        }
+        assert tools_arr.len() == 20u64
+
+        let expected: Vec<str> = [
+            "slack_auth_whoami",
+            "slack_conversations_list",
+            "slack_conversations_history",
+            "slack_conversations_thread",
+            "slack_conversations_unread",
+            "slack_messages_get",
+            "slack_messages_send",
+            "slack_messages_reply",
+            "slack_messages_edit",
+            "slack_messages_delete",
+            "slack_messages_react",
+            "slack_messages_draft",
+            "slack_messages_list_drafts",
+            "slack_messages_delete_draft",
+            "slack_search_messages",
+            "slack_users_list",
+            "slack_users_info",
+            "slack_files_info",
+            "slack_files_download",
+            "slack_files_upload",
+        ]
+        let seen = Set.new<str>()
+        for i in 0u64..tools_arr.len() {
+            let .Some(tool) = tools_arr.at_view(i) else {
+                assert false
+                return
+            }
+            let .Some(name_val) = tool.get_view("name") else {
+                assert false
+                return
+            }
+            let name = name_val.as_str() ?? ""
+            seen.insert(name.clone())
+
+            // Every tool must expose valid object inputSchema with optional workspace param.
+            let .Some(schema) = tool.get_view("inputSchema") else {
+                assert false
+                return
+            }
+            assert schema.get_view("type") is .Some(st) && st.as_str() == .Some("object")
+            assert schema.get_view("properties") is .Some(props)
+                && props.get_view("workspace") is .Some(ws_prop)
+                && ws_prop.get_view("type") is .Some(wt)
+                && wt.as_str() == .Some("string")
+
+            if name == "slack_auth_whoami" {
+                assert tool.get_view("annotations") is .Some(ann)
+                    && ann.get_view("readOnlyHint") is .Some(ro)
+                    && ro.as_bool() == .Some(true)
+            }
+            if name == "slack_messages_delete" {
+                assert tool.get_view("annotations") is .Some(ann)
+                    && ann.get_view("destructiveHint") is .Some(dh)
+                    && dh.as_bool() == .Some(true)
+                    && ann.get_view("idempotentHint") is .Some(ih)
+                    && ih.as_bool() == .Some(true)
+            }
+        }
+        for i in 0u64..expected.len() {
+            assert seen.contains(expected[i])
+        }
+    }
+}
+
+// ============================================================================
+// 2. Whoami (Stored + Env Token), Conversations List, History (#channel + Mentions),
+//    Thread Permalink Resolution, and Messages Get
+// ============================================================================
+
+test "mcp: whoami, conversations list/history with #channel and mention formatting, thread permalink, and messages get" {
+    let replies: Vec<http.StubReply> = [
+        // 1. slack_auth_whoami (stored workspace)
+        mcp_test_json_reply(
+            r#"{"ok":true,"team_id":"TACME0001","team":"Acme","user":"alice","user_id":"U01234567"}"#,
+        )?,
+        // 2. slack_conversations_list (caches #engineering -> C01234567)
+        mcp_test_json_reply(
+            r#"{"ok":true,"channels":[{"id":"C01234567","name":"engineering","is_channel":true,"is_private":false,"is_im":false}],"response_metadata":{"next_cursor":"cur_next_1"}}"#,
+        )?,
+        // 3. slack_conversations_history (#engineering resolved from cache -> C01234567)
+        //    Returned newest-first so we verify chronological oldest-first reversal.
+        mcp_test_json_reply(
+            r#"{"ok":true,"has_more":true,"messages":[{"ts":"1712345679.000200","user":"U01234567","text":"stale","blocks":[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Ping "},{"type":"user","user_id":"U01234567"},{"type":"text","text":" in "},{"type":"channel","channel_id":"C01234567"}]}]}]},{"ts":"1712345678.000100","user":"U09876543","text":"Hello <@U01234567> welcome!"}]}"#,
+        )?,
+        // 4. users.info for U09876543 (author of msg 1)
+        mcp_test_json_reply(
+            r#"{"ok":true,"user":{"id":"U09876543","name":"bob","real_name":"Bob Jones"}}"#,
+        )?,
+        // 5. users.info for U01234567 (mentioned in msg 1 & author of msg 2)
+        mcp_test_json_reply(
+            r#"{"ok":true,"user":{"id":"U01234567","name":"alice","real_name":"Alice Smith"}}"#,
+        )?,
+        // 6. slack_conversations_thread with reply permalink -> parent discovery (limit=1)
+        mcp_test_json_reply(
+            r#"{"ok":true,"messages":[{"ts":"1712345679.000200","thread_ts":"1712345678.000100","user":"U01234567","text":"reply"}]}"#,
+        )?,
+        // 7. conversations.replies for discovered parent 1712345678.000100
+        mcp_test_json_reply(
+            r#"{"ok":true,"has_more":false,"messages":[{"ts":"1712345678.000100","thread_ts":"1712345678.000100","user":"U09876543","text":"Root <@U01234567>"},{"ts":"1712345679.000200","thread_ts":"1712345678.000100","user":"U01234567","text":"Ack <@U09876543>"}]}"#,
+        )?,
+        // 8. slack_messages_get via permalink URL (standard auth -> conversations.history)
+        mcp_test_json_reply(
+            r#"{"ok":true,"messages":[{"ts":"1712345678.000100","user":"U09876543","text":"Single <@U01234567> check <#C01234567>"}]}"#,
+        )?,
+    ]
+
+    let cfg = http.ClientStubConfig { default_reply: .None }
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        RefreshLockIo.Mem,
+        McpTestNoopRefreshHooks,
+        http.Client.Stub(move cfg),
+        McpTestScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg")
+        mcp_test_seed_standard_ws(
+            "/cfg",
+            "acme",
+            "TACME0001",
+            "Acme",
+            "U01234567",
+            "xoxp-user-token-001",
+            .User,
+        )?
+
+        std.sys.Stdio.Capture.feed_text(mcp_test_init_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_initialized_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_tool_call_line(2u64, "slack_auth_whoami", "{}"))
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(3u64, "slack_conversations_list", r#"{"limit":50}"#),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                4u64,
+                "slack_conversations_history",
+                r##"{"channel":"#engineering","limit":10}"##,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                5u64,
+                "slack_conversations_thread",
+                r#"{"channel":"https://acme.slack.com/archives/C01234567/p1712345679000200"}"#,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                6u64,
+                "slack_messages_get",
+                r#"{"channel":"https://acme.slack.com/archives/C01234567/p1712345678000100"}"#,
+            ),
+        )
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        let rc = run_mcp_stdio_server(lim, refresher)
+        assert rc == 0u8
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 6u64
+
+        // Check slack_auth_whoami
+        let (err2, who) = mcp_test_parse_tool_text_json(lines[1u64])?
+        assert !err2
+        assert who.get_view("profile") is .Some(p) && p.as_str() == .Some("acme")
+        assert who.get_view("workspace_id") is .Some(w) && w.as_str() == .Some("TACME0001")
+        assert who.get_view("user") is .Some(u) && u.as_str() == .Some("alice")
+
+        // Check slack_conversations_list
+        let (err3, clist) = mcp_test_parse_tool_text_json(lines[2u64])?
+        assert !err3
+        assert clist.get_view("conversation_count") is .Some(cc) && cc.as_u64() == .Some(1u64)
+        assert clist.get_view("next_cursor") is .Some(nc) && nc.as_str() == .Some("cur_next_1")
+
+        // Check slack_conversations_history: chronological oldest-first + mentions + rich_text
+        let (err4, hist) = mcp_test_parse_tool_text_json(lines[3u64])?
+        assert !err4
+        assert hist.get_view("channel_id") is .Some(cid) && cid.as_str() == .Some("C01234567")
+        assert hist.get_view("has_more") is .Some(hm) && hm.as_bool() == .Some(true)
+        assert hist.get_view("next_oldest") is .Some(no) && no.as_str() == .Some("1712345679.000200")
+        let .Some(msgs) = hist.get_view("messages") else {
+            assert false
+            return
+        }
+        assert msgs.len() == 2u64
+        // Oldest first: 1712345678.000100 then 1712345679.000200
+        assert msgs.at_view(0u64) is .Some(m0)
+            && m0.get_view("ts") is .Some(t0)
+            && t0.as_str() == .Some("1712345678.000100")
+            && m0.get_view("text") is .Some(raw0)
+            && raw0.as_str() == .Some("Hello <@U01234567> welcome!")
+            && m0.get_view("formatted_text") is .Some(ft0)
+            && ft0.as_str() == .Some("Hello @alice welcome!")
+        assert msgs.at_view(1u64) is .Some(m1)
+            && m1.get_view("ts") is .Some(t1)
+            && t1.as_str() == .Some("1712345679.000200")
+            && m1.get_view("formatted_text") is .Some(ft1)
+            && ft1.as_str() == .Some("Ping @alice in #engineering")
+
+        // Check slack_conversations_thread: reply permalink resolved to parent thread_ts
+        let (err5, thr) = mcp_test_parse_tool_text_json(lines[4u64])?
+        assert !err5
+        assert thr.get_view("thread_ts") is .Some(tts) && tts.as_str() == .Some("1712345678.000100")
+        assert thr.get_view("messages") is .Some(tmsgs)
+            && tmsgs.len() == 2u64
+            && tmsgs.at_view(1u64) is .Some(tm1)
+            && tm1.get_view("formatted_text") is .Some(tft1)
+            && tft1.as_str() == .Some("Ack @bob")
+
+        // Check slack_messages_get
+        let (err6, mget) = mcp_test_parse_tool_text_json(lines[5u64])?
+        assert !err6
+        assert mget.get_view("formatted_text") is .Some(mft)
+            && mft.as_str() == .Some("Single @alice check #engineering")
+        assert mget.get_view("message") is .Some(mo)
+            && mo.get_view("formatted_text") is .Some(mft2)
+            && mft2.as_str() == .Some("Single @alice check #engineering")
+    }
+}
+
+test "mcp: slack_auth_whoami supports env token fallback via auth.test" {
+    let replies: Vec<http.StubReply> = [
+        mcp_test_json_reply(
+            r#"{"ok":true,"team_id":"TENV00001","team":"EnvCo","user":"envbot","user_id":"UENV00001","bot_id":"BENV00001"}"#,
+        )?,
+    ]
+    let cfg = http.ClientStubConfig { default_reply: .None }
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        RefreshLockIo.Mem,
+        McpTestNoopRefreshHooks,
+        http.Client.Stub(move cfg),
+        McpTestScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_env")
+        std.sys.Env.Test.set(TOKEN_ENV, "xoxb-env-fallback-token")
+
+        std.sys.Stdio.Capture.feed_text(mcp_test_init_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_initialized_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_tool_call_line(2u64, "slack_auth_whoami", "{}"))
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        assert run_mcp_stdio_server(lim, refresher) == 0u8
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 2u64
+        let (is_err, who) = mcp_test_parse_tool_text_json(lines[1u64])?
+        assert !is_err
+        assert who.get_view("profile") is .Some(p) && p.as_str() == .Some(TOKEN_ENV)
+        assert who.get_view("source") is .Some(s) && s.as_str() == .Some("env_token")
+        assert who.get_view("workspace_id") is .Some(w) && w.as_str() == .Some("TENV00001")
+        assert who.get_view("bot_id") is .Some(b) && b.as_str() == .Some("BENV00001")
+    }
+}
+
+// ============================================================================
+// 3. Messages Send (@user DM + File Paths), Reply, Edit, React, Delete
+// ============================================================================
+
+test "mcp: messages send (@user DM and file_paths), reply, edit (parse=none), react, and idempotent delete" {
+    let replies: Vec<http.StubReply> = [
+        // 1. slack_messages_send to @alice -> users.list resolves alice -> U01234567
+        mcp_test_json_reply(
+            r#"{"ok":true,"members":[{"id":"U01234567","name":"alice","real_name":"Alice"}],"response_metadata":{"next_cursor":""}}"#,
+        )?,
+        // 2. conversations.open for U01234567 -> D01234567
+        mcp_test_json_reply(r#"{"ok":true,"channel":{"id":"D01234567"}}"#)?,
+        // 3. chat.postMessage to D01234567
+        mcp_test_json_reply(r#"{"ok":true,"channel":"D01234567","ts":"1712345680.000100"}"#)?,
+        // 4. chat.getPermalink
+        mcp_test_json_reply(
+            r#"{"ok":true,"permalink":"https://acme.slack.com/archives/D01234567/p1712345680000100"}"#,
+        )?,
+        // 5. slack_messages_send with file_paths -> files.getUploadURLExternal
+        mcp_test_json_reply(
+            r#"{"ok":true,"upload_url":"https://files.slack.com/upload/v1/abc","file_id":"F01234567"}"#,
+        )?,
+        // 6. POST raw bytes to upload_url (must carry NO Authorization header)
+        mcp_test_bytes_reply("OK - 11", "text/plain", 200u16)?,
+        // 7. files.completeUploadExternal
+        mcp_test_json_reply(r#"{"ok":true,"files":[{"id":"F01234567","title":"note.txt"}]}"#)?,
+        // 8. slack_messages_reply -> chat.postMessage
+        mcp_test_json_reply(r#"{"ok":true,"channel":"C01234567","ts":"1712345681.000200"}"#)?,
+        // 9. chat.getPermalink
+        mcp_test_json_reply(
+            r#"{"ok":true,"permalink":"https://acme.slack.com/archives/C01234567/p1712345681000200"}"#,
+        )?,
+        // 10. slack_messages_edit -> chat.update
+        mcp_test_json_reply(r#"{"ok":true,"channel":"C01234567","ts":"1712345681.000200"}"#)?,
+        // 11. slack_messages_react -> reactions.add
+        mcp_test_json_reply(r#"{"ok":true}"#)?,
+        // 12. slack_messages_delete -> message_not_found (idempotent success)
+        mcp_test_json_reply(r#"{"ok":false,"error":"message_not_found"}"#)?,
+    ]
+
+    let cfg = http.ClientStubConfig { default_reply: .None }
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        RefreshLockIo.Mem,
+        McpTestNoopRefreshHooks,
+        http.Client.Stub(move cfg),
+        McpTestScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_msg")
+        mcp_test_seed_standard_ws(
+            "/cfg_msg",
+            "acme",
+            "TACME0001",
+            "Acme",
+            "U01234567",
+            "xoxp-msg-token",
+            .User,
+        )?
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Fs.write("/tmp/note.txt", std.bytes.of_str("hello world"))?
+
+        std.sys.Stdio.Capture.feed_text(mcp_test_init_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_initialized_line())
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                2u64,
+                "slack_messages_send",
+                r#"{"channel":"@alice","text":"Hi Alice"}"#,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                3u64,
+                "slack_messages_send",
+                r#"{"channel":"C01234567","text":"See note","file_paths":["/tmp/note.txt"]}"#,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                4u64,
+                "slack_messages_reply",
+                r#"{"channel":"C01234567","thread_ts":"1712345678.000100","text":"Thread reply","broadcast":true}"#,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                5u64,
+                "slack_messages_edit",
+                r#"{"channel":"C01234567","ts":"1712345681.000200","text":"Updated <https://example.com|link>"}"#,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                6u64,
+                "slack_messages_react",
+                r#"{"channel":"C01234567","ts":"1712345681.000200","emoji":":thumbsup:"}"#,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                7u64,
+                "slack_messages_delete",
+                r#"{"channel":"C01234567","ts":"1712345681.000200"}"#,
+            ),
+        )
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        assert run_mcp_stdio_server(lim, refresher) == 0u8
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 7u64
+
+        let (e2, r2) = mcp_test_parse_tool_text_json(lines[1u64])?
+        assert !e2
+        assert r2.get_view("channel_id") is .Some(c2) && c2.as_str() == .Some("D01234567")
+        assert r2.get_view("ts") is .Some(t2) && t2.as_str() == .Some("1712345680.000100")
+
+        let (e3, r3) = mcp_test_parse_tool_text_json(lines[2u64])?
+        assert !e3
+        assert r3.get_view("channel_id") is .Some(c3) && c3.as_str() == .Some("C01234567")
+        assert r3.get_view("files") is .Some(f3) && f3.len() == 1u64
+
+        let (e4, r4) = mcp_test_parse_tool_text_json(lines[3u64])?
+        assert !e4
+        assert r4.get_view("thread_ts") is .Some(t4) && t4.as_str() == .Some("1712345678.000100")
+
+        let (e5, r5) = mcp_test_parse_tool_text_json(lines[4u64])?
+        assert !e5
+        assert r5.get_view("ts") is .Some(t5) && t5.as_str() == .Some("1712345681.000200")
+
+        let (e6, r6) = mcp_test_parse_tool_text_json(lines[5u64])?
+        assert !e6
+        assert r6.get_view("emoji") is .Some(em6) && em6.as_str() == .Some("thumbsup")
+
+        let (e7, r7) = mcp_test_parse_tool_text_json(lines[6u64])?
+        assert !e7
+        assert r7.get_view("deleted") is .Some(d7) && d7.as_bool() == .Some(false)
+        assert r7.get_view("already_deleted") is .Some(ad7) && ad7.as_bool() == .Some(true)
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 12u64
+        // Upload POST (index 5) must NOT carry Authorization or Cookie headers.
+        assert reqs[5u64].headers.get("Authorization") is .None
+        assert reqs[5u64].headers.get("Cookie") is .None
+        assert reqs[5u64].headers.get("authorization") is .None
+        assert reqs[5u64].headers.get("cookie") is .None
+        // chat.update (index 9) must include parse=none.
+        assert mcp_test_req_body(reqs[9u64])?.contains("parse=none")
+        // reactions.add (index 10) must send stripped emoji name=thumbsup.
+        assert mcp_test_req_body(reqs[10u64])?.contains("name=thumbsup")
+    }
+}
+
+// ============================================================================
+// 4. Drafts & Unread Detailed: Browser-Auth Enforcement + Success Path
+// ============================================================================
+
+test "mcp: drafts and unread(include_messages=true) reject standard auth with 0 HTTP calls and succeed on browser auth" {
+    let replies: Vec<http.StubReply> = [
+        // 1. slack_messages_draft -> drafts.create
+        mcp_test_json_reply(r#"{"ok":true,"draft":{"id":"Dr01234567"}}"#)?,
+        // 2. slack_messages_list_drafts -> drafts.list
+        mcp_test_json_reply(
+            r#"{"ok":true,"drafts":[{"id":"Dr01234567","destinations":[{"channel_id":"C01234567"}],"blocks":[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Draft hello"}]}]}],"date_created":1712345678,"file_ids":[]}]}"#,
+        )?,
+        // 3. slack_messages_delete_draft -> drafts.delete
+        mcp_test_json_reply(r#"{"ok":true}"#)?,
+        // 4. slack_conversations_unread(include_messages=true) -> client.counts
+        mcp_test_json_reply(
+            r#"{"ok":true,"channels":[{"id":"C01234567","has_unreads":true,"mention_count":2,"last_read":"1712345600.000000","latest":"1712345678.000100"}],"mpims":[],"ims":[],"threads":{"has_unreads":false,"mention_count":0}}"#,
+        )?,
+        // 5. conversations.info for C01234567
+        mcp_test_json_reply(
+            r#"{"ok":true,"channel":{"id":"C01234567","name":"alerts","is_im":false,"is_mpim":false,"is_private":false}}"#,
+        )?,
+        // 6. conversations.history for C01234567
+        mcp_test_json_reply(
+            r#"{"ok":true,"has_more":false,"messages":[{"ts":"1712345678.000100","user":"U01234567","text":"Alert for <@U01234567>"}]}"#,
+        )?,
+        // 7. users.info for U01234567 (unread author enrichment)
+        mcp_test_json_reply(
+            r#"{"ok":true,"user":{"id":"U01234567","name":"alice","real_name":"Alice"}}"#,
+        )?,
+    ]
+
+    let cfg = http.ClientStubConfig { default_reply: .None }
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        RefreshLockIo.Mem,
+        McpTestNoopRefreshHooks,
+        http.Client.Stub(move cfg),
+        McpTestScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_brw")
+        mcp_test_seed_standard_ws(
+            "/cfg_brw",
+            "stdws",
+            "TSTD00001",
+            "StdCo",
+            "U01234567",
+            "xoxp-std-token",
+            .User,
+        )?
+        mcp_test_seed_browser_ws(
+            "/cfg_brw",
+            "brwws",
+            "TBRW00001",
+            "BrwCo",
+            "U01234567",
+            "https://brw.slack.com",
+            "xoxc-browser-token",
+            "xoxd-browser-cookie",
+        )?
+
+        std.sys.Stdio.Capture.feed_text(mcp_test_init_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_initialized_line())
+        // 4 calls against standard workspace -> must ALL fail fast before HTTP!
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                2u64,
+                "slack_messages_draft",
+                r#"{"channel":"C01234567","text":"nope","workspace":"stdws"}"#,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                3u64,
+                "slack_messages_list_drafts",
+                r#"{"workspace":"stdws"}"#,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                4u64,
+                "slack_messages_delete_draft",
+                r#"{"draft_id":"Dr1","workspace":"stdws"}"#,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                5u64,
+                "slack_conversations_unread",
+                r#"{"include_messages":true,"workspace":"stdws"}"#,
+            ),
+        )
+        // 4 calls against browser workspace -> must ALL succeed!
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                6u64,
+                "slack_messages_draft",
+                r#"{"channel":"C01234567","text":"*Bold* draft","workspace":"brwws"}"#,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                7u64,
+                "slack_messages_list_drafts",
+                r#"{"workspace":"brwws"}"#,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                8u64,
+                "slack_messages_delete_draft",
+                r#"{"draft_id":"Dr01234567","workspace":"brwws"}"#,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                9u64,
+                "slack_conversations_unread",
+                r#"{"include_messages":true,"workspace":"brwws"}"#,
+            ),
+        )
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        assert run_mcp_stdio_server(lim, refresher) == 0u8
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 9u64
+
+        // First 4 tool calls must be unsupported_auth_type errors.
+        for idx in 1u64..5u64 {
+            let (is_err, payload) = mcp_test_parse_tool_text_json(lines[idx])?
+            assert is_err
+            assert payload.get_view("error") is .Some(eo)
+                && eo.get_view("code") is .Some(c)
+                && c.as_str() == .Some("unsupported_auth_type")
+        }
+
+        // Next 4 tool calls succeed on browser auth.
+        let (e6, r6) = mcp_test_parse_tool_text_json(lines[5u64])?
+        assert !e6
+        assert r6.get_view("draft_id") is .Some(d6) && d6.as_str() == .Some("Dr01234567")
+
+        let (e7, r7) = mcp_test_parse_tool_text_json(lines[6u64])?
+        assert !e7
+        assert r7.get_view("draft_count") is .Some(dc7) && dc7.as_u64() == .Some(1u64)
+
+        let (e8, r8) = mcp_test_parse_tool_text_json(lines[7u64])?
+        assert !e8
+        assert r8.get_view("deleted") is .Some(del8) && del8.as_bool() == .Some(true)
+
+        let (e9, r9) = mcp_test_parse_tool_text_json(lines[8u64])?
+        assert !e9
+        assert r9.get_view("channels") is .Some(chs)
+            && chs.len() == 1u64
+            && chs.at_view(0u64) is .Some(ch0)
+            && ch0.get_view("messages") is .Some(umsgs)
+            && umsgs.at_view(0u64) is .Some(um0)
+            && um0.get_view("formatted_text") is .Some(uft)
+            && uft.as_str() == .Some("Alert for @alice")
+
+        // Only the 7 browser-auth HTTP calls should have been made (0 for standard-auth failures).
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 7u64
+        assert reqs[0u64].url.contains("drafts.create")
+        assert mcp_test_req_body(reqs[0u64])?.contains("rich_text")
+    }
+}
+
+// ============================================================================
+// 5. Search Messages Bot-Token Fail-Fast (0 HTTP Calls) + User Token Success
+// ============================================================================
+
+test "mcp: slack_search_messages fails fast on bot token with 0 HTTP calls and succeeds on user token" {
+    let replies: Vec<http.StubReply> = [
+        mcp_test_json_reply(
+            r#"{"ok":true,"messages":{"total":1,"paging":{"page":1,"pages":1,"total":1},"matches":[{"ts":"1712345678.000100","username":"alice","text":"deploy complete","channel":{"id":"C01234567","name":"ops"}}]}}"#,
+        )?,
+    ]
+    let cfg = http.ClientStubConfig { default_reply: .None }
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        RefreshLockIo.Mem,
+        McpTestNoopRefreshHooks,
+        http.Client.Stub(move cfg),
+        McpTestScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_search")
+        mcp_test_seed_standard_ws(
+            "/cfg_search",
+            "botws",
+            "TBOT00001",
+            "BotCo",
+            "UBOT00001",
+            "xoxb-bot-token-001",
+            .Bot,
+        )?
+        mcp_test_seed_standard_ws(
+            "/cfg_search",
+            "userws",
+            "TUSR00001",
+            "UserCo",
+            "UUSR00001",
+            "xoxp-user-token-002",
+            .User,
+        )?
+
+        std.sys.Stdio.Capture.feed_text(mcp_test_init_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_initialized_line())
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                2u64,
+                "slack_search_messages",
+                r#"{"query":"deploy","workspace":"botws"}"#,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                3u64,
+                "slack_search_messages",
+                r#"{"query":"deploy","in_channel":"ops","from_user":"alice","workspace":"userws"}"#,
+            ),
+        )
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        assert run_mcp_stdio_server(lim, refresher) == 0u8
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 3u64
+
+        // Bot token rejected with 0 HTTP calls
+        let (e2, r2) = mcp_test_parse_tool_text_json(lines[1u64])?
+        assert e2
+        assert r2.get_view("error") is .Some(eo)
+            && eo.get_view("code") is .Some(c)
+            && c.as_str() == .Some("unsupported_auth_type")
+
+        // User token succeeds
+        let (e3, r3) = mcp_test_parse_tool_text_json(lines[2u64])?
+        assert !e3
+        assert r3.get_view("query") is .Some(q3) && q3.as_str() == .Some("deploy in:ops from:alice")
+        assert r3.get_view("total") is .Some(t3) && t3.as_u64() == .Some(1u64)
+
+        // Exactly 1 HTTP call total (none from the bot-token call).
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].url.contains("search.messages")
+    }
+}
+
+// ============================================================================
+// 6. Users Info / List and Files Info / Download / Upload
+// ============================================================================
+
+test "mcp: users_list, users_info (email + ID), files_info, files_download, and files_upload" {
+    let replies: Vec<http.StubReply> = [
+        // 1. slack_users_list (status=active)
+        mcp_test_json_reply(
+            r#"{"ok":true,"members":[{"id":"U01234567","name":"alice","real_name":"Alice","deleted":false},{"id":"U09999999","name":"old","real_name":"Old User","deleted":true}],"response_metadata":{"next_cursor":""}}"#,
+        )?,
+        // 2. slack_users_info by email -> users.lookupByEmail
+        mcp_test_json_reply(
+            r#"{"ok":true,"user":{"id":"U01234567","name":"alice","real_name":"Alice","deleted":false,"profile":{"email":"alice@acme.com"}}}"#,
+        )?,
+        // 3. slack_users_info by @handle (resolved from cache populated by users_list) -> users.info
+        mcp_test_json_reply(
+            r#"{"ok":true,"user":{"id":"U01234567","name":"alice","real_name":"Alice","deleted":false}}"#,
+        )?,
+        // 4. slack_users_info by ID (deactivated) -> users.info
+        mcp_test_json_reply(
+            r#"{"ok":true,"user":{"id":"U09999999","name":"old","real_name":"Old User","deleted":true}}"#,
+        )?,
+        // 5. slack_files_info -> files.info
+        mcp_test_json_reply(
+            r#"{"ok":true,"file":{"id":"F01234567","name":"report.txt","mimetype":"text/plain","url_private_download":"https://files.slack.com/files-pri/T1-F01234567/download/report.txt"}}"#,
+        )?,
+        // 6. slack_files_download -> files.info
+        mcp_test_json_reply(
+            r#"{"ok":true,"file":{"id":"F01234567","name":"report.txt","mimetype":"text/plain","url_private_download":"https://files.slack.com/files-pri/T1-F01234567/download/report.txt"}}"#,
+        )?,
+        // 7. slack_files_download -> GET https://files.slack.com/...
+        mcp_test_bytes_reply("quarterly-report-data", "text/plain", 200u16)?,
+        // 8. slack_files_upload -> conversations.list to resolve #general
+        mcp_test_json_reply(
+            r#"{"ok":true,"channels":[{"id":"C0GENERAL","name":"general"}],"response_metadata":{"next_cursor":""}}"#,
+        )?,
+        // 9. files.getUploadURLExternal
+        mcp_test_json_reply(
+            r#"{"ok":true,"upload_url":"https://files.slack.com/upload/v1/up1","file_id":"F0UPLOAD1"}"#,
+        )?,
+        // 10. raw POST to upload_url (no auth headers)
+        mcp_test_bytes_reply("OK - 12", "text/plain", 200u16)?,
+        // 11. files.completeUploadExternal
+        mcp_test_json_reply(
+            r#"{"ok":true,"files":[{"id":"F0UPLOAD1","title":"upload.txt"}]}"#,
+        )?,
+        // 12. slack_conversations_unread (summary mode on standard auth -> conversations.list)
+        mcp_test_json_reply(
+            r#"{"ok":true,"channels":[{"id":"C0GENERAL","name":"general","is_member":true,"is_im":false,"is_mpim":false,"is_private":false,"unread_count":3,"unread_count_display":3,"mention_count_display":1}]}"#,
+        )?,
+    ]
+
+    let cfg = http.ClientStubConfig { default_reply: .None }
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        RefreshLockIo.Mem,
+        McpTestNoopRefreshHooks,
+        http.Client.Stub(move cfg),
+        McpTestScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_uf")
+        mcp_test_seed_standard_ws(
+            "/cfg_uf",
+            "acme",
+            "TACME0001",
+            "Acme",
+            "U01234567",
+            "xoxp-uf-token",
+            .User,
+        )?
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Fs.write("/tmp/upload.txt", std.bytes.of_str("upload-bytes"))?
+
+        std.sys.Stdio.Capture.feed_text(mcp_test_init_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_initialized_line())
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(2u64, "slack_users_list", r#"{"status":"active"}"#),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(3u64, "slack_users_info", r#"{"user":"alice@acme.com"}"#),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(4u64, "slack_users_info", r#"{"user":"@alice"}"#),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(5u64, "slack_users_info", r#"{"user":"U09999999"}"#),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                6u64,
+                "slack_files_info",
+                r#"{"file":"https://acme.slack.com/files/U01234567/F01234567/report.txt"}"#,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                7u64,
+                "slack_files_download",
+                r#"{"file":"F01234567","output_path":"/tmp/downloaded_report.txt"}"#,
+            ),
+        )
+        // Upfront missing file check -> 0 HTTP calls!
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                8u64,
+                "slack_files_upload",
+                r##"{"file_paths":["/tmp/does_not_exist.txt"],"channel":"#general"}"##,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                9u64,
+                "slack_files_upload",
+                r##"{"file_paths":["/tmp/upload.txt"],"channel":"#general","initial_comment":"Here is the file"}"##,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(10u64, "slack_conversations_unread", r#"{}"#),
+        )
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        assert run_mcp_stdio_server(lim, refresher) == 0u8
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 10u64
+
+        let (e2, r2) = mcp_test_parse_tool_text_json(lines[1u64])?
+        assert !e2
+        assert r2.get_view("user_count") is .Some(uc2) && uc2.as_u64() == .Some(1u64)
+
+        let (e3, r3) = mcp_test_parse_tool_text_json(lines[2u64])?
+        assert !e3
+        assert r3.get_view("account_status") is .Some(as3) && as3.as_str() == .Some("active")
+
+        let (e4, r4) = mcp_test_parse_tool_text_json(lines[3u64])?
+        assert !e4
+        assert r4.get_view("account_status") is .Some(as4) && as4.as_str() == .Some("active")
+
+        let (e5, r5) = mcp_test_parse_tool_text_json(lines[4u64])?
+        assert !e5
+        assert r5.get_view("account_status") is .Some(as5) && as5.as_str() == .Some("DEACTIVATED")
+
+        let (e6, r6) = mcp_test_parse_tool_text_json(lines[5u64])?
+        assert !e6
+        assert r6.get_view("file_id") is .Some(fid6) && fid6.as_str() == .Some("F01234567")
+
+        let (e7, r7) = mcp_test_parse_tool_text_json(lines[6u64])?
+        assert !e7
+        assert r7.get_view("bytes_written") is .Some(bw7) && bw7.as_u64() == .Some(21u64)
+        assert std.sys.Fs.read_text("/tmp/downloaded_report.txt")? == "quarterly-report-data"
+
+        let (e8, r8) = mcp_test_parse_tool_text_json(lines[7u64])?
+        assert e8
+        assert r8.get_view("error") is .Some(eo8)
+            && eo8.get_view("code") is .Some(c8)
+            && c8.as_str() == .Some("not_found")
+
+        let (e9, r9) = mcp_test_parse_tool_text_json(lines[8u64])?
+        assert !e9
+        assert r9.get_view("channel_id") is .Some(ch9) && ch9.as_str() == .Some("C0GENERAL")
+        assert r9.get_view("files") is .Some(fs9)
+            && fs9.len() == 1u64
+            && fs9.at_view(0u64) is .Some(f0)
+            && f0.get_view("id") is .Some(fid9)
+            && fid9.as_str() == .Some("F0UPLOAD1")
+
+        let (e10, r10) = mcp_test_parse_tool_text_json(lines[9u64])?
+        assert !e10
+        assert r10.get_view("unread_channels") is .Some(uchs) && uchs.len() == 1u64
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 12u64
+        // Raw upload POST (index 9) must NOT leak Authorization/Cookie headers.
+        assert reqs[9u64].headers.get("Authorization") is .None
+        assert reqs[9u64].headers.get("Cookie") is .None
+        assert reqs[9u64].headers.get("authorization") is .None
+        assert reqs[9u64].headers.get("cookie") is .None
+    }
+}
+
+// ============================================================================
+// 7. Automatic 401 Session Refresh Inside MCP Server (Single-Retry)
+// ============================================================================
+
+test "mcp: automatic 401 browser session refresh retries once and succeeds" {
+    let stale_creds = WorkspaceCredentials.Browser {
+        workspace_url: "https://brw.slack.com",
+        xoxc: std.Redacted.new("xoxc-stale-111"),
+        xoxd: std.Redacted.new("xoxd-stale-222"),
+        dbd: .None,
+        dbd_scope: .None,
+        user_agent: .Some("Mozilla/5.0 McpTest"),
+    }
+    let fresh_creds = WorkspaceCredentials.Browser {
+        workspace_url: "https://brw.slack.com",
+        xoxc: std.Redacted.new("xoxc-fresh-999"),
+        xoxd: std.Redacted.new("xoxd-fresh-888"),
+        dbd: .None,
+        dbd_scope: .None,
+        user_agent: .Some("Mozilla/5.0 McpTest"),
+    }
+    let replies: Vec<http.StubReply> = [
+        // Attempt 1 hits HTTP 401 session_rejected
+        mcp_test_json_reply(r#"{"ok":false,"error":"invalid_auth"}"#, 401u16)?,
+        // Retry with refreshed credentials succeeds
+        mcp_test_json_reply(
+            r#"{"ok":true,"team_id":"TBRW00001","team":"BrwCo","user":"alice","user_id":"U01234567"}"#,
+            200u16,
+        )?,
+    ]
+    let state = std.sync.Shared.new_mutex<McpTestRefreshState>(McpTestRefreshState {
+        stored: .Some(stale_creds),
+        renewed_on_capture: .Some(fresh_creds),
+        capture_succeeds: true,
+        wall_ns: 1_700_000_000_000_000_000i64,
+        lookup_calls: 0u64,
+        capture_calls: 0u64,
+        last_capture_url: "",
+    })
+    let state_check = std.sync.Shared.share<std.sync.Mutex<McpTestRefreshState>>(state)
+    defer mcp_test_release_refresh_state(move state_check)
+
+    let cfg = http.ClientStubConfig { default_reply: .None }
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        RefreshLockIo.Mem,
+        McpTestRefreshHooks(move state),
+        http.Client.Stub(move cfg),
+        McpTestScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_refresh")
+        let prof_dir = browser_profile_dir()?
+        claim_profile_dir(prof_dir)?
+        mcp_test_seed_browser_ws(
+            "/cfg_refresh",
+            "brw",
+            "TBRW00001",
+            "BrwCo",
+            "U01234567",
+            "https://brw.slack.com",
+            "xoxc-stale-111",
+            "xoxd-stale-222",
+        )?
+
+        std.sys.Stdio.Capture.feed_text(mcp_test_init_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_initialized_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_tool_call_line(2u64, "slack_auth_whoami", "{}"))
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        assert run_mcp_stdio_server(lim, refresher) == 0u8
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 2u64
+        let (is_err, who) = mcp_test_parse_tool_text_json(lines[1u64])?
+        assert !is_err
+        assert who.get_view("workspace_id") is .Some(w) && w.as_str() == .Some("TBRW00001")
+        assert who.get_view("user") is .Some(u) && u.as_str() == .Some("alice")
+
+        let captures: u64 = std.sync.Shared.with_mutex<McpTestRefreshState, u64>(
+            state_check,
+            |mut s: McpTestRefreshState| -> u64 { s.capture_calls },
+        )
+        assert captures == 1u64
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert mcp_test_req_body(reqs[0u64])?.contains("token=xoxc-stale-111")
+        assert reqs[0u64].headers.get("Cookie") == .Some("d=xoxd-stale-222")
+        assert mcp_test_req_body(reqs[1u64])?.contains("token=xoxc-fresh-999")
+        assert reqs[1u64].headers.get("Cookie") == .Some("d=xoxd-fresh-888")
+    }
+}
+
+test "mcp: automatic 401 session refresh retries at most once when retry also returns 401" {
+    let stale_creds = WorkspaceCredentials.Browser {
+        workspace_url: "https://brw.slack.com",
+        xoxc: std.Redacted.new("xoxc-stale-111"),
+        xoxd: std.Redacted.new("xoxd-stale-222"),
+        dbd: .None,
+        dbd_scope: .None,
+        user_agent: .Some("Mozilla/5.0 McpTest"),
+    }
+    let fresh_creds = WorkspaceCredentials.Browser {
+        workspace_url: "https://brw.slack.com",
+        xoxc: std.Redacted.new("xoxc-fresh-999"),
+        xoxd: std.Redacted.new("xoxd-fresh-888"),
+        dbd: .None,
+        dbd_scope: .None,
+        user_agent: .Some("Mozilla/5.0 McpTest"),
+    }
+    let replies: Vec<http.StubReply> = [
+        mcp_test_json_reply(r#"{"ok":false,"error":"invalid_auth"}"#, 401u16)?,
+        mcp_test_json_reply(r#"{"ok":false,"error":"invalid_auth"}"#, 401u16)?,
+    ]
+    let state = std.sync.Shared.new_mutex<McpTestRefreshState>(McpTestRefreshState {
+        stored: .Some(stale_creds),
+        renewed_on_capture: .Some(fresh_creds),
+        capture_succeeds: true,
+        wall_ns: 1_700_000_000_000_000_000i64,
+        lookup_calls: 0u64,
+        capture_calls: 0u64,
+        last_capture_url: "",
+    })
+    let state_check = std.sync.Shared.share<std.sync.Mutex<McpTestRefreshState>>(state)
+    defer mcp_test_release_refresh_state(move state_check)
+
+    let cfg = http.ClientStubConfig { default_reply: .None }
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        RefreshLockIo.Mem,
+        McpTestRefreshHooks(move state),
+        http.Client.Stub(move cfg),
+        McpTestScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_refresh2")
+        let prof_dir = browser_profile_dir()?
+        claim_profile_dir(prof_dir)?
+        mcp_test_seed_browser_ws(
+            "/cfg_refresh2",
+            "brw",
+            "TBRW00001",
+            "BrwCo",
+            "U01234567",
+            "https://brw.slack.com",
+            "xoxc-stale-111",
+            "xoxd-stale-222",
+        )?
+
+        std.sys.Stdio.Capture.feed_text(mcp_test_init_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_initialized_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_tool_call_line(2u64, "slack_auth_whoami", "{}"))
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        assert run_mcp_stdio_server(lim, refresher) == 0u8
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 2u64
+        let (is_err, payload) = mcp_test_parse_tool_text_json(lines[1u64])?
+        assert is_err
+        assert payload.get_view("error") is .Some(eo)
+            && eo.get_view("code") is .Some(c)
+            && c.as_str() == .Some("auth_failed")
+
+        let captures: u64 = std.sync.Shared.with_mutex<McpTestRefreshState, u64>(
+            state_check,
+            |mut s: McpTestRefreshState| -> u64 { s.capture_calls },
+        )
+        assert captures == 1u64
+        assert http.ClientStubCtrl.requests().len() == 2u64
+    }
+}
+
+// ============================================================================
+// 8. Unknown Tool, Malformed Args, Secret Redaction & Loop Resilience
+// ============================================================================
+
+test "mcp: unknown tool, malformed args, and secret redaction keep server loop alive" {
+    let replies: Vec<http.StubReply> = [
+        mcp_test_json_reply(
+            r#"{"ok":true,"team_id":"TACME0001","team":"Acme","user":"alice","user_id":"U01234567"}"#,
+        )?,
+    ]
+    let cfg = http.ClientStubConfig { default_reply: .None }
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        RefreshLockIo.Mem,
+        McpTestNoopRefreshHooks,
+        http.Client.Stub(move cfg),
+        McpTestScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_err")
+        mcp_test_seed_standard_ws(
+            "/cfg_err",
+            "acme",
+            "TACME0001",
+            "Acme",
+            "U01234567",
+            "xoxp-err-token",
+            .User,
+        )?
+
+        std.sys.Stdio.Capture.feed_text(mcp_test_init_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_initialized_line())
+        // id=2: unknown tool -> JSON-RPC -32602
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(2u64, "slack_does_not_exist", "{}"),
+        )
+        // id=3: non-object arguments -> JSON-RPC -32602
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"slack_auth_whoami\",\"arguments\":\"bad\"}}\n",
+        )
+        // id=4: missing required field -> MCP tool error (isError: true)
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(4u64, "slack_conversations_history", "{}"),
+        )
+        // id=5: malformed arg embedding Slack token, cookie, and JWT -> redacted tool error
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                5u64,
+                "slack_conversations_history",
+                r#"{"channel":"C01234567","oldest":"xoxb-secret-99999 d=xoxd-cookie-secret eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig999"}"#,
+            ),
+        )
+        // id=6: valid tool call after all errors -> server loop must still succeed!
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(6u64, "slack_auth_whoami", "{}"),
+        )
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        assert run_mcp_stdio_server(lim, refresher) == 0u8
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let full_stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert !full_stdout.contains("xoxb-secret-99999")
+        assert !full_stdout.contains("xoxd-cookie-secret")
+        assert !full_stdout.contains("sig999")
+
+        let lines = full_stdout.lines()
+        assert lines.len() == 6u64
+
+        // id=2: unknown tool -> JSON-RPC error -32602
+        let r2 = std.json.Value.parse(lines[1u64])?
+        assert r2.get_view("error") is .Some(e2)
+            && e2.get_view("code") is .Some(c2)
+            && c2.as_i64() == .Some(-32602i64)
+
+        // id=3: non-object arguments -> JSON-RPC error -32602
+        let r3 = std.json.Value.parse(lines[2u64])?
+        assert r3.get_view("error") is .Some(e3)
+            && e3.get_view("code") is .Some(c3)
+            && c3.as_i64() == .Some(-32602i64)
+
+        // id=4: missing required channel -> MCP tool error invalid_input
+        let (err4, p4) = mcp_test_parse_tool_text_json(lines[3u64])?
+        assert err4
+        assert p4.get_view("error") is .Some(e4)
+            && e4.get_view("code") is .Some(c4)
+            && c4.as_str() == .Some("invalid_input")
+
+        // id=5: secret redaction verified
+        let (err5, p5) = mcp_test_parse_tool_text_json(lines[4u64])?
+        assert err5
+        assert p5.get_view("error") is .Some(e5)
+            && e5.get_view("message") is .Some(m5)
+            && m5.as_str() is .Some(msg5)
+            && msg5.contains("xox?-[REDACTED]")
+            && msg5.contains("d=[REDACTED]")
+            && msg5.contains("[REDACTED_JWT]")
+
+        // id=6: server survived and served valid request!
+        let (err6, p6) = mcp_test_parse_tool_text_json(lines[5u64])?
+        assert !err6
+        assert p6.get_view("workspace_id") is .Some(w6) && w6.as_str() == .Some("TACME0001")
+    }
+}

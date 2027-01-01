@@ -1,0 +1,2706 @@
+namespace slack_blood
+
+// ============================================================================
+// 1. JSON & Input Helpers
+// ============================================================================
+
+priv fn mcp_json_str(obj: view std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn mcp_json_nonempty_str(obj: view std.json.Value, key: str) -> Option<str> {
+    match mcp_json_str(obj, key) {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s) },
+        .None => .None,
+    }
+}
+
+priv fn mcp_json_bool(obj: view std.json.Value, key: str) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn mcp_json_u64(obj: view std.json.Value, key: str) -> Option<u64> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn mcp_json_array(obj: view std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(arr) = obj.get_view(key) else {
+        return out
+    }
+    if !arr.is_array() {
+        return out
+    }
+    let n: u64 = arr.len()
+    for i in 0u64..n {
+        if arr.at_view(i) is .Some(item) {
+            out.push(item.to_owned())
+        }
+    }
+    out
+}
+
+priv fn mcp_nonempty_trimmed(raw: Option<str>) -> Option<str> {
+    match raw {
+        .Some(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn mcp_is_ascii_digits(s: view str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mcp_normalize_bound_ts(raw: Option<str>, label: str) -> Option<str> fails { SlackError } {
+    let .Some(val) = raw else {
+        return .None
+    }
+    let trimmed = val.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if normalize_slack_ts(trimmed) is .Some(norm) {
+        return .Some(norm)
+    }
+    if mcp_is_ascii_digits(trimmed) {
+        return .Some(trimmed)
+    }
+    fail SlackError.invalid_input(
+        "Invalid ${label} timestamp '${redact_text(val)}'. Expected Slack timestamp or epoch seconds.",
+    )
+}
+
+priv fn mcp_require_normalized_ts(raw: str, label: str) -> str fails { SlackError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail SlackError.invalid_input("Invalid ${label}: timestamp must not be empty.")
+    }
+    let .Some(norm) = normalize_slack_ts(trimmed) else {
+        fail SlackError.invalid_input(
+            "Invalid ${label} '${redact_text(raw)}'. Expected Slack timestamp (e.g. 1712345678.123456 or p1712345678123456).",
+        )
+    }
+    norm
+}
+
+priv fn mcp_strip_emoji_colons(raw: str) -> str fails { SlackError } {
+    let trimmed = raw.trim()
+    let start: u64 = 0u64
+    let end: u64 = trimmed.len()
+    // 58u8 = ':' (ASCII single byte, guaranteed UTF-8 boundaries)
+    while start < end && trimmed.byte(start) == 58u8 {
+        start += 1u64
+    }
+    while end > start && trimmed.byte(end - 1u64) == 58u8 {
+        end -= 1u64
+    }
+    if !trimmed.is_char_boundary(start) || !trimmed.is_char_boundary(end) {
+        fail SlackError.invalid_input("Invalid emoji name.")
+    }
+    let out: view str = trimmed[start..end]
+    if out.is_empty() {
+        fail SlackError.invalid_input("Emoji name must not be empty.")
+    }
+    out.to_owned()
+}
+
+/// Inserts or replaces a string field on a JSON object while preserving all other raw fields.
+priv fn mcp_add_str_field(obj: std.json.Value, key: str, value: str) -> std.json.Value {
+    match obj {
+        std.json.Value.Object { keys, values } => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let replaced = false
+            for i in 0u64..n {
+                let k = keys[i]
+                if k == key {
+                    w.field_str(key, value)
+                    replaced = true
+                } else {
+                    w.field<std.json.Value>(k, values[i])
+                }
+            }
+            if !replaced {
+                w.field_str(key, value)
+            }
+            w.end_object()
+            let encoded = w.finish()
+            try {
+                std.json.Value.parse(encoded)?
+            } catch {
+                std.json.Bad { .. } => obj.clone(),
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+priv fn mcp_decode_args<T: std.Json>(call: mcp.Tool.Call) -> T fails { SlackError } {
+    try {
+        call.decode<T>()?
+    } catch {
+        err => {
+            fail SlackError.invalid_input(
+                "Invalid arguments for tool '${call.name}': ${redact_text(err.format())}",
+            )
+        }
+    }
+}
+
+priv fn mcp_ok_json<T: std.Json>(payload: T) -> mcp.Tool.Result {
+    let safe = redact_text(std.json.encode<T>(payload))
+    let structured_opt: Option<mcp.JsonValue> = try {
+        .Some(mcp.JsonValue.parse(safe)?)
+    } catch {
+        mcp.Error { .. } => .None,
+    }
+    mcp.Tool.Result {
+        content: [mcp.Content.Text { text: safe }],
+        structured: structured_opt,
+        status: .Ok,
+    }
+}
+
+priv fn mcp_err_result(err: SlackError) -> mcp.Tool.Result {
+    mcp.Tool.Result.error(redact_text(render_json_error(err)))
+}
+
+priv fn mcp_now_secs() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000i64
+}
+
+// ============================================================================
+// 2. Workspace Resolution & Single-Retry Auto-Refresh Wrapper
+// ============================================================================
+
+priv struct McpActiveWorkspace {
+    client: SlackClient,
+    profile: str,
+    workspace_id: Option<str>,
+    workspace_name: str,
+    auth_type: AuthType,
+    user_id: Option<str>,
+    is_bot_token: bool,
+    is_stored: bool,
+    source: SelectionSource,
+    creds: WorkspaceCredentials,
+    cfg_dir: str,
+}
+
+priv fn mcp_resolve_workspace(
+    workspace_flag: Option<str>,
+) -> McpActiveWorkspace needs { std.sys.Env, std.sys.Fs, SecretStoreRouter } fails { SlackError } {
+    let cfg_dir = config_dir()?
+    let data = load_workspaces(workspaces_file_path(cfg_dir))
+    match effective_selection(data, workspace_flag)? {
+        SelectionDecision.Stored { profile, meta, source } => {
+            let creds = SecretStoreRouter.load_workspace_creds(profile, meta)?
+            let is_bot = match creds {
+                WorkspaceCredentials.Standard { token: _, token_type: .Bot } => true,
+                WorkspaceCredentials.Standard { token: _, token_type: .User } => false,
+                WorkspaceCredentials.Browser { .. } => false,
+            }
+            let auth_type = creds.auth_type()
+            let client = SlackClient.new(creds, meta.workspace_name, RetryConfig {})?
+            McpActiveWorkspace {
+                client,
+                profile,
+                workspace_id: .Some(meta.workspace_id),
+                workspace_name: meta.workspace_name,
+                auth_type,
+                user_id: meta.user_id,
+                is_bot_token: is_bot,
+                is_stored: true,
+                source,
+                creds,
+                cfg_dir,
+            }
+        }
+        SelectionDecision.EnvToken { token, env_var } => {
+            let is_bot = token.expose().starts_with("xoxb-")
+            let token_type: TokenType = if is_bot { TokenType.Bot } else { TokenType.User }
+            let creds = WorkspaceCredentials.Standard { token, token_type }
+            let client = SlackClient.new(creds, "", RetryConfig {})?
+            McpActiveWorkspace {
+                client,
+                profile: env_var,
+                workspace_id: .None,
+                workspace_name: "",
+                auth_type: .Standard,
+                user_id: .None,
+                is_bot_token: is_bot,
+                is_stored: false,
+                source: .EnvToken,
+                creds,
+                cfg_dir,
+            }
+        }
+    }
+}
+
+/// Runs a tool's Slack operation and, if a stored browser-auth workspace fails
+/// with an HTTP 401/403 `session_rejected` error, refreshes credentials via
+/// `SessionRefresher` (coalesced by `SingleFlight`) and retries the operation once.
+@inline
+priv fn mcp_with_auto_refresh<R: ?Discard>(
+    ws: McpActiveWorkspace,
+    refresher: SessionRefresher,
+    op: |SlackClient| -> Result<R, SlackError> from { op },
+) -> R
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        RefreshLockIo,
+        SessionRefreshHooks,
+    }
+    fails { SlackError } {
+    let cur_client = ws.client.clone()
+    let retried = false
+    loop {
+        let outcome: Result<R, SlackError> = op(cur_client)
+        match move outcome {
+            .Ok(val) => {
+                return val
+            }
+            .Err(err) => {
+                let can_refresh: bool = !retried
+                    && ws.is_stored
+                    && cur_client.auth_type() == .Browser
+                    && err.session_rejected
+                    && (err.http_status is .Some(401u16) | .Some(403u16))
+                if !can_refresh {
+                    fail err
+                }
+                let profile_dir_opt: Option<str> = try {
+                    .Some(browser_profile_dir()?)
+                } catch {
+                    SlackError { .. } => .None,
+                }
+                let .Some(profile_dir) = profile_dir_opt else {
+                    fail err
+                }
+                let fresh_opt = refresher.refresh_if_needed(ws.profile, profile_dir, ws.creds)
+                let .Some(fresh) = fresh_opt else {
+                    fail err
+                }
+                cur_client = cur_client.with_credentials(fresh)?
+                retried = true
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. Lookup Cache, User Enrichment & Mention Formatting
+// ============================================================================
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct McpUserSummary {
+    pub id: str,
+    @std.Json(omit_empty)
+    pub name: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub real_name: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub email: Option<str> = .None,
+}
+
+priv fn mcp_extract_user_fields(u: view std.json.Value) -> (Option<str>, Option<str>, Option<str>) {
+    let name = mcp_json_nonempty_str(u, "name")
+    let top_real = mcp_json_nonempty_str(u, "real_name")
+    let (prof_real, prof_display, prof_email): (Option<str>, Option<str>, Option<str>) =
+        match u.get_view("profile") {
+            .Some(prof) => (
+                mcp_json_nonempty_str(prof, "real_name"),
+                mcp_json_nonempty_str(prof, "display_name"),
+                mcp_json_nonempty_str(prof, "email"),
+            ),
+            .None => (.None, .None, .None),
+        }
+    let real_name: Option<str> = match top_real {
+        .Some(v) => .Some(v),
+        .None => match prof_real {
+            .Some(v) => .Some(v),
+            .None => prof_display,
+        },
+    }
+    (name, real_name, prof_email)
+}
+
+priv fn mcp_best_user_label(name: Option<str>, real_name: Option<str>) -> Option<str> {
+    match name {
+        .Some(n) => .Some(n.clone()),
+        .None => real_name.clone(),
+    }
+}
+
+priv fn mcp_collect_message_user_ids(msgs: [std.json.Value]) -> Vec<str> {
+    let seen = Set.new<str>()
+    let order: Vec<str> = []
+    for i in 0u64..msgs.len() {
+        let msg = msgs[i]
+        if mcp_json_nonempty_str(msg, "user") is .Some(uid) {
+            if !seen.contains(uid) {
+                seen.insert(uid.clone())
+                order.push(uid)
+            }
+        }
+        let from_blocks = match msg.get_view("blocks") {
+            .Some(blks) => render_rich_text_blocks(blks.to_owned(), false),
+            .None => "",
+        }
+        let body_src = if !from_blocks.is_empty() {
+            from_blocks
+        } else {
+            mcp_json_str(msg, "text") ?? ""
+        }
+        let body_mentions = extract_mentioned_user_ids(body_src)
+        for j in 0u64..body_mentions.len() {
+            let uid = body_mentions[j].clone()
+            if !seen.contains(uid) {
+                seen.insert(uid.clone())
+                order.push(uid)
+            }
+        }
+        let extras = render_message_extras(msg)
+        if !extras.is_empty() {
+            let extra_mentions = extract_mentioned_user_ids(extras)
+            for j in 0u64..extra_mentions.len() {
+                let uid = extra_mentions[j].clone()
+                if !seen.contains(uid) {
+                    seen.insert(uid.clone())
+                    order.push(uid)
+                }
+            }
+        }
+    }
+    order
+}
+
+priv fn mcp_load_lookup_maps(
+    cache: LookupCacheFile,
+    profile: str,
+) -> (Map<str, str>, Map<str, str>) {
+    let users_map = Map.new<str, str>()
+    let channels_map = Map.new<str, str>()
+    if cache.profiles.get_view(profile) is .Some(prof) {
+        for i in 0u64..prof.channels.len() {
+            let ch = prof.channels[i]
+            if !ch.id.is_empty() && !ch.name.is_empty() {
+                channels_map.insert(ch.id.clone(), ch.name.clone())
+            }
+        }
+        for i in 0u64..prof.users.len() {
+            let u = prof.users[i]
+            let label = if !u.name.is_empty() {
+                u.name.clone()
+            } else {
+                u.real_name.clone()
+            }
+            if !u.id.is_empty() && !label.is_empty() {
+                users_map.insert(u.id.clone(), label)
+            }
+        }
+    }
+    (users_map, channels_map)
+}
+
+priv fn mcp_enrich_users_and_maps(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    profile: str,
+    cache_path: str,
+    now_secs: i64,
+    user_ids: [str],
+) -> (Vec<McpUserSummary>, Map<str, str>, Map<str, str>)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, PrivateFileIo } {
+    let cache = load_lookup_cache(cache_path, now_secs)
+    let (users_map, channels_map) = mcp_load_lookup_maps(cache, profile)
+    let summaries: Vec<McpUserSummary> = []
+    let newly_cached: Vec<CachedUser> = []
+    let seen = Set.new<str>()
+
+    for i in 0u64..user_ids.len() {
+        let uid = user_ids[i].trim()
+        if uid.is_empty() || seen.contains(uid) {
+            continue
+        }
+        seen.insert(uid.clone())
+
+        if cache_find_user_by_id(cache, profile, uid) is .Some(cu) {
+            let name_opt: Option<str> = if cu.name.is_empty() { .None } else { .Some(cu.name.clone()) }
+            let real_opt: Option<str> = if cu.real_name.is_empty() { .None } else { .Some(cu.real_name.clone()) }
+            summaries.push(McpUserSummary {
+                id: cu.id.clone(),
+                name: name_opt.clone(),
+                real_name: real_opt.clone(),
+                email: .None,
+            })
+            if mcp_best_user_label(name_opt, real_opt) is .Some(label) {
+                users_map.insert(cu.id.clone(), label)
+            }
+            continue
+        }
+
+        let res = try client.users_info(lim, uid)
+        match res {
+            .Ok(resp) => {
+                if resp.get_view("user") is .Some(u) {
+                    let (name_opt, real_opt, email_opt) = mcp_extract_user_fields(u)
+                    summaries.push(McpUserSummary {
+                        id: uid.clone(),
+                        name: name_opt.clone(),
+                        real_name: real_opt.clone(),
+                        email: email_opt,
+                    })
+                    if mcp_best_user_label(name_opt, real_opt) is .Some(label) {
+                        users_map.insert(uid.clone(), label)
+                    }
+                    newly_cached.push(CachedUser {
+                        id: uid.clone(),
+                        name: name_opt ?? "",
+                        real_name: real_opt ?? "",
+                        updated_at: now_secs,
+                    })
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+
+    if !newly_cached.is_empty() {
+        cache_upsert_users(mut cache, profile, newly_cached, now_secs)
+        save_lookup_cache(cache_path, cache, now_secs)
+    }
+
+    (summaries, users_map, channels_map)
+}
+
+priv fn mcp_cache_single_user_best_effort(
+    profile: str,
+    cache_path: str,
+    now_secs: i64,
+    u: view std.json.Value,
+) needs { std.sys.Fs, PrivateFileIo } {
+    let .Some(uid) = mcp_json_nonempty_str(u, "id") else {
+        return
+    }
+    let (name_opt, real_opt, _) = mcp_extract_user_fields(u)
+    let cache = load_lookup_cache(cache_path, now_secs)
+    cache_upsert_users(
+        mut cache,
+        profile,
+        [CachedUser {
+            id: uid,
+            name: name_opt ?? "",
+            real_name: real_opt ?? "",
+            updated_at: now_secs,
+        }],
+        now_secs,
+    )
+    save_lookup_cache(cache_path, cache, now_secs)
+}
+
+priv fn mcp_cache_users_best_effort(
+    profile: str,
+    cache_path: str,
+    now_secs: i64,
+    users: [std.json.Value],
+) needs { std.sys.Fs, PrivateFileIo } {
+    let items: Vec<CachedUser> = []
+    for i in 0u64..users.len() {
+        let u = users[i]
+        if mcp_json_nonempty_str(u, "id") is .Some(uid) {
+            let (name_opt, real_opt, _) = mcp_extract_user_fields(u)
+            items.push(CachedUser {
+                id: uid,
+                name: name_opt ?? "",
+                real_name: real_opt ?? "",
+                updated_at: now_secs,
+            })
+        }
+    }
+    if items.is_empty() {
+        return
+    }
+    let cache = load_lookup_cache(cache_path, now_secs)
+    cache_upsert_users(mut cache, profile, items, now_secs)
+    save_lookup_cache(cache_path, cache, now_secs)
+}
+
+priv fn mcp_cache_channels_best_effort(
+    profile: str,
+    cache_path: str,
+    now_secs: i64,
+    channels: [std.json.Value],
+) needs { std.sys.Fs, PrivateFileIo } {
+    let items: Vec<CachedChannel> = []
+    for i in 0u64..channels.len() {
+        let ch = channels[i]
+        if !mcp_json_bool(ch, "is_im") {
+            if mcp_json_nonempty_str(ch, "id") is .Some(cid) {
+                if mcp_json_nonempty_str(ch, "name") is .Some(cname) {
+                    items.push(CachedChannel {
+                        id: cid,
+                        name: cname,
+                        updated_at: now_secs,
+                    })
+                }
+            }
+        }
+    }
+    if items.is_empty() {
+        return
+    }
+    let cache = load_lookup_cache(cache_path, now_secs)
+    cache_upsert_channels(mut cache, profile, items, now_secs)
+    save_lookup_cache(cache_path, cache, now_secs)
+}
+
+priv fn mcp_precheck_upload_files(file_paths: [str]) needs { std.sys.Fs } fails { SlackError } {
+    if file_paths.len() == 0u64 {
+        fail SlackError.invalid_input("No files to upload.")
+    }
+    for i in 0u64..file_paths.len() {
+        let p = file_paths[i]
+        if p.trim().is_empty() {
+            fail SlackError.invalid_input("Upload file path must not be empty.")
+        }
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat(p)?
+        } catch {
+            std.sys.IoError { kind, path: err_path } => {
+                if kind == .NotFound {
+                    fail SlackError.not_found("Upload file not found: ${err_path}")
+                }
+                fail SlackError.invalid_input("Cannot access upload file: ${err_path}")
+            }
+        }
+        if st.kind == .Dir {
+            fail SlackError.invalid_input("Upload path is a directory, not a file: ${p}")
+        }
+        if st.len == 0u64 {
+            fail SlackError.invalid_input("Cannot upload empty file: ${p}")
+        }
+        let filename: str = match std.path.file_name_view(p) {
+            .Some(name) => name.to_owned(),
+            .None => "",
+        }
+        if filename.is_empty() {
+            fail SlackError.invalid_input("Cannot determine filename for path: ${p}")
+        }
+    }
+}
+
+// ============================================================================
+// 4. Tool Argument & Result Schemas
+// ============================================================================
+
+@derive(std.Json)
+priv struct WorkspaceOnlyArgs {
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct ConversationsListToolArgs {
+    types: Option<str> = .None,
+    limit: Option<u64> = .None,
+    exclude_archived: Option<bool> = .None,
+    cursor: Option<str> = .None,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct ConversationsHistoryToolArgs {
+    channel: str,
+    limit: Option<u64> = .None,
+    oldest: Option<str> = .None,
+    latest: Option<str> = .None,
+    exclude_replies: Option<bool> = .None,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct ConversationsThreadToolArgs {
+    channel: str,
+    thread_ts: Option<str> = .None,
+    limit: Option<u64> = .None,
+    oldest: Option<str> = .None,
+    latest: Option<str> = .None,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct ConversationsUnreadToolArgs {
+    types: Option<str> = .None,
+    include_messages: Option<bool> = .None,
+    max_conversations: Option<u64> = .None,
+    limit: Option<u64> = .None,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct MessagesGetToolArgs {
+    channel: str,
+    ts: Option<str> = .None,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct MessagesSendToolArgs {
+    channel: str,
+    text: Option<str> = .None,
+    file_paths: Option<Vec<str>> = .None,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct MessagesReplyToolArgs {
+    channel: str,
+    thread_ts: Option<str> = .None,
+    text: str,
+    broadcast: Option<bool> = .None,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct MessagesEditToolArgs {
+    channel: str,
+    ts: Option<str> = .None,
+    text: str,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct MessagesDeleteToolArgs {
+    channel: str,
+    ts: Option<str> = .None,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct MessagesReactToolArgs {
+    channel: str,
+    ts: Option<str> = .None,
+    emoji: str,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct MessagesDraftToolArgs {
+    channel: str,
+    text: str,
+    thread_ts: Option<str> = .None,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct MessagesListDraftsToolArgs {
+    limit: Option<u64> = .None,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct MessagesDeleteDraftToolArgs {
+    draft_id: str,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct SearchMessagesToolArgs {
+    query: Option<str> = .None,
+    in_channel: Option<str> = .None,
+    from_user: Option<str> = .None,
+    limit: Option<u64> = .None,
+    page: Option<u64> = .None,
+    sort: Option<str> = .None,
+    sort_dir: Option<str> = .None,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct UsersListToolArgs {
+    limit: Option<u64> = .None,
+    status: Option<str> = .None,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct UsersInfoToolArgs {
+    user: str,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct FilesInfoToolArgs {
+    file: str,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct FilesDownloadToolArgs {
+    file: str,
+    output_path: str,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct FilesUploadToolArgs {
+    file_paths: Vec<str>,
+    channel: Option<str> = .None,
+    initial_comment: Option<str> = .None,
+    thread_ts: Option<str> = .None,
+    workspace: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct McpWhoamiResult {
+    pub profile: str,
+    pub workspace_id: str,
+    pub workspace_name: str,
+    pub auth_type: str,
+    pub source: str,
+    @std.Json(omit_empty)
+    pub user: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub user_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub bot_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct McpConversationsListResult {
+    pub conversation_count: u64,
+    pub conversations: Vec<std.json.Value>,
+    pub users: Vec<McpUserSummary>,
+    pub next_cursor: Option<str>,
+}
+
+@derive(std.Json)
+priv struct McpMessagesPageResult {
+    pub channel_id: str,
+    @std.Json(omit_empty)
+    pub thread_ts: Option<str> = .None,
+    pub message_count: u64,
+    pub next_oldest: Option<str>,
+    pub has_more: bool,
+    pub messages: Vec<std.json.Value>,
+    pub users: Vec<McpUserSummary>,
+    @std.Json(omit_empty)
+    pub warning: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct McpMessageGetResult {
+    pub channel_id: str,
+    pub message: std.json.Value,
+    pub formatted_text: str,
+    pub users: Vec<McpUserSummary>,
+    @std.Json(omit_empty)
+    pub warning: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct McpMessageSendResult {
+    pub channel_id: str,
+    pub ts: str,
+    @std.Json(omit_empty)
+    pub permalink: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub warning: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct McpMessageSendFilesResult {
+    pub channel_id: str,
+    pub files: Vec<UploadedFileRef>,
+    @std.Json(omit_empty)
+    pub warning: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct McpMessageReplyResult {
+    pub channel_id: str,
+    pub thread_ts: str,
+    pub ts: str,
+    @std.Json(omit_empty)
+    pub permalink: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub warning: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct McpMessageEditResult {
+    pub channel_id: str,
+    pub ts: str,
+    @std.Json(omit_empty)
+    pub warning: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct McpMessageDeleteResult {
+    pub channel_id: str,
+    pub ts: str,
+    pub deleted: bool,
+    pub already_deleted: bool,
+    @std.Json(omit_empty)
+    pub warning: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct McpMessageReactResult {
+    pub channel_id: str,
+    pub ts: str,
+    pub emoji: str,
+    @std.Json(omit_empty)
+    pub warning: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct McpDraftListResult {
+    pub draft_count: u64,
+    pub drafts: Vec<DraftSummary>,
+}
+
+@derive(std.Json)
+priv struct McpDraftDeleteResult {
+    pub draft_id: str,
+    pub deleted: bool,
+}
+
+@derive(std.Json)
+priv struct McpSearchMessagesResult {
+    pub query: str,
+    pub total: u64,
+    pub page: u64,
+    pub pages: u64,
+    pub matches: Vec<std.json.Value>,
+}
+
+@derive(std.Json)
+priv struct McpUsersListResult {
+    pub user_count: u64,
+    pub users: Vec<std.json.Value>,
+}
+
+@derive(std.Json)
+priv struct McpUsersInfoResult {
+    pub user: std.json.Value,
+    pub account_status: str,
+}
+
+@derive(std.Json)
+priv struct McpFilesInfoResult {
+    pub file_id: str,
+    pub file: std.json.Value,
+    @std.Json(omit_empty)
+    pub warning: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct McpFilesDownloadResult {
+    pub file_id: str,
+    pub name: str,
+    pub mimetype: str,
+    pub bytes_written: u64,
+    pub output_path: str,
+    @std.Json(omit_empty)
+    pub warning: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct McpFilesUploadResult {
+    @std.Json(omit_empty)
+    pub channel_id: Option<str> = .None,
+    pub files: Vec<UploadedFileRef>,
+    @std.Json(omit_empty)
+    pub warning: Option<str> = .None,
+}
+
+// ============================================================================
+// 5. MCP Tool Catalog (20 Tools)
+// ============================================================================
+
+priv fn mcp_ann_read_only() -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        read_only_hint: .Some(true),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(true),
+    }
+}
+
+priv fn mcp_ann_write_append() -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        read_only_hint: .Some(false),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(false),
+        open_world_hint: .Some(true),
+    }
+}
+
+priv fn mcp_ann_write_idempotent() -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        read_only_hint: .Some(false),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(true),
+    }
+}
+
+priv fn mcp_ann_destructive(idempotent: bool) -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        read_only_hint: .Some(false),
+        destructive_hint: .Some(true),
+        idempotent_hint: .Some(idempotent),
+        open_world_hint: .Some(true),
+    }
+}
+
+priv fn mcp_make_tool(
+    name: str,
+    description: str,
+    schema_json: str,
+    annotations: mcp.Tool.Annotations,
+) -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse(schema_json)?
+    mcp.Tool.new(name.clone(), description.clone(), move schema).with_annotations(annotations.clone())
+}
+
+/// Builds the validated MCP tool catalog exposing all 20 `slack_*` tools.
+pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = [
+        mcp_make_tool(
+            "slack_auth_whoami",
+            "Verify the active Slack credentials via auth.test and return workspace identity.",
+            r#"{"type":"object","properties":{"workspace":{"type":"string","description":"Optional workspace profile name, workspace ID, or workspace name."}}}"#,
+            mcp_ann_read_only(),
+        )?,
+        mcp_make_tool(
+            "slack_conversations_list",
+            "List Slack channels, private channels, group DMs, and direct messages with pagination cursor.",
+            r#"{"type":"object","properties":{"types":{"type":"string","description":"Comma-separated types (public_channel,private_channel,mpim,im)."},"limit":{"type":"integer","minimum":1,"maximum":1000,"description":"Maximum conversations per page (default 100)."},"exclude_archived":{"type":"boolean","description":"Exclude archived conversations (default false)."},"cursor":{"type":"string","description":"Pagination cursor from a previous response."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
+            mcp_ann_read_only(),
+        )?,
+        mcp_make_tool(
+            "slack_conversations_history",
+            "Read chronological (oldest-first) messages from a Slack channel or DM, with resolved mentions and formatted_text.",
+            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, @user handle, or Slack channel URL."},"limit":{"type":"integer","minimum":1,"description":"Maximum messages to fetch (default 20)."},"oldest":{"type":"string","description":"Exclusive lower Slack timestamp bound or epoch seconds."},"latest":{"type":"string","description":"Upper Slack timestamp bound or epoch seconds."},"exclude_replies":{"type":"boolean","description":"Exclude threaded replies from channel history (default false)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
+            mcp_ann_read_only(),
+        )?,
+        mcp_make_tool(
+            "slack_conversations_thread",
+            "Read chronological replies in a Slack thread from channel + thread_ts or a Slack message permalink URL.",
+            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"thread_ts":{"type":"string","description":"Thread parent or reply timestamp (optional when channel is a message URL)."},"limit":{"type":"integer","minimum":1,"description":"Maximum replies to fetch (default 100)."},"oldest":{"type":"string","description":"Exclusive lower timestamp bound."},"latest":{"type":"string","description":"Upper timestamp bound."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
+            mcp_ann_read_only(),
+        )?,
+        mcp_make_tool(
+            "slack_conversations_unread",
+            "List unread Slack conversations and threads, optionally fetching unread messages (include_messages=true requires browser auth).",
+            r#"{"type":"object","properties":{"types":{"type":"string","description":"Comma-separated filter: channels,dms,groups (default channels,dms,groups)."},"include_messages":{"type":"boolean","description":"Fetch unread messages and followed threads (requires browser auth, default false)."},"max_conversations":{"type":"integer","minimum":1,"description":"Maximum unread conversations to fetch messages for when include_messages=true (default 10)."},"limit":{"type":"integer","minimum":1,"maximum":999,"description":"Maximum messages per conversation/thread when include_messages=true (default 20)."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
+            mcp_ann_read_only(),
+        )?,
+        mcp_make_tool(
+            "slack_messages_get",
+            "Fetch a single Slack message by channel + ts or Slack message permalink URL, with resolved mentions and formatted_text.",
+            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"ts":{"type":"string","description":"Message timestamp (optional when channel is a message permalink URL)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
+            mcp_ann_read_only(),
+        )?,
+        mcp_make_tool(
+            "slack_messages_send",
+            "Send a Slack text message or upload local files (with optional initial comment) to a channel, #channel, @user DM, or URL.",
+            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, @user handle, user ID, or Slack URL."},"text":{"type":"string","description":"Message text (or initial comment when file_paths is provided)."},"file_paths":{"type":"array","items":{"type":"string"},"description":"Optional local file paths to upload to the target conversation."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
+            mcp_ann_write_append(),
+        )?,
+        mcp_make_tool(
+            "slack_messages_reply",
+            "Reply to a Slack thread using channel + thread_ts or a Slack message permalink URL.",
+            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"thread_ts":{"type":"string","description":"Thread parent or reply timestamp (optional when channel is a message URL)."},"text":{"type":"string","description":"Reply message text."},"broadcast":{"type":"boolean","description":"Also post reply to the channel (default false)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel","text"]}"#,
+            mcp_ann_write_append(),
+        )?,
+        mcp_make_tool(
+            "slack_messages_edit",
+            "Edit an existing Slack message via chat.update (with parse=none to preserve mrkdwn links).",
+            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"ts":{"type":"string","description":"Message timestamp (optional when channel is a message URL)."},"text":{"type":"string","description":"Replacement message text."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel","text"]}"#,
+            mcp_ann_write_idempotent(),
+        )?,
+        mcp_make_tool(
+            "slack_messages_delete",
+            "Delete a Slack message via chat.delete (idempotent if already deleted).",
+            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"ts":{"type":"string","description":"Message timestamp (optional when channel is a message URL)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
+            mcp_ann_destructive(true),
+        )?,
+        mcp_make_tool(
+            "slack_messages_react",
+            "Add an emoji reaction to a Slack message (optional surrounding colons are stripped).",
+            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"ts":{"type":"string","description":"Message timestamp (optional when channel is a message URL)."},"emoji":{"type":"string","description":"Emoji name, with or without surrounding colons (e.g. thumbsup or :thumbsup:)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel","emoji"]}"#,
+            mcp_ann_write_append(),
+        )?,
+        mcp_make_tool(
+            "slack_messages_draft",
+            "Create a native Slack draft in a channel, DM, or thread (requires browser authentication).",
+            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, @user handle, or Slack URL."},"text":{"type":"string","description":"Draft mrkdwn text (converted to rich_text blocks)."},"thread_ts":{"type":"string","description":"Optional parent thread timestamp for a thread draft."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel","text"]}"#,
+            mcp_ann_write_append(),
+        )?,
+        mcp_make_tool(
+            "slack_messages_list_drafts",
+            "List active native Slack drafts (requires browser authentication).",
+            r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"description":"Maximum drafts to return (default 100)."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
+            mcp_ann_read_only(),
+        )?,
+        mcp_make_tool(
+            "slack_messages_delete_draft",
+            "Delete a native Slack draft by draft_id (requires browser authentication).",
+            r#"{"type":"object","properties":{"draft_id":{"type":"string","description":"Slack draft ID (e.g. Dr...)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["draft_id"]}"#,
+            mcp_ann_destructive(false),
+        )?,
+        mcp_make_tool(
+            "slack_search_messages",
+            "Search Slack messages across channels and users (requires user token or browser auth; bot tokens are rejected).",
+            r#"{"type":"object","properties":{"query":{"type":"string","description":"Search query text (required unless in_channel or from_user is provided)."},"in_channel":{"type":"string","description":"Filter by channel (appends in:<channel>)."},"from_user":{"type":"string","description":"Filter by author (appends from:<user>)."},"limit":{"type":"integer","minimum":1,"description":"Matches per page (default 20)."},"page":{"type":"integer","minimum":1,"description":"1-based page number (default 1)."},"sort":{"type":"string","enum":["timestamp","score"],"description":"Sort field (default timestamp)."},"sort_dir":{"type":"string","enum":["desc","asc"],"description":"Sort direction (default desc)."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
+            mcp_ann_read_only(),
+        )?,
+        mcp_make_tool(
+            "slack_users_list",
+            "List Slack workspace users filtered by account status (all, active, or deactivated).",
+            r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"description":"Maximum users to return (default 200)."},"status":{"type":"string","enum":["all","active","deactivated"],"description":"Account status filter (default all)."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
+            mcp_ann_read_only(),
+        )?,
+        mcp_make_tool(
+            "slack_users_info",
+            "Fetch a Slack user profile and account_status by user ID (U...), @handle, or email address.",
+            r#"{"type":"object","properties":{"user":{"type":"string","description":"Slack user ID (U.../W...), @handle, or email address."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["user"]}"#,
+            mcp_ann_read_only(),
+        )?,
+        mcp_make_tool(
+            "slack_files_info",
+            "Fetch Slack file metadata by file ID (F...) or Slack file URL.",
+            r#"{"type":"object","properties":{"file":{"type":"string","description":"Slack file ID (F...) or Slack file URL."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["file"]}"#,
+            mcp_ann_read_only(),
+        )?,
+        mcp_make_tool(
+            "slack_files_download",
+            "Download a Slack-hosted file securely to a local path with HTTPS/origin checks and auth-page detection.",
+            r#"{"type":"object","properties":{"file":{"type":"string","description":"Slack file ID (F...) or Slack file URL."},"output_path":{"type":"string","description":"Local filesystem destination path."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["file","output_path"]}"#,
+            mcp_ann_write_idempotent(),
+        )?,
+        mcp_make_tool(
+            "slack_files_upload",
+            "Upload one or more local files to Slack via the external upload API, optionally sharing to a channel or thread.",
+            r#"{"type":"object","properties":{"file_paths":{"type":"array","items":{"type":"string"},"minItems":1,"description":"Non-empty list of local file paths to upload."},"channel":{"type":"string","description":"Optional target channel ID, #channel, @user, or Slack URL."},"initial_comment":{"type":"string","description":"Optional message text accompanying the uploaded files."},"thread_ts":{"type":"string","description":"Optional parent thread timestamp."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["file_paths"]}"#,
+            mcp_ann_write_append(),
+        )?,
+    ]
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+}
+
+// ============================================================================
+// 6. Tool Handlers
+// ============================================================================
+
+priv fn mcp_process_messages_page(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    profile: str,
+    cache_path: str,
+    now_secs: i64,
+    channel_id: str,
+    thread_ts_out: Option<str>,
+    resp: std.json.Value,
+    reverse_raw: bool,
+    oldest: Option<str>,
+    exclude_replies: bool,
+    warning: Option<str>,
+) -> McpMessagesPageResult
+    needs { http.Client, std.sys.Clock, std.sys.Fs, PrivateFileIo } {
+    let raw = mcp_json_array(resp, "messages")
+    let ordered: Vec<std.json.Value> = []
+    if reverse_raw {
+        let i: u64 = raw.len()
+        while i > 0u64 {
+            i -= 1u64
+            ordered.push(raw[i].clone())
+        }
+    } else {
+        for i in 0u64..raw.len() {
+            ordered.push(raw[i].clone())
+        }
+    }
+
+    // Compute next_oldest across all raw messages and the input oldest bound before filtering.
+    let next_oldest: Option<str> = oldest.clone()
+    for i in 0u64..ordered.len() {
+        if mcp_json_nonempty_str(ordered[i], "ts") is .Some(ts) {
+            match next_oldest {
+                .None => {
+                    next_oldest = .Some(ts)
+                }
+                .Some(cur_max) => {
+                    if compare_slack_ts(ts, cur_max) > 0i32 {
+                        next_oldest = .Some(ts)
+                    }
+                }
+            }
+        }
+    }
+
+    let has_more = mcp_json_bool(resp, "has_more")
+
+    let filtered: Vec<std.json.Value> = []
+    for i in 0u64..ordered.len() {
+        let msg = ordered[i]
+        let msg_ts = mcp_json_nonempty_str(msg, "ts")
+        if oldest is .Some(o) {
+            match msg_ts {
+                .Some(ts) => {
+                    if compare_slack_ts(ts, o) <= 0i32 {
+                        continue
+                    }
+                }
+                .None => continue,
+            }
+        }
+        if exclude_replies {
+            if mcp_json_nonempty_str(msg, "thread_ts") is .Some(tts) {
+                match msg_ts {
+                    .Some(ts) => {
+                        if tts != ts {
+                            continue
+                        }
+                    }
+                    .None => continue,
+                }
+            }
+        }
+        filtered.push(msg.clone())
+    }
+
+    let user_ids = mcp_collect_message_user_ids(filtered.view_of())
+    let (users, users_map, channels_map) = mcp_enrich_users_and_maps(
+        client,
+        lim,
+        profile,
+        cache_path,
+        now_secs,
+        user_ids.view_of(),
+    )
+
+    let formatted_msgs: Vec<std.json.Value> = []
+    for i in 0u64..filtered.len() {
+        let msg = filtered[i]
+        let formatted = format_message_body(msg, users_map, channels_map)
+        formatted_msgs.push(mcp_add_str_field(msg, "formatted_text", formatted))
+    }
+
+    McpMessagesPageResult {
+        channel_id: channel_id.clone(),
+        thread_ts: thread_ts_out.clone(),
+        message_count: formatted_msgs.len(),
+        next_oldest,
+        has_more,
+        messages: formatted_msgs,
+        users,
+        warning: warning.clone(),
+    }
+}
+
+priv fn mcp_tool_auth_whoami(
+    args: WorkspaceOnlyArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    let ws = mcp_resolve_workspace(args.workspace)?
+    let res = mcp_with_auto_refresh<AuthTestResult>(ws, refresher) { client =>
+        try {
+            client.auth_test(lim)?
+        }
+    }?
+    let workspace_id = if !res.team_id.is_empty() {
+        res.team_id
+    } else {
+        ws.workspace_id ?? ""
+    }
+    let workspace_name = if !res.team.is_empty() {
+        res.team
+    } else {
+        ws.workspace_name
+    }
+    let user_opt: Option<str> = if res.user.is_empty() { .None } else { .Some(res.user) }
+    let user_id_opt: Option<str> = if !res.user_id.is_empty() {
+        .Some(res.user_id)
+    } else {
+        ws.user_id
+    }
+    mcp_ok_json(McpWhoamiResult {
+        profile: ws.profile,
+        workspace_id,
+        workspace_name,
+        auth_type: ws.auth_type.as_str(),
+        source: ws.source.as_str(),
+        user: user_opt,
+        user_id: user_id_opt,
+        bot_id: res.bot_id,
+    })
+}
+
+priv fn mcp_tool_conversations_list(
+    args: ConversationsListToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        PrivateFileIo,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    let types = mcp_nonempty_trimmed(args.types) ?? "public_channel,private_channel,mpim,im"
+    let limit: u64 = args.limit ?? 100u64
+    if limit == 0u64 {
+        fail SlackError.invalid_input("limit must be greater than 0.")
+    }
+    let exclude_archived: bool = args.exclude_archived ?? false
+    let cursor = mcp_nonempty_trimmed(args.cursor)
+    let ws = mcp_resolve_workspace(args.workspace)?
+    let cache_path = lookup_cache_path(ws.cfg_dir)
+    let now_secs = mcp_now_secs()
+
+    let payload = mcp_with_auto_refresh<McpConversationsListResult>(ws, refresher) { client =>
+        try {
+            let resp = client.conversations_list(lim, types, limit, exclude_archived, cursor)?
+            let channels = mcp_json_array(resp, "channels")
+            mcp_cache_channels_best_effort(ws.profile, cache_path, now_secs, channels.view_of())
+            let dm_users: Vec<str> = []
+            for i in 0u64..channels.len() {
+                let ch = channels[i]
+                if mcp_json_bool(ch, "is_im") {
+                    if mcp_json_nonempty_str(ch, "user") is .Some(uid) {
+                        dm_users.push(uid)
+                    }
+                }
+            }
+            let (users, _, _) = mcp_enrich_users_and_maps(
+                client,
+                lim,
+                ws.profile,
+                cache_path,
+                now_secs,
+                dm_users.view_of(),
+            )
+            let next_cursor: Option<str> = match resp.get_view("response_metadata") {
+                .Some(rm) => mcp_json_nonempty_str(rm, "next_cursor"),
+                .None => .None,
+            }
+            McpConversationsListResult {
+                conversation_count: channels.len(),
+                conversations: channels,
+                users,
+                next_cursor,
+            }
+        }
+    }?
+    mcp_ok_json(payload)
+}
+
+priv fn mcp_tool_conversations_history(
+    args: ConversationsHistoryToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        PrivateFileIo,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    if args.channel.trim().is_empty() {
+        fail SlackError.invalid_input("Channel must not be empty.")
+    }
+    let limit: u64 = args.limit ?? 20u64
+    if limit == 0u64 {
+        fail SlackError.invalid_input("limit must be greater than 0.")
+    }
+    let oldest = mcp_normalize_bound_ts(args.oldest, "oldest")?
+    let latest = mcp_normalize_bound_ts(args.latest, "latest")?
+    let exclude_replies: bool = args.exclude_replies ?? false
+    let ws = mcp_resolve_workspace(args.workspace)?
+    let cache_path = lookup_cache_path(ws.cfg_dir)
+    let now_secs = mcp_now_secs()
+
+    let page = mcp_with_auto_refresh<McpMessagesPageResult>(ws, refresher) { client =>
+        try {
+            let resolved = resolve_channel_target(
+                client,
+                lim,
+                ws.profile,
+                cache_path,
+                now_secs,
+                args.channel,
+                true,
+            )?
+            let resp = client.conversations_history(lim, resolved.channel_id, limit, oldest, latest)?
+            mcp_process_messages_page(
+                client,
+                lim,
+                ws.profile,
+                cache_path,
+                now_secs,
+                resolved.channel_id,
+                .None,
+                resp,
+                true,
+                oldest,
+                exclude_replies,
+                resolved.warning,
+            )
+        }
+    }?
+    mcp_ok_json(page)
+}
+
+priv fn mcp_tool_conversations_thread(
+    args: ConversationsThreadToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        PrivateFileIo,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    if args.channel.trim().is_empty() {
+        fail SlackError.invalid_input("Channel or message permalink URL must not be empty.")
+    }
+    let limit: u64 = args.limit ?? 100u64
+    if limit == 0u64 {
+        fail SlackError.invalid_input("limit must be greater than 0.")
+    }
+    let oldest = mcp_normalize_bound_ts(args.oldest, "oldest")?
+    let latest = mcp_normalize_bound_ts(args.latest, "latest")?
+    let ws = mcp_resolve_workspace(args.workspace)?
+    let cache_path = lookup_cache_path(ws.cfg_dir)
+    let now_secs = mcp_now_secs()
+
+    let page = mcp_with_auto_refresh<McpMessagesPageResult>(ws, refresher) { client =>
+        try {
+            let resolved = resolve_thread_target(
+                client,
+                lim,
+                ws.profile,
+                cache_path,
+                now_secs,
+                args.channel,
+                args.thread_ts,
+            )?
+            let target_thread_ts = resolved.thread_ts ?? (resolved.ts ?? "")
+            if target_thread_ts.is_empty() {
+                fail SlackError.invalid_input("Thread timestamp is required.")
+            }
+            let resp = client.conversations_replies(
+                lim,
+                resolved.channel_id,
+                target_thread_ts,
+                limit,
+                oldest,
+                latest,
+            )?
+            let resolved_parent: str = match resp.get_view("messages") {
+                .Some(msgs) => match msgs.at_view(0u64) {
+                    .Some(first) => {
+                        mcp_json_nonempty_str(first, "thread_ts")
+                            ?? (mcp_json_nonempty_str(first, "ts") ?? target_thread_ts)
+                    }
+                    .None => target_thread_ts,
+                },
+                .None => target_thread_ts,
+            }
+            mcp_process_messages_page(
+                client,
+                lim,
+                ws.profile,
+                cache_path,
+                now_secs,
+                resolved.channel_id,
+                .Some(resolved_parent),
+                resp,
+                false,
+                oldest,
+                false,
+                resolved.warning,
+            )
+        }
+    }?
+    mcp_ok_json(page)
+}
+
+priv fn mcp_format_unread_detailed(
+    raw: UnreadDetailedResult,
+    profile: str,
+    cache_path: str,
+    now_secs: i64,
+) -> UnreadDetailedResult needs { std.sys.Fs } {
+    let cache = load_lookup_cache(cache_path, now_secs)
+    let (users_map, channels_map) = mcp_load_lookup_maps(cache, profile)
+    for i in 0u64..raw.users.len() {
+        let u = raw.users[i]
+        if mcp_json_nonempty_str(u, "id") is .Some(uid) {
+            let (name_opt, real_opt, _) = mcp_extract_user_fields(u)
+            if mcp_best_user_label(name_opt, real_opt) is .Some(label) {
+                users_map.insert(uid, label)
+            }
+        }
+    }
+    for i in 0u64..raw.channels.len() {
+        let ch = raw.channels[i].channel
+        if !ch.id.is_empty() && !ch.name.is_empty() && !ch.is_im {
+            channels_map.insert(ch.id.clone(), ch.name.clone())
+        }
+    }
+
+    let formatted_channels: Vec<UnreadChannelWithMessages> = []
+    for i in 0u64..raw.channels.len() {
+        let item = raw.channels[i]
+        let msgs: Vec<std.json.Value> = []
+        for j in 0u64..item.messages.len() {
+            let m = item.messages[j]
+            let ft = format_message_body(m, users_map, channels_map)
+            msgs.push(mcp_add_str_field(m, "formatted_text", ft))
+        }
+        formatted_channels.push(UnreadChannelWithMessages {
+            channel: item.channel.clone(),
+            messages: msgs,
+            has_more: item.has_more,
+        })
+    }
+
+    let formatted_threads: Vec<UnreadThreadItem> = []
+    for i in 0u64..raw.thread_items.len() {
+        let t = raw.thread_items[i]
+        let root_ft = format_message_body(t.root, users_map, channels_map)
+        let root_enriched = mcp_add_str_field(t.root, "formatted_text", root_ft)
+        let replies: Vec<std.json.Value> = []
+        for j in 0u64..t.unread_replies.len() {
+            let r = t.unread_replies[j]
+            let ft = format_message_body(r, users_map, channels_map)
+            replies.push(mcp_add_str_field(r, "formatted_text", ft))
+        }
+        formatted_threads.push(UnreadThreadItem {
+            channel_id: t.channel_id.clone(),
+            thread_ts: t.thread_ts.clone(),
+            root: root_enriched,
+            unread_replies: replies,
+            has_more: t.has_more,
+        })
+    }
+
+    UnreadDetailedResult {
+        channels: formatted_channels,
+        threads_summary: raw.threads_summary,
+        thread_items: formatted_threads,
+        threads_has_more: raw.threads_has_more,
+        threads_unavailable: raw.threads_unavailable,
+        users: raw.users.clone(),
+    }
+}
+
+priv fn mcp_tool_conversations_unread(
+    args: ConversationsUnreadToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    let types_csv = mcp_nonempty_trimmed(args.types) ?? "channels,dms,groups"
+    let include_messages: bool = args.include_messages ?? false
+    let max_conversations: u64 = args.max_conversations ?? 10u64
+    let limit: u64 = args.limit ?? 20u64
+    let ws = mcp_resolve_workspace(args.workspace)?
+
+    if include_messages {
+        require_browser_auth(ws.client, "`slack_conversations_unread` with `include_messages=true`")?
+        if max_conversations < 1u64 {
+            fail SlackError.invalid_input("max_conversations must be at least 1.")
+        }
+        if limit < 1u64 || limit > 999u64 {
+            fail SlackError.invalid_input("limit must be between 1 and 999.")
+        }
+        let cache_path = lookup_cache_path(ws.cfg_dir)
+        let now_secs = mcp_now_secs()
+        let detailed = mcp_with_auto_refresh<UnreadDetailedResult>(ws, refresher) { client =>
+            try {
+                let raw = fetch_unread_detailed(client, lim, types_csv, max_conversations, limit)?
+                mcp_format_unread_detailed(raw, ws.profile, cache_path, now_secs)
+            }
+        }?
+        return mcp_ok_json(detailed)
+    }
+
+    let summary = mcp_with_auto_refresh<UnreadSummaryResult>(ws, refresher) { client =>
+        try {
+            fetch_unread_summary(client, lim, types_csv)?
+        }
+    }?
+    mcp_ok_json(summary)
+}
+
+priv fn mcp_tool_messages_get(
+    args: MessagesGetToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        PrivateFileIo,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    if args.channel.trim().is_empty() {
+        fail SlackError.invalid_input("Channel or message permalink URL must not be empty.")
+    }
+    let ws = mcp_resolve_workspace(args.workspace)?
+    let cache_path = lookup_cache_path(ws.cfg_dir)
+    let now_secs = mcp_now_secs()
+
+    let payload = mcp_with_auto_refresh<McpMessageGetResult>(ws, refresher) { client =>
+        try {
+            let resolved = resolve_message_target(
+                client,
+                lim,
+                ws.profile,
+                cache_path,
+                now_secs,
+                args.channel,
+                args.ts,
+            )?
+            let target_ts = resolved.ts ?? ""
+            if target_ts.is_empty() {
+                fail SlackError.invalid_input("Message timestamp is required.")
+            }
+            let msg = client.fetch_message(lim, resolved.channel_id, target_ts)?
+            let single_arr: Vec<std.json.Value> = [msg.clone()]
+            let user_ids = mcp_collect_message_user_ids(single_arr.view_of())
+            let (users, users_map, channels_map) = mcp_enrich_users_and_maps(
+                client,
+                lim,
+                ws.profile,
+                cache_path,
+                now_secs,
+                user_ids.view_of(),
+            )
+            let formatted_text = format_message_body(msg, users_map, channels_map)
+            let enriched_msg = mcp_add_str_field(msg, "formatted_text", formatted_text)
+            McpMessageGetResult {
+                channel_id: resolved.channel_id,
+                message: enriched_msg,
+                formatted_text,
+                users,
+                warning: resolved.warning,
+            }
+        }
+    }?
+    mcp_ok_json(payload)
+}
+
+priv fn mcp_tool_messages_send(
+    args: MessagesSendToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        PrivateFileIo,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    if args.channel.trim().is_empty() {
+        fail SlackError.invalid_input("Channel must not be empty.")
+    }
+    let clean_text: Option<str> = match args.text {
+        .Some(t) => if t.trim().is_empty() { .None } else { .Some(t.clone()) },
+        .None => .None,
+    }
+    let upload_paths: Vec<str> = match args.file_paths {
+        .Some(paths) => paths.clone(),
+        .None => [],
+    }
+    if upload_paths.is_empty() && clean_text is .None {
+        fail SlackError.invalid_input(
+            "Provide either non-empty 'text' or non-empty 'file_paths' to send a message.",
+        )
+    }
+    if !upload_paths.is_empty() {
+        mcp_precheck_upload_files(upload_paths.view_of())?
+    }
+    let ws = mcp_resolve_workspace(args.workspace)?
+    let cache_path = lookup_cache_path(ws.cfg_dir)
+    let now_secs = mcp_now_secs()
+
+    if !upload_paths.is_empty() {
+        let payload = mcp_with_auto_refresh<McpMessageSendFilesResult>(ws, refresher) { client =>
+            try {
+                let resolved = resolve_channel_target(
+                    client,
+                    lim,
+                    ws.profile,
+                    cache_path,
+                    now_secs,
+                    args.channel,
+                    true,
+                )?
+                let uploaded = upload_files_external(
+                    client,
+                    lim,
+                    upload_paths.view_of(),
+                    .Some(resolved.channel_id.clone()),
+                    clean_text,
+                    .None,
+                )?
+                McpMessageSendFilesResult {
+                    channel_id: uploaded.channel_id ?? resolved.channel_id,
+                    files: uploaded.files,
+                    warning: resolved.warning,
+                }
+            }
+        }?
+        return mcp_ok_json(payload)
+    }
+
+    let .Some(msg_text) = clean_text else {
+        fail SlackError.invalid_input("Message text must not be empty.")
+    }
+    let payload = mcp_with_auto_refresh<McpMessageSendResult>(ws, refresher) { client =>
+        try {
+            let resolved = resolve_channel_target(
+                client,
+                lim,
+                ws.profile,
+                cache_path,
+                now_secs,
+                args.channel,
+                true,
+            )?
+            let resp = client.chat_post_message(lim, resolved.channel_id, msg_text, .None, false)?
+            let channel_id = mcp_json_nonempty_str(resp, "channel") ?? resolved.channel_id
+            let ts = mcp_json_str(resp, "ts") ?? ""
+            let permalink: Option<str> = if !ts.is_empty() {
+                client.chat_get_permalink(lim, channel_id, ts)
+            } else {
+                .None
+            }
+            McpMessageSendResult {
+                channel_id,
+                ts,
+                permalink,
+                warning: resolved.warning,
+            }
+        }
+    }?
+    mcp_ok_json(payload)
+}
+
+priv fn mcp_tool_messages_reply(
+    args: MessagesReplyToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        PrivateFileIo,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    if args.channel.trim().is_empty() {
+        fail SlackError.invalid_input("Channel or message permalink URL must not be empty.")
+    }
+    if args.text.trim().is_empty() {
+        fail SlackError.invalid_input("Reply text must not be empty.")
+    }
+    let broadcast: bool = args.broadcast ?? false
+    let ws = mcp_resolve_workspace(args.workspace)?
+    let cache_path = lookup_cache_path(ws.cfg_dir)
+    let now_secs = mcp_now_secs()
+
+    let payload = mcp_with_auto_refresh<McpMessageReplyResult>(ws, refresher) { client =>
+        try {
+            let resolved = resolve_thread_target(
+                client,
+                lim,
+                ws.profile,
+                cache_path,
+                now_secs,
+                args.channel,
+                args.thread_ts,
+            )?
+            let target_thread_ts = resolved.thread_ts ?? (resolved.ts ?? "")
+            if target_thread_ts.is_empty() {
+                fail SlackError.invalid_input("Thread timestamp is required.")
+            }
+            let resp = client.chat_post_message(
+                lim,
+                resolved.channel_id,
+                args.text,
+                .Some(target_thread_ts.clone()),
+                broadcast,
+            )?
+            let channel_id = mcp_json_nonempty_str(resp, "channel") ?? resolved.channel_id
+            let ts = mcp_json_str(resp, "ts") ?? ""
+            let permalink: Option<str> = if !ts.is_empty() {
+                client.chat_get_permalink(lim, channel_id, ts)
+            } else {
+                .None
+            }
+            McpMessageReplyResult {
+                channel_id,
+                thread_ts: target_thread_ts,
+                ts,
+                permalink,
+                warning: resolved.warning,
+            }
+        }
+    }?
+    mcp_ok_json(payload)
+}
+
+priv fn mcp_tool_messages_edit(
+    args: MessagesEditToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        PrivateFileIo,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    if args.channel.trim().is_empty() {
+        fail SlackError.invalid_input("Channel or message permalink URL must not be empty.")
+    }
+    if args.text.trim().is_empty() {
+        fail SlackError.invalid_input("Message text must not be empty.")
+    }
+    let ws = mcp_resolve_workspace(args.workspace)?
+    let cache_path = lookup_cache_path(ws.cfg_dir)
+    let now_secs = mcp_now_secs()
+
+    let payload = mcp_with_auto_refresh<McpMessageEditResult>(ws, refresher) { client =>
+        try {
+            let resolved = resolve_message_target(
+                client,
+                lim,
+                ws.profile,
+                cache_path,
+                now_secs,
+                args.channel,
+                args.ts,
+            )?
+            let target_ts = resolved.ts ?? ""
+            if target_ts.is_empty() {
+                fail SlackError.invalid_input("Message timestamp is required.")
+            }
+            let resp = client.chat_update(lim, resolved.channel_id, target_ts, args.text)?
+            let channel_id = mcp_json_nonempty_str(resp, "channel") ?? resolved.channel_id
+            let ts = mcp_json_nonempty_str(resp, "ts") ?? target_ts
+            McpMessageEditResult {
+                channel_id,
+                ts,
+                warning: resolved.warning,
+            }
+        }
+    }?
+    mcp_ok_json(payload)
+}
+
+priv fn mcp_tool_messages_delete(
+    args: MessagesDeleteToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        PrivateFileIo,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    if args.channel.trim().is_empty() {
+        fail SlackError.invalid_input("Channel or message permalink URL must not be empty.")
+    }
+    let ws = mcp_resolve_workspace(args.workspace)?
+    let cache_path = lookup_cache_path(ws.cfg_dir)
+    let now_secs = mcp_now_secs()
+
+    let payload = mcp_with_auto_refresh<McpMessageDeleteResult>(ws, refresher) { client =>
+        try {
+            let resolved = resolve_message_target(
+                client,
+                lim,
+                ws.profile,
+                cache_path,
+                now_secs,
+                args.channel,
+                args.ts,
+            )?
+            let target_ts = resolved.ts ?? ""
+            if target_ts.is_empty() {
+                fail SlackError.invalid_input("Message timestamp is required.")
+            }
+            let res = client.chat_delete(lim, resolved.channel_id, target_ts)?
+            McpMessageDeleteResult {
+                channel_id: res.channel_id,
+                ts: res.ts,
+                deleted: res.deleted,
+                already_deleted: res.already_deleted,
+                warning: resolved.warning,
+            }
+        }
+    }?
+    mcp_ok_json(payload)
+}
+
+priv fn mcp_tool_messages_react(
+    args: MessagesReactToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        PrivateFileIo,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    if args.channel.trim().is_empty() {
+        fail SlackError.invalid_input("Channel or message permalink URL must not be empty.")
+    }
+    let emoji = mcp_strip_emoji_colons(args.emoji)?
+    let ws = mcp_resolve_workspace(args.workspace)?
+    let cache_path = lookup_cache_path(ws.cfg_dir)
+    let now_secs = mcp_now_secs()
+
+    let payload = mcp_with_auto_refresh<McpMessageReactResult>(ws, refresher) { client =>
+        try {
+            let resolved = resolve_message_target(
+                client,
+                lim,
+                ws.profile,
+                cache_path,
+                now_secs,
+                args.channel,
+                args.ts,
+            )?
+            let target_ts = resolved.ts ?? ""
+            if target_ts.is_empty() {
+                fail SlackError.invalid_input("Message timestamp is required.")
+            }
+            let _ = client.reactions_add(lim, resolved.channel_id, target_ts, emoji)?
+            McpMessageReactResult {
+                channel_id: resolved.channel_id,
+                ts: target_ts,
+                emoji: emoji.clone(),
+                warning: resolved.warning,
+            }
+        }
+    }?
+    mcp_ok_json(payload)
+}
+
+priv fn mcp_tool_messages_draft(
+    args: MessagesDraftToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        PrivateFileIo,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    if args.channel.trim().is_empty() {
+        fail SlackError.invalid_input("Channel must not be empty.")
+    }
+    if args.text.trim().is_empty() {
+        fail SlackError.invalid_input("Draft text must not be empty.")
+    }
+    let explicit_thread_ts: Option<str> = match mcp_nonempty_trimmed(args.thread_ts) {
+        .Some(raw_ts) => .Some(mcp_require_normalized_ts(raw_ts, "thread_ts")?),
+        .None => .None,
+    }
+    let ws = mcp_resolve_workspace(args.workspace)?
+    require_browser_auth(ws.client, "`slack_messages_draft`")?
+    let cache_path = lookup_cache_path(ws.cfg_dir)
+    let now_secs = mcp_now_secs()
+    let blocks_json = mrkdwn_to_rich_text_blocks(args.text)
+
+    let created = mcp_with_auto_refresh<CreatedDraft>(ws, refresher) { client =>
+        try {
+            let resolved = resolve_channel_target(
+                client,
+                lim,
+                ws.profile,
+                cache_path,
+                now_secs,
+                args.channel,
+                true,
+            )?
+            let target_thread_ts: Option<str> = match explicit_thread_ts {
+                .Some(ts) => .Some(ts.clone()),
+                .None => resolved.thread_ts,
+            }
+            create_draft(client, lim, resolved.channel_id, blocks_json, target_thread_ts)?
+        }
+    }?
+    mcp_ok_json(created)
+}
+
+priv fn mcp_tool_messages_list_drafts(
+    args: MessagesListDraftsToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    let limit: u64 = args.limit ?? 100u64
+    if limit == 0u64 {
+        fail SlackError.invalid_input("limit must be greater than 0.")
+    }
+    let ws = mcp_resolve_workspace(args.workspace)?
+    require_browser_auth(ws.client, "`slack_messages_list_drafts`")?
+
+    let drafts = mcp_with_auto_refresh<Vec<DraftSummary>>(ws, refresher) { client =>
+        try {
+            list_drafts(client, lim, limit)?
+        }
+    }?
+    mcp_ok_json(McpDraftListResult {
+        draft_count: drafts.len(),
+        drafts,
+    })
+}
+
+priv fn mcp_tool_messages_delete_draft(
+    args: MessagesDeleteDraftToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    let draft_id = args.draft_id.trim()
+    if draft_id.is_empty() {
+        fail SlackError.invalid_input("draft_id must not be empty.")
+    }
+    let ws = mcp_resolve_workspace(args.workspace)?
+    require_browser_auth(ws.client, "`slack_messages_delete_draft`")?
+    let wall_ns = std.time.wall_ns()
+
+    mcp_with_auto_refresh<()>(ws, refresher) { client =>
+        try {
+            delete_draft(client, lim, draft_id, wall_ns)?
+        }
+    }?
+    mcp_ok_json(McpDraftDeleteResult {
+        draft_id,
+        deleted: true,
+    })
+}
+
+priv fn mcp_tool_search_messages(
+    args: SearchMessagesToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    let limit: u64 = args.limit ?? 20u64
+    let page: u64 = args.page ?? 1u64
+    let sort: str = mcp_nonempty_trimmed(args.sort) ?? "timestamp"
+    let sort_dir: str = mcp_nonempty_trimmed(args.sort_dir) ?? "desc"
+
+    if limit == 0u64 {
+        fail SlackError.invalid_input("limit must be greater than 0.")
+    }
+    if page == 0u64 {
+        fail SlackError.invalid_input("page must be greater than 0.")
+    }
+    if sort != "score" && sort != "timestamp" {
+        fail SlackError.invalid_input(
+            "Invalid sort '${redact_text(sort)}'. Expected 'score' or 'timestamp'.",
+        )
+    }
+    if sort_dir != "asc" && sort_dir != "desc" {
+        fail SlackError.invalid_input(
+            "Invalid sort_dir '${redact_text(sort_dir)}'. Expected 'asc' or 'desc'.",
+        )
+    }
+
+    let parts: Vec<str> = []
+    if mcp_nonempty_trimmed(args.query) is .Some(q) {
+        parts.push(q)
+    }
+    if mcp_nonempty_trimmed(args.in_channel) is .Some(ch) {
+        parts.push("in:${ch}")
+    }
+    if mcp_nonempty_trimmed(args.from_user) is .Some(u) {
+        parts.push("from:${u}")
+    }
+    let full_query = std.text.join(parts, " ")
+    if full_query.is_empty() {
+        fail SlackError.invalid_input(
+            "Search query must not be empty. Provide 'query', 'in_channel', or 'from_user'.",
+        )
+    }
+
+    let ws = mcp_resolve_workspace(args.workspace)?
+    if ws.is_bot_token {
+        fail SlackError.unsupported_auth(
+            "`slack_search_messages` requires a user token (xoxp-) or browser session; bot tokens (xoxb-) are not supported by Slack.",
+            .Some("Authenticate with a user token (`slack-blood auth login --token xoxp-...`) or browser session (`slack-blood auth login-auto`)."),
+        )
+    }
+
+    let resp = mcp_with_auto_refresh<std.json.Value>(ws, refresher) { client =>
+        try {
+            client.search_messages(lim, full_query, limit, page, sort, sort_dir)?
+        }
+    }?
+
+    let matches: Vec<std.json.Value> = match resp.get_view("messages") {
+        .Some(m) => mcp_json_array(m, "matches"),
+        .None => [],
+    }
+    let total: u64 = match resp.get_view("messages") {
+        .Some(m) => {
+            let direct = mcp_json_u64(m, "total")
+            let from_paging: Option<u64> = match m.get_view("paging") {
+                .Some(p) => mcp_json_u64(p, "total"),
+                .None => .None,
+            }
+            let from_pagination: Option<u64> = match m.get_view("pagination") {
+                .Some(p) => mcp_json_u64(p, "total_count"),
+                .None => .None,
+            }
+            direct ?? (from_paging ?? (from_pagination ?? matches.len()))
+        }
+        .None => 0u64,
+    }
+    let page_num: u64 = match resp.get_view("messages") {
+        .Some(m) => {
+            let from_paging: Option<u64> = match m.get_view("paging") {
+                .Some(p) => mcp_json_u64(p, "page"),
+                .None => .None,
+            }
+            let from_pagination: Option<u64> = match m.get_view("pagination") {
+                .Some(p) => mcp_json_u64(p, "page"),
+                .None => .None,
+            }
+            from_paging ?? (from_pagination ?? page)
+        }
+        .None => page,
+    }
+    let pages: u64 = match resp.get_view("messages") {
+        .Some(m) => {
+            let from_paging: Option<u64> = match m.get_view("paging") {
+                .Some(p) => mcp_json_u64(p, "pages"),
+                .None => .None,
+            }
+            let from_pagination: Option<u64> = match m.get_view("pagination") {
+                .Some(p) => mcp_json_u64(p, "page_count"),
+                .None => .None,
+            }
+            from_paging ?? (from_pagination ?? (if total == 0u64 { 0u64 } else { 1u64 }))
+        }
+        .None => 0u64,
+    }
+
+    mcp_ok_json(McpSearchMessagesResult {
+        query: full_query,
+        total,
+        page: page_num,
+        pages,
+        matches,
+    })
+}
+
+priv fn mcp_tool_users_list(
+    args: UsersListToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        PrivateFileIo,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    let limit: u64 = args.limit ?? 200u64
+    if limit == 0u64 {
+        fail SlackError.invalid_input("limit must be greater than 0.")
+    }
+    let status = std.text.ascii_lower_str(mcp_nonempty_trimmed(args.status) ?? "all")
+    if status != "all" && status != "active" && status != "deactivated" {
+        fail SlackError.invalid_input(
+            "Invalid status '${redact_text(status)}'. Expected 'all', 'active', or 'deactivated'.",
+        )
+    }
+    let ws = mcp_resolve_workspace(args.workspace)?
+    let cache_path = lookup_cache_path(ws.cfg_dir)
+    let now_secs = mcp_now_secs()
+
+    let users = mcp_with_auto_refresh<Vec<std.json.Value>>(ws, refresher) { client =>
+        try {
+            let raw_users = list_users(client, lim, limit, status)?
+            mcp_cache_users_best_effort(ws.profile, cache_path, now_secs, raw_users.view_of())
+            let enriched: Vec<std.json.Value> = []
+            for i in 0u64..raw_users.len() {
+                let u = raw_users[i]
+                let acct = user_account_status(u)
+                enriched.push(mcp_add_str_field(u, "account_status", acct))
+            }
+            enriched
+        }
+    }?
+    mcp_ok_json(McpUsersListResult {
+        user_count: users.len(),
+        users,
+    })
+}
+
+priv fn mcp_tool_users_info(
+    args: UsersInfoToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        PrivateFileIo,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    if args.user.trim().is_empty() {
+        fail SlackError.invalid_input("User target must not be empty.")
+    }
+    let parsed_ref = parse_target_ref(args.user, false, true)?
+    let ws = mcp_resolve_workspace(args.workspace)?
+    let cache_path = lookup_cache_path(ws.cfg_dir)
+    let now_secs = mcp_now_secs()
+
+    let payload = mcp_with_auto_refresh<McpUsersInfoResult>(ws, refresher) { client =>
+        try {
+            let user_obj: std.json.Value = match parsed_ref {
+                .UserEmail(email) => lookup_user_by_email(client, lim, email)?,
+                .UserId(uid) => {
+                    let resp = client.users_info(lim, uid)?
+                    match resp.get_view("user") {
+                        .Some(u) if u.is_object() => u.to_owned(),
+                        _ => fail SlackError.not_found("User '${uid}' not found."),
+                    }
+                }
+                .UserHandle(_) => {
+                    let uid = resolve_user_target(
+                        client,
+                        lim,
+                        ws.profile,
+                        cache_path,
+                        now_secs,
+                        args.user,
+                    )?
+                    let resp = client.users_info(lim, uid)?
+                    match resp.get_view("user") {
+                        .Some(u) if u.is_object() => u.to_owned(),
+                        _ => fail SlackError.not_found("User '${uid}' not found."),
+                    }
+                }
+                .ChannelId(_) | .ChannelName(_) => {
+                    fail SlackError.invalid_input("Expected a user target, got '${redact_text(args.user)}'.")
+                }
+            }
+            mcp_cache_single_user_best_effort(ws.profile, cache_path, now_secs, user_obj)
+            let acct = user_account_status(user_obj)
+            let enriched = mcp_add_str_field(user_obj, "account_status", acct)
+            McpUsersInfoResult {
+                user: enriched,
+                account_status: acct,
+            }
+        }
+    }?
+    mcp_ok_json(payload)
+}
+
+priv fn mcp_tool_files_info(
+    args: FilesInfoToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    if args.file.trim().is_empty() {
+        fail SlackError.invalid_input("File ID or URL must not be empty.")
+    }
+    let ws = mcp_resolve_workspace(args.workspace)?
+
+    let payload = mcp_with_auto_refresh<McpFilesInfoResult>(ws, refresher) { client =>
+        try {
+            let (file_id, warning) = resolve_file_id(args.file, client.origin())?
+            let file = files_info(client, lim, file_id)?
+            McpFilesInfoResult { file_id, file, warning }
+        }
+    }?
+    mcp_ok_json(payload)
+}
+
+priv fn mcp_tool_files_download(
+    args: FilesDownloadToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        PrivateFileIo,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    if args.file.trim().is_empty() {
+        fail SlackError.invalid_input("File ID or URL must not be empty.")
+    }
+    let output_path = args.output_path.trim()
+    if output_path.is_empty() {
+        fail SlackError.invalid_input("output_path must not be empty.")
+    }
+    let ws = mcp_resolve_workspace(args.workspace)?
+
+    let payload = mcp_with_auto_refresh<McpFilesDownloadResult>(ws, refresher) { client =>
+        try {
+            let (file_id, warning) = resolve_file_id(args.file, client.origin())?
+            let dl = download_slack_file(client, lim, file_id, output_path)?
+            McpFilesDownloadResult {
+                file_id: dl.file_id,
+                name: dl.name,
+                mimetype: dl.mimetype,
+                bytes_written: dl.bytes_written,
+                output_path: dl.output_path,
+                warning,
+            }
+        }
+    }?
+    mcp_ok_json(payload)
+}
+
+priv fn mcp_tool_files_upload(
+    args: FilesUploadToolArgs,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        PrivateFileIo,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    mcp_precheck_upload_files(args.file_paths.view_of())?
+    let norm_thread_ts: Option<str> = match mcp_nonempty_trimmed(args.thread_ts) {
+        .Some(raw_ts) => .Some(mcp_require_normalized_ts(raw_ts, "thread_ts")?),
+        .None => .None,
+    }
+    let channel_opt = mcp_nonempty_trimmed(args.channel)
+    let ws = mcp_resolve_workspace(args.workspace)?
+    let cache_path = lookup_cache_path(ws.cfg_dir)
+    let now_secs = mcp_now_secs()
+
+    let payload = mcp_with_auto_refresh<McpFilesUploadResult>(ws, refresher) { client =>
+        try {
+            let (target_channel_id, warning): (Option<str>, Option<str>) = match channel_opt {
+                .Some(ch) => {
+                    let resolved = resolve_channel_target(
+                        client,
+                        lim,
+                        ws.profile,
+                        cache_path,
+                        now_secs,
+                        ch,
+                        true,
+                    )?
+                    (.Some(resolved.channel_id), resolved.warning)
+                }
+                .None => (.None, .None),
+            }
+            let uploaded = upload_files_external(
+                client,
+                lim,
+                args.file_paths.view_of(),
+                target_channel_id,
+                args.initial_comment,
+                norm_thread_ts,
+            )?
+            McpFilesUploadResult {
+                channel_id: uploaded.channel_id,
+                files: uploaded.files,
+                warning,
+            }
+        }
+    }?
+    mcp_ok_json(payload)
+}
+
+// ============================================================================
+// 7. Tool Dispatch & Stdio Server Entrypoint
+// ============================================================================
+
+priv fn mcp_dispatch_tool(
+    call: mcp.Tool.Call,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        PrivateFileIo,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    }
+    fails { SlackError } {
+    match call.name {
+        "slack_auth_whoami" => {
+            let args = mcp_decode_args<WorkspaceOnlyArgs>(call)?
+            mcp_tool_auth_whoami(args, lim, refresher)?
+        }
+        "slack_conversations_list" => {
+            let args = mcp_decode_args<ConversationsListToolArgs>(call)?
+            mcp_tool_conversations_list(args, lim, refresher)?
+        }
+        "slack_conversations_history" => {
+            let args = mcp_decode_args<ConversationsHistoryToolArgs>(call)?
+            mcp_tool_conversations_history(args, lim, refresher)?
+        }
+        "slack_conversations_thread" => {
+            let args = mcp_decode_args<ConversationsThreadToolArgs>(call)?
+            mcp_tool_conversations_thread(args, lim, refresher)?
+        }
+        "slack_conversations_unread" => {
+            let args = mcp_decode_args<ConversationsUnreadToolArgs>(call)?
+            mcp_tool_conversations_unread(args, lim, refresher)?
+        }
+        "slack_messages_get" => {
+            let args = mcp_decode_args<MessagesGetToolArgs>(call)?
+            mcp_tool_messages_get(args, lim, refresher)?
+        }
+        "slack_messages_send" => {
+            let args = mcp_decode_args<MessagesSendToolArgs>(call)?
+            mcp_tool_messages_send(args, lim, refresher)?
+        }
+        "slack_messages_reply" => {
+            let args = mcp_decode_args<MessagesReplyToolArgs>(call)?
+            mcp_tool_messages_reply(args, lim, refresher)?
+        }
+        "slack_messages_edit" => {
+            let args = mcp_decode_args<MessagesEditToolArgs>(call)?
+            mcp_tool_messages_edit(args, lim, refresher)?
+        }
+        "slack_messages_delete" => {
+            let args = mcp_decode_args<MessagesDeleteToolArgs>(call)?
+            mcp_tool_messages_delete(args, lim, refresher)?
+        }
+        "slack_messages_react" => {
+            let args = mcp_decode_args<MessagesReactToolArgs>(call)?
+            mcp_tool_messages_react(args, lim, refresher)?
+        }
+        "slack_messages_draft" => {
+            let args = mcp_decode_args<MessagesDraftToolArgs>(call)?
+            mcp_tool_messages_draft(args, lim, refresher)?
+        }
+        "slack_messages_list_drafts" => {
+            let args = mcp_decode_args<MessagesListDraftsToolArgs>(call)?
+            mcp_tool_messages_list_drafts(args, lim, refresher)?
+        }
+        "slack_messages_delete_draft" => {
+            let args = mcp_decode_args<MessagesDeleteDraftToolArgs>(call)?
+            mcp_tool_messages_delete_draft(args, lim, refresher)?
+        }
+        "slack_search_messages" => {
+            let args = mcp_decode_args<SearchMessagesToolArgs>(call)?
+            mcp_tool_search_messages(args, lim, refresher)?
+        }
+        "slack_users_list" => {
+            let args = mcp_decode_args<UsersListToolArgs>(call)?
+            mcp_tool_users_list(args, lim, refresher)?
+        }
+        "slack_users_info" => {
+            let args = mcp_decode_args<UsersInfoToolArgs>(call)?
+            mcp_tool_users_info(args, lim, refresher)?
+        }
+        "slack_files_info" => {
+            let args = mcp_decode_args<FilesInfoToolArgs>(call)?
+            mcp_tool_files_info(args, lim, refresher)?
+        }
+        "slack_files_download" => {
+            let args = mcp_decode_args<FilesDownloadToolArgs>(call)?
+            mcp_tool_files_download(args, lim, refresher)?
+        }
+        "slack_files_upload" => {
+            let args = mcp_decode_args<FilesUploadToolArgs>(call)?
+            mcp_tool_files_upload(args, lim, refresher)?
+        }
+        other => {
+            fail SlackError.invalid_input("Unknown MCP tool: '${redact_text(other)}'.")
+        }
+    }
+}
+
+priv fn mcp_handle_tool_call(
+    call: mcp.Tool.Call,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> mcp.Tool.Result
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        PrivateFileIo,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    } {
+    try {
+        mcp_dispatch_tool(call, lim, refresher)?
+    } catch {
+        err => mcp_err_result(err),
+    }
+}
+
+/// Runs the `slack-blood` MCP stdio server over newline-delimited JSON-RPC.
+///
+/// Writes strictly MCP protocol frames to stdout; writes fatal initialization
+/// or transport errors (redacted) only to stderr. Returns `0` on clean EOF
+/// and `1` on fatal init/transport failure.
+pub fn run_mcp_stdio_server(
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+) -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Stdio,
+        std.sys.Clock,
+        std.sys.Random,
+        PrivateFileIo,
+        SecretStoreRouter,
+        RefreshLockIo,
+        SessionRefreshHooks,
+        http.Client,
+    } {
+    let catalog_res: Result<mcp.Catalog, mcp.Error> = try {
+        .Ok(build_mcp_catalog()?)
+    } catch {
+        mcp.Error { kind, message } => .Err(mcp.Error { kind, message }),
+    }
+    let catalog = match move catalog_res {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln(redact_text("Failed to build MCP catalog: ${err.message}"))
+            return 1u8
+        }
+    }
+
+    let session_cfg = mcp.Session.Config {
+        instructions: .Some(
+            "Slack MCP server powered by slack-blood. Supports standard tokens and browser session auth with automatic session refresh.",
+        ),
+        ..mcp.Session.Config.new(CLI_NAME.clone(), CLI_VERSION.clone())
+    }
+    let session_res: Result<mcp.Session, mcp.Error> = try {
+        .Ok(mcp.Session.new(move session_cfg, move catalog)?)
+    } catch {
+        mcp.Error { kind, message } => .Err(mcp.Error { kind, message }),
+    }
+    let session = match move session_res {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Stdio.eprintln(redact_text("Failed to initialize MCP session: ${err.message}"))
+            return 1u8
+        }
+    }
+
+    let runner = mcp.stdio.Runner.new()
+    let loop_res: Result<(), mcp.stdio.Error> = try {
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool { call } => {
+                    let call_id = call.id
+                    let result = mcp_handle_tool_call(call, lim, refresher)
+                    let _ = session.reply_tool(call_id, move result)
+                }
+                .Initialized { .. }
+                | .ListResources { .. }
+                | .ReadResource { .. }
+                | .ListPrompts { .. }
+                | .GetPrompt { .. }
+                | .Request { .. }
+                | .Cancelled { .. }
+                | .LogLevelChanged { .. } => {}
+            }
+        }
+        .Ok(())
+    } catch {
+        mcp.stdio.Error { kind, message } => .Err(mcp.stdio.Error { kind, message }),
+    }
+
+    match move loop_res {
+        .Ok(()) => {
+            match runner.stop_reason() {
+                .Eof | .BrokenPipe | .Running => 0u8,
+            }
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln(redact_text("MCP stdio transport error: ${err.message}"))
+            1u8
+        }
+    }
+}
