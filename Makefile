@@ -3,13 +3,31 @@ export PATH := $(HOME)/.blood/bin:$(PATH)
 
 BLOOD_INSTALL_URL := https://blood-lang.org/install.sh
 BIN_DIR := bin
-BIN := $(BIN_DIR)/slack-blood
-PREFIX ?= $(HOME)/.local/bin
 
-.PHONY: help ensure-blood install-blood check lint test test-network test-all verify build build-dev install clean
+UNAME_S := $(shell uname -s 2>/dev/null || echo Unknown)
+ifeq ($(UNAME_S),Darwin)
+  DEFAULT_PREFIX := $(shell if [ -d /opt/homebrew/bin ] && [ -w /opt/homebrew/bin ]; then echo /opt/homebrew/bin; elif [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; then echo /usr/local/bin; else echo "$(HOME)/.local/bin"; fi)
+  BIN_EXT :=
+else ifeq ($(UNAME_S),Linux)
+  DEFAULT_PREFIX := $(shell if [ -n "$$XDG_BIN_HOME" ]; then echo "$$XDG_BIN_HOME"; elif [ -w /usr/local/bin ] && [ "$$(id -u)" = "0" ]; then echo /usr/local/bin; else echo "$(HOME)/.local/bin"; fi)
+  BIN_EXT :=
+else ifneq (,$(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)))
+  DEFAULT_PREFIX := $(shell if [ -n "$$LOCALAPPDATA" ]; then echo "$$LOCALAPPDATA/Programs/slack-blood"; else echo "$(HOME)/.local/bin"; fi)
+  BIN_EXT := .exe
+else
+  DEFAULT_PREFIX := $(HOME)/.local/bin
+  BIN_EXT :=
+endif
+
+BIN := $(BIN_DIR)/slack-blood$(BIN_EXT)
+PREFIX ?= $(DEFAULT_PREFIX)
+SKILL_DIR ?= $(HOME)/.agents/skills/slack-blood
+
+.PHONY: help ensure-blood install-blood check lint test test-network test-all verify build build-dev install-bin install-skill install clean
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "; printf "Usage: make <target>\n\nTargets:\n"} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@printf "\nDetected OS: %s  |  Default PREFIX: %s  |  SKILL_DIR: %s\n" "$(UNAME_S)" "$(PREFIX)" "$(SKILL_DIR)"
 
 ensure-blood: ## Install Blood toolchain if not already installed
 	@if command -v blood >/dev/null 2>&1; then \
@@ -48,10 +66,27 @@ build-dev: ensure-blood ## Build dev native binary to bin/slack-blood
 	@mkdir -p "$(BIN_DIR)"
 	blood build --dev -o "$(BIN)"
 
-install: build ## Build release binary and install to PREFIX (default: ~/.local/bin)
+install-bin: build ## Build release binary and install to OS-native PREFIX (override with PREFIX=...)
 	@mkdir -p "$(PREFIX)"
-	install -m 0755 "$(BIN)" "$(PREFIX)/slack-blood"
-	@echo "Installed $(PREFIX)/slack-blood"
+	install -m 0755 "$(BIN)" "$(PREFIX)/slack-blood$(BIN_EXT)"
+	@echo "Installed $(PREFIX)/slack-blood$(BIN_EXT)"
+	@case ":$$PATH:" in \
+		*":$(PREFIX):"*) ;; \
+		*) echo "Note: $(PREFIX) is not currently on your PATH." ;; \
+	esac
+
+install-skill: ## Install SKILL.md globally via skills / npx skills (fallback: SKILL_DIR)
+	@if command -v skills >/dev/null 2>&1; then \
+		skills add . -g -y; \
+	elif command -v npx >/dev/null 2>&1 && npx --no-install skills --version >/dev/null 2>&1; then \
+		npx --no-install skills add . -g -y; \
+	else \
+		mkdir -p "$(SKILL_DIR)"; \
+		install -m 0644 skills/slack-blood/SKILL.md "$(SKILL_DIR)/SKILL.md"; \
+		echo "Installed $(SKILL_DIR)/SKILL.md"; \
+	fi
+
+install: install-bin install-skill ## Install release binary (OS-native PREFIX) and agent skill
 
 clean: ## Remove build artifacts (bin/)
 	rm -rf "$(BIN_DIR)"

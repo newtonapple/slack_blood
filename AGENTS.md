@@ -11,7 +11,7 @@ This is a Blood (`0.0.29`) package (`package.blood` + `src/*.blood`, namespace `
 ## Where to Look
 
 - `README.md` — project overview, quick start, CLI & MCP summary, env vars, and benchmark highlights.
-- `SKILL.md` — agent skill instructions for safely using `slack-blood` against Slack workspaces.
+- `skills/slack-blood/SKILL.md` — agent skill instructions for safely using `slack-blood` against Slack workspaces.
 - `docs/architecture.md` — repository file/folder layout, module map, Blood service/layer architecture, rate limiting, caching, streaming, and MCP stdio design.
 - `docs/authentication.md` — credential model (`WorkspaceCredentials` / `WorkspaceMetadata`), 4-tier workspace selection, `SecretStore` (`file` vs macOS `keychain`), CDP capture flow, `dbd_download_scope`, and `--headless=new` auto-refresh.
 - `docs/benchmarks.md` — reproducible offline benchmark harness and `slack-blood` vs `slackcli` comparison.

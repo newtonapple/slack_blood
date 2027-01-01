@@ -15,7 +15,7 @@ A native [Blood](https://blood-lang.org) CLI and 30-tool MCP stdio server for Sl
 - **Built-in 30-tool MCP stdio server (`slack-blood mcp`):** Shares the same credential store, rate limiter, lookup cache, `--fields` projection, redaction, and auto-refresh hooks over strict stdout JSON-RPC.
 - **`--fields` JSON field trimming:** Exact `slackcli`-compatible dot-path projection (`--fields ts,user,channel.name,profile.email`) across all 16 CLI read commands and all 16 MCP read tools while preserving response envelopes.
 - **Streaming & live watch:** Immediate NDJSON `--stream` output on `conversations unread --messages` and `conversations history`, plus incremental `conversations watch` (and bounded `slack_conversations_watch` MCP tool).
-- **Agent-readable CLI docs:** Built-in `slack-blood guide [topic|list]` (12 topics, plain text or `--json`), MCP `slack_guide` tool, and repo-root [SKILL.md](SKILL.md).
+- **Agent-readable CLI docs:** Built-in `slack-blood guide [topic|list]` (12 topics, plain text or `--json`), MCP `slack_guide` tool, and [skills/slack-blood/SKILL.md](skills/slack-blood/SKILL.md).
 - **Browser-auth agent workflows:** Native Slack drafts (`draft`, `list-drafts`, `send-draft`, `delete-draft`), unread catch-up (`conversations unread --messages` with thread pagination), authenticated file downloads (`dbd_download_scope` + manual HTTPS redirect stripping), inline text file reads (`files read`), and 3-step external file uploads.
 
 ---
@@ -36,8 +36,16 @@ make build
 # Run typecheck, offline tests, and linter
 make verify
 
-# Optional: install to ~/.local/bin/slack-blood (override with PREFIX=/path/to/bin)
+# Install release binary to OS-native bin dir (/opt/homebrew/bin or /usr/local/bin on macOS,
+# ~/.local/bin on Linux, %LOCALAPPDATA%\Programs\slack-blood on Windows; override with PREFIX=...)
+# AND install SKILL.md globally via `skills` / `npx skills` (fallback: ~/.agents/skills/slack-blood)
 make install
+
+# Or install binary / skill separately:
+make install-bin PREFIX=/custom/bin
+make install-skill
+# Remote skill install from GitHub:
+npx skills add newtonapple/slack_blood -g
 ```
 
 Or invoke `blood` directly:
@@ -271,7 +279,7 @@ Measured locally on **Apple M3 Max (`Darwin arm64`)** comparing release builds o
 
 ## Documentation
 
-- [SKILL.md](SKILL.md) — Agent skill instructions for discovering and safely operating `slack-blood`
+- [skills/slack-blood/SKILL.md](skills/slack-blood/SKILL.md) — Agent skill instructions for discovering and safely operating `slack-blood`
 - [docs/architecture.md](docs/architecture.md) — Module layout, Blood service/layer architecture, transport, caching, streaming, and MCP design
 - [docs/authentication.md](docs/authentication.md) — Credential types, CDP token capture, Keychain/file secret storage, `dbd_download_scope`, and headless auto-refresh
 - [docs/benchmarks.md](docs/benchmarks.md) — Offline and live read-only benchmark methodology and results vs `slackcli`

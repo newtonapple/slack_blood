@@ -16,7 +16,9 @@ It is ported from [`shaharia-lab/slackcli`](https://github.com/shaharia-lab/slac
 ├── LICENSE                     # MIT License (upstream slackcli + slack-blood)
 ├── Makefile                    # Blood bootstrap, build, install, check, test, and lint targets
 ├── README.md                   # Project overview, auth guide, CLI/MCP reference, and benchmarks
-├── SKILL.md                    # Agent skill doc for operating slack-blood safely
+├── skills/
+│   └── slack-blood/
+│       └── SKILL.md            # Agent skill doc (compatible with `npx skills add`)
 ├── package.blood               # Blood package manifest, dependencies, and capabilities
 ├── package.lock                # Locked Blood package graph
 ├── bin/                        # Compiled native binary output (gitignored; bin/slack-blood)
