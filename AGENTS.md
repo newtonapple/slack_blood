@@ -5,8 +5,8 @@ This is a Blood (`0.0.29`) package (`package.blood` + `src/*.blood`, namespace `
 ## Blood Workflow
 
 - Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
-- Run `blood check`, `blood test --skip-tag network`, and `blood lint` after edits (all auto-sync disk). Require `0` lint findings before committing.
-- Build the binary with `blood build --release -o bin/slack-blood` (`bin/` is gitignored).
+- Run `make verify` (or `blood check`, `blood test --skip-tag network`, `blood lint`) after edits; require `0` lint findings before committing.
+- Build with `make build` (`blood build --release -o bin/slack-blood`; `bin/` is gitignored). `make ensure-blood` installs Blood automatically if absent.
 
 ## Where to Look
 

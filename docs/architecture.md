@@ -14,6 +14,7 @@ It is ported from [`shaharia-lab/slackcli`](https://github.com/shaharia-lab/slac
 .
 ├── AGENTS.md                   # Coding-agent instructions, Blood workflow, and commit conventions
 ├── LICENSE                     # MIT License (upstream slackcli + slack-blood)
+├── Makefile                    # Blood bootstrap, build, install, check, test, and lint targets
 ├── README.md                   # Project overview, auth guide, CLI/MCP reference, and benchmarks
 ├── SKILL.md                    # Agent skill doc for operating slack-blood safely
 ├── package.blood               # Blood package manifest, dependencies, and capabilities

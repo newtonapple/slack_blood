@@ -30,12 +30,23 @@ A native [Blood](https://blood-lang.org) CLI and 30-tool MCP stdio server for Sl
 ### Build
 
 ```bash
+# Automatically installs Blood if missing, then builds bin/slack-blood
+make build
+
+# Run typecheck, offline tests, and linter
+make verify
+
+# Optional: install to ~/.local/bin/slack-blood (override with PREFIX=/path/to/bin)
+make install
+```
+
+Or invoke `blood` directly:
+
+```bash
 blood check
 blood test --skip-tag network
 blood build --release -o bin/slack-blood
 ```
-
-Optionally symlink or copy `bin/slack-blood` onto your `PATH` (for example `~/.local/bin/slack-blood`).
 
 ### Authenticate & Verify
 
@@ -259,11 +270,10 @@ On live Slack API calls, network RTT and Slack's rate-limit pacing (200 ms start
 ## Development
 
 ```bash
-blood check                       # Type, effect, and ownership check
-blood test --skip-tag network     # Full offline test suite (236 tests)
-blood test --tag network          # Unauthenticated api.test network smoke test
-blood lint                        # Static lint checks (0 findings required)
-blood build --release -o bin/slack-blood
+make help                         # List all Makefile targets
+make verify                       # check + offline tests (236) + lint (0 findings)
+make test-network                 # Unauthenticated api.test network smoke test
+make build                        # Build release binary to bin/slack-blood
 ```
 
 ---
