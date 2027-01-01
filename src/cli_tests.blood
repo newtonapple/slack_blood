@@ -178,11 +178,11 @@ test "cli: --help, subcommand --help, --version, and parse errors respect exit c
         assert help_out.contains("Examples:")
         assert std.sys.Stdio.Capture.stderr_text()? == ""
 
-        // --version -> exit 0, stdout has 0.1.1
+        // --version -> exit 0, stdout has 0.2.0
         std.sys.Stdio.Capture.clear_stdout()
         let rc_ver = run_cli_with_store(["--version"], lim)
         assert rc_ver == 0u8
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("0.1.1")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("0.2.0")
 
         // Subcommand --help shows alias set-default on auth use
         std.sys.Stdio.Capture.clear_stdout()
@@ -2804,7 +2804,52 @@ test "cli: slack-blood mcp handles JSON-RPC initialize and tools/list via Stdio.
         assert list_resp.get_view("id") is .Some(v) && v.as_u64() == .Some(2u64)
         if list_resp.get_view("result") is .Some(res) && res.get_view("tools") is .Some(tools) {
             assert tools.is_array()
-            assert tools.len() == 30u64
+            assert tools.len() == 31u64
+        } else {
+            assert false
+        }
+
+        // Also test `mcp --lazy` exposes only 2 compact discovery tools
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"cli-test\",\"version\":\"0.2.0\"}}}\n",
+        )
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+        )
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n",
+        )
+        let rc_lazy = run_cli_with_store(["mcp", "--lazy"], lim)
+        assert rc_lazy == 0u8
+        let lazy_lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lazy_lines.len() == 2u64
+        let lazy_list = std.json.decode<std.json.Value>(lazy_lines[1u64])?
+        if lazy_list.get_view("result") is .Some(lres) && lres.get_view("tools") is .Some(ltools) {
+            assert ltools.is_array()
+            assert ltools.len() == 2u64
+        } else {
+            assert false
+        }
+
+        // Also test SLACK_BLOOD_MCP_LAZY=1 enables lazy mode without --lazy flag
+        std.sys.Env.Test.set(MCP_LAZY_ENV, "1")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"cli-test\",\"version\":\"0.2.0\"}}}\n",
+        )
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+        )
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n",
+        )
+        let rc_env_lazy = run_cli_with_store(["mcp"], lim)
+        assert rc_env_lazy == 0u8
+        let env_lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        let env_list = std.json.decode<std.json.Value>(env_lines[1u64])?
+        if env_list.get_view("result") is .Some(eres) && eres.get_view("tools") is .Some(etools) {
+            assert etools.len() == 2u64
         } else {
             assert false
         }

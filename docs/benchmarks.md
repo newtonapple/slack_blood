@@ -58,7 +58,7 @@ All offline benchmarks use empty temporary config directories (`SLACK_BLOOD_CONF
 | Operation | Median | p95 | Peak RSS |
 |---|---:|---:|---:|
 | `slack-blood guide overview` | **5.91 ms** | 6.93 ms | 2.94 MiB |
-| `slack-blood mcp` (`initialize` + `notifications/initialized` + `tools/list` for 30 tools) | **5.28 ms** | 5.98 ms | — |
+| `slack-blood mcp` (`initialize` + `notifications/initialized` + `tools/list` for 31 tools) | **5.28 ms** | 5.98 ms | — |
 
 ---
 

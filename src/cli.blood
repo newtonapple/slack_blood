@@ -1,7 +1,7 @@
 namespace slack_blood
 
 pub const CLI_NAME: str = "slack-blood"
-pub const CLI_VERSION: str = "0.1.1"
+pub const CLI_VERSION: str = "0.2.0"
 
 priv const NS_PER_MS_CLI: u64 = 1_000_000u64
 
@@ -12,7 +12,7 @@ priv const NS_PER_MS_CLI: u64 = 1_000_000u64
 @derive(cli.Command)
 @cli.Command(
     name: "slack-blood",
-    version: "0.1.1",
+    version: "0.2.0",
     about: "Slack CLI for agents and humans supporting standard tokens and browser session auth.",
     after_help: "Examples:\n  slack-blood guide\n  slack-blood guide list\n  slack-blood auth login --token xoxb-... --workspace-name Acme\n  slack-blood auth login-auto --workspace-url https://acme.slack.com\n  slack-blood auth remove Acme --yes --json\n  slack-blood auth whoami --json\n  slack-blood conversations list --team T01234567 --json --fields id,name\n  slack-blood conversations history #engineering --limit 20 --stream --fields ts,user,text\n  slack-blood conversations unread --messages --stream --fields channel.id,channel.name,messages.text\n  slack-blood conversations watch #incidents --interval 5 --max-events 5 --json --fields ts,user,text\n  slack-blood conversations mark-read C01234567 --ts 1712345678.123456 --yes --json\n  slack-blood messages send @alice -m \"Hello from slack-blood\" --file report.pdf --json\n  slack-blood messages unreact C01234567 1712345678.123456 --emoji thumbsup --json\n  slack-blood messages draft #engineering -m \"Draft update\" --json\n  slack-blood messages send-draft Dr01234567 --yes --json\n  slack-blood files read F01234567 --json --fields id,name,content\n  slack-blood files download F01234567 -o ./report.pdf --json\n  slack-blood users info @alice --json --fields id,name,profile.email\n  slack-blood team info --json --fields id,name,domain\n  slack-blood search messages \"deploy\" --in engineering --json --fields ts,username,text\n  slack-blood search channels \"eng\" --json --fields id,name\n  slack-blood search people \"alice\" --json --fields id,name,profile.email\n  slack-blood mcp",
 )
@@ -674,9 +674,13 @@ pub struct GuideArgs {
 @derive(Copy, cli.Command)
 @cli.Command(
     about: "Run the Slack MCP server over stdio JSON-RPC.",
-    after_help: "Examples:\n  slack-blood mcp",
+    after_help: "Examples:\n  slack-blood mcp\n  slack-blood mcp --lazy\n  SLACK_BLOOD_MCP_LAZY=1 slack-blood mcp",
 )
-pub struct McpArgs {}
+pub struct McpArgs {
+    /// Expose only compact discovery tools (slack_tool_schema, slack_guide) in tools/list;
+    /// keep the remaining 29 Slack API tools unlisted yet directly callable via tools/call.
+    pub lazy: bool = false,
+}
 
 @derive(cli.Command)
 @cli.Command(
@@ -6265,7 +6269,7 @@ priv fn dispatch_cli(
         .Search(.Channels(a)) => handle_search_channels(a, lim, refresher)?,
         .Search(.People(a)) => handle_search_people(a, lim, refresher)?,
         .Guide(a) => handle_guide(a)?,
-        .Mcp(_) => run_mcp_stdio_server(lim, refresher),
+        .Mcp(a) => run_mcp_stdio_server(lim, refresher, a.lazy || mcp_lazy_env_enabled()),
     }
 }
 

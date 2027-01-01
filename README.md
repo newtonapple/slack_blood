@@ -1,6 +1,6 @@
 # slack 🩸
 
-A native [Blood](https://blood-lang.org) CLI and 30-tool MCP stdio server for Slack, ported from [`shaharia-lab/slackcli`](https://github.com/shaharia-lab/slackcli).
+A native [Blood](https://blood-lang.org) CLI and 31-tool MCP stdio server for Slack, ported from [`shaharia-lab/slackcli`](https://github.com/shaharia-lab/slackcli).
 
 `slack-blood` supports both standard Slack OAuth tokens (`xoxb-` / `xoxp-`) and browser session credentials (`xoxc-` / `xoxd-` + optional `dbd`), compiles to a single 6 MiB native binary, trims JSON payloads with `--fields`, streams unread messages and live watches as NDJSON, and embeds a built-in `slack-blood guide` so coding agents can read complete CLI/MCP docs directly from the binary.
 
@@ -12,7 +12,7 @@ A native [Blood](https://blood-lang.org) CLI and 30-tool MCP stdio server for Sl
 
 - **Dual authentication:** Browser session capture via Chromium DevTools Protocol (`auth login-auto`) with SSO/2FA support, plus standard `xoxb-`/`xoxp-` app tokens (`auth login`) and ephemeral environment tokens (`SLACK_BLOOD_TOKEN` / `SLACK_BOT_TOKEN`).
 - **Secure secret storage & automatic headless refresh:** Non-secret metadata in `workspaces.json`, secrets separated into atomic `0600` `secrets.json` or macOS Keychain (`--secret-backend keychain`), and automatic background `--headless=new` token refresh on HTTP 401/403 without popping a browser window.
-- **Built-in 30-tool MCP stdio server (`slack-blood mcp`):** Shares the same credential store, rate limiter, lookup cache, `--fields` projection, redaction, and auto-refresh hooks over strict stdout JSON-RPC.
+- **Built-in 31-tool MCP stdio server (`slack-blood mcp` / `mcp --lazy`):** Supports MCP `2025-06-18`, `2025-11-25`, and `2026-07-28` (`server/discover`), tool `title`s, annotations, `structuredContent`, optional `--lazy` unlisted progressive discovery (`~1.5 KB` upfront vs `~25 KB`), shared rate limiter, lookup cache, `--fields` projection, redaction, and auto-refresh hooks.
 - **`--fields` JSON field trimming:** Exact `slackcli`-compatible dot-path projection (`--fields ts,user,channel.name,profile.email`) across all 16 CLI read commands and all 16 MCP read tools while preserving response envelopes.
 - **Streaming & live watch:** Immediate NDJSON `--stream` output on `conversations unread --messages` and `conversations history`, plus incremental `conversations watch` (and bounded `slack_conversations_watch` MCP tool).
 - **Agent-readable CLI docs:** Built-in `slack-blood guide [topic|list]` (12 topics, plain text or `--json`), MCP `slack_guide` tool, and [skills/slack-blood/SKILL.md](skills/slack-blood/SKILL.md).
@@ -207,23 +207,27 @@ Matches `slackcli` semantics:
 
 ## MCP Server (`slack-blood mcp`)
 
+Supports MCP `2025-06-18`, `2025-11-25`, and stateless `2026-07-28` (`server/discover`), with `serverInfo.title`, tool `title`s, `annotations`, `structuredContent` + `TextContent` fallback, and a 5-minute `CachePolicy` TTL. Server startup is 100% lazy (no config, Keychain, TLS root, or network I/O until the first Slack `tools/call`).
+
 Add `slack-blood` to any MCP stdio host (Claude Desktop, Cursor, Pi, etc.):
 
 ```json
 {
   "mcpServers": {
     "slack-blood": {
-      "command": "/path/to/slack-blood",
-      "args": ["mcp"]
+      "command": "slack-blood",
+      "args": ["mcp", "--lazy"]
     }
   }
 }
 ```
 
-Stdio stdout carries strictly JSON-RPC frames; all tool responses and errors are redacted before output.
+- **Lazy mode (`--lazy` or `SLACK_BLOOD_MCP_LAZY=1`):** `tools/list` exposes only 2 compact discovery tools (`slack_tool_schema` and `slack_guide`, ~1.5 KB instead of ~25 KB — ~94% less prompt overhead). All 29 Slack API tools stay `Unlisted` yet directly callable via `tools/call` after inspecting schemas on demand with `slack_tool_schema`.
+- **Full catalog mode (`slack-blood mcp`):** lists all 31 tools in `tools/list` (recommended when your MCP host already lazily indexes `tools/list` client-side).
+- Stdio stdout carries strictly JSON-RPC frames; all tool responses and errors are redacted before output.
 
-**30 MCP tools:**
-- **Auth & Guide (2):** `slack_auth_whoami`, `slack_guide`
+**31 MCP tools:**
+- **Auth & Discovery (3):** `slack_tool_schema`, `slack_guide`, `slack_auth_whoami`
 - **Conversations (6):** `slack_conversations_list` (with `team_id` & `fields`), `slack_conversations_history`, `slack_conversations_thread`, `slack_conversations_unread`, `slack_conversations_watch` (bounded multi-poll), `slack_conversations_mark_read`
 - **Messages & Drafts (11):** `slack_messages_get`, `slack_messages_send`, `slack_messages_reply`, `slack_messages_edit`, `slack_messages_delete`, `slack_messages_react`, `slack_messages_unreact`, `slack_messages_draft`, `slack_messages_list_drafts`, `slack_messages_send_draft`, `slack_messages_delete_draft`
 - **Search (3):** `slack_search_messages`, `slack_search_channels`, `slack_search_people`
@@ -245,6 +249,7 @@ All 16 read/list/search/unread/watch tools accept the optional `fields` string p
 | `SLACK_BLOOD_BROWSER` | Explicit Chromium/Chrome/Edge/Brave binary path (no fallback scan if set) |
 | `SLACK_BLOOD_BROWSER_PROFILE` | Override owned Chromium profile directory |
 | `SLACK_BLOOD_AUTO_REFRESH` | Set to `0`, `false`, `off`, or `no` to disable automatic headless token refresh |
+| `SLACK_BLOOD_MCP_LAZY` | Set to `1`, `true`, `yes`, or `on` to enable `slack-blood mcp --lazy` unlisted discovery mode |
 | `SSL_CERT_FILE` | Optional custom CA PEM bundle path for TLS verification (e.g., corporate proxy CAs) |
 | `SLACK_BLOOD_TLS_ROOTS` | Set to `system` to force OS Keychain TLS root lookup instead of fast PEM bundle reads |
 
@@ -263,7 +268,7 @@ Measured locally on **Apple M3 Max (`Darwin arm64`)** comparing release builds o
 | Malformed `--fields` fail-fast (median) | **5.64 ms** | 31.15 ms | **5.5x faster** |
 | Peak RSS memory (`auth list --json`) | **3.12 MiB** | 47.78 MiB | **15.3x lower** |
 | `slack-blood guide overview` (median) | **5.91 ms** | — | built-in |
-| `slack-blood mcp` init + `tools/list` (30 tools) | **5.28 ms** | — | built-in |
+| `slack-blood mcp` init + `tools/list` (31 tools) | **5.28 ms** | — | built-in |
 | Live HTTPS peak RSS (all read-only commands) | **14.0–15.6 MiB** | 53.5–56.3 MiB | **3.6–3.9x lower** |
 | Live `auth whoami` / `users info` (median) | **201.2 / 200.2 ms** | 229.6 / 237.2 ms | **1.14–1.18x faster** |
 | Live `users list --limit 25` (+ `--fields`) | **238.7 / 232.0 ms** | 360.0 / 374.6 ms | **1.51–1.61x faster** |

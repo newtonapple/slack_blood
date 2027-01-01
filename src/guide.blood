@@ -44,7 +44,7 @@ Core commands (append --json for machine output, --fields to trim payload):
   files list|info|read|download|upload
   users list|info|whoami   |   team info [--team T...]
   search messages|channels|people <query> [--json --fields ...]
-  mcp                      # Stdio JSON-RPC MCP server (30 tools)
+  mcp [--lazy]             # Stdio JSON-RPC MCP server (31 tools; --lazy lists 2 discovery tools)
 
 Safety & agent laws:
   1. Never print tokens or read ~/.config/slack-blood/ (secrets.json, browser-profile/).
@@ -272,25 +272,27 @@ Envelope preservation (`list_key` table — all other top-level keys stay intact
 
 priv const GUIDE_MCP: str = r#"slack-blood guide: mcp
 
-Run the stdio JSON-RPC MCP server:
-  slack-blood mcp
+Run the stdio JSON-RPC MCP server (supports MCP 2025-06-18, 2025-11-25, and 2026-07-28):
+  slack-blood mcp          # Full catalog: all 31 tools listed in tools/list (best for hosts with client-side lazy indexing)
+  slack-blood mcp --lazy   # Lazy mode: only slack_tool_schema + slack_guide listed (~1.5 KB); 29 Slack tools unlisted yet directly callable (or SLACK_BLOOD_MCP_LAZY=1)
 
 Client config snippet (Claude Desktop / Cursor / pi / MCP hosts):
   {
     "mcpServers": {
       "slack-blood": {
         "command": "slack-blood",
-        "args": ["mcp"]
+        "args": ["mcp", "--lazy"]
       }
     }
   }
+  - Omit "--lazy" if your MCP host already lazily indexes tools/list on the client side.
   - Stdout carries strictly MCP JSON-RPC frames; fatal transport/init diagnostics go to stderr (redacted).
   - Read tools accept an optional `fields` string (same dot-path syntax as CLI `--fields`).
   - All Slack tools support optional `workspace` override and automatic headless browser session refresh.
 
-Complete 30-tool catalog:
-  Auth & Guide (2):
-    slack_auth_whoami               slack_guide
+Complete 31-tool catalog:
+  Auth & Discovery (3):
+    slack_tool_schema               slack_guide                     slack_auth_whoami
   Conversations (6):
     slack_conversations_list        slack_conversations_history     slack_conversations_thread
     slack_conversations_unread      slack_conversations_watch       slack_conversations_mark_read
@@ -415,7 +417,7 @@ pub fn guide_topics() -> Vec<GuideTopic> {
         },
         GuideTopic {
             name: "mcp",
-            summary: "MCP stdio JSON-RPC setup and complete 30-tool catalog",
+            summary: "MCP stdio JSON-RPC setup, --lazy mode, and complete 31-tool catalog",
             body: GUIDE_MCP,
         },
         GuideTopic {

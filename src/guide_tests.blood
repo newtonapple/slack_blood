@@ -46,8 +46,10 @@ test "guide: find_guide_topic trims, matches case-insensitively, and returns Non
     assert upper.name == "mcp"
     assert upper.body.contains("slack_conversations_watch")
     assert upper.body.contains("slack_guide")
+    assert upper.body.contains("slack_tool_schema")
+    assert upper.body.contains("--lazy")
     assert upper.body.contains("slack_files_list")
-    assert upper.body.contains("30-tool")
+    assert upper.body.contains("31-tool")
 
     let .Some(mixed) = find_guide_topic("StReAmInG") else {
         assert false

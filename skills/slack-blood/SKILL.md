@@ -35,7 +35,7 @@ slack-blood guide <topic>         # auth, conversations, streaming, messages, fi
 slack-blood <group> <cmd> --help  # authoritative flags for any subcommand
 ```
 
-When running through MCP (`slack-blood mcp`), call `slack_guide` for the same built-in documentation.
+When running through MCP (`slack-blood mcp` or `slack-blood mcp --lazy`), call `slack_guide` for built-in documentation and `slack_tool_schema` to inspect tool names and exact `inputSchema` definitions on demand.
 
 ## 3. Read & monitor efficiently
 

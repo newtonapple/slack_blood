@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This is a Blood (`0.0.29`) package (`package.blood` + `src/*.blood`, namespace `slack_blood`) that compiles to a native CLI and 30-tool MCP stdio server (`bin/slack-blood`).
+This is a Blood (`0.0.29`) package (`package.blood` + `src/*.blood`, namespace `slack_blood`) that compiles to a native CLI and 31-tool MCP stdio server (`bin/slack-blood`).
 
 ## Blood Workflow
 

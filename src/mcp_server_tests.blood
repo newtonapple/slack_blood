@@ -233,9 +233,9 @@ priv fn mcp_test_parse_tool_text_json(
 // 1. Catalog Validation & tools/list
 // ============================================================================
 
-test "mcp: build_mcp_catalog validates and tools/list exposes all 30 tools" {
+test "mcp: build_mcp_catalog validates and tools/list exposes all 31 tools with titles and serverInfo.title" {
     let catalog = build_mcp_catalog()?
-    assert catalog.tools().len() == 30u64
+    assert catalog.tools().len() == 31u64
 
     let cfg = http.ClientStubConfig { default_reply: .None }
     provide {
@@ -269,7 +269,13 @@ test "mcp: build_mcp_catalog validates and tools/list exposes all 30 tools" {
 
         let init_resp = std.json.Value.parse(lines[0u64])?
         assert init_resp.get_view("id") is .Some(id1) && id1.as_u64() == .Some(1u64)
-        assert init_resp.get_view("result") is .Some(_)
+        let .Some(init_res) = init_resp.get_view("result") else {
+            assert false
+            return
+        }
+        assert init_res.get_view("serverInfo") is .Some(si)
+            && si.get_view("title") is .Some(sit)
+            && sit.as_str() == .Some("Slack (slack-blood)")
 
         let list_resp = std.json.Value.parse(lines[1u64])?
         assert list_resp.get_view("id") is .Some(id2) && id2.as_u64() == .Some(2u64)
@@ -281,9 +287,10 @@ test "mcp: build_mcp_catalog validates and tools/list exposes all 30 tools" {
             assert false
             return
         }
-        assert tools_arr.len() == 30u64
+        assert tools_arr.len() == 31u64
 
         let expected: Vec<str> = [
+            "slack_tool_schema",
             "slack_guide",
             "slack_auth_whoami",
             "slack_conversations_list",
@@ -351,6 +358,11 @@ test "mcp: build_mcp_catalog validates and tools/list exposes all 30 tools" {
             let name = name_val.as_str() ?? ""
             seen.insert(name.clone())
 
+            // Every tool must expose a human-readable title (MCP 2025-06-18+).
+            assert tool.get_view("title") is .Some(title_val)
+                && title_val.as_str() is .Some(title_str)
+                && !title_str.trim().is_empty()
+
             // Every tool must expose valid object inputSchema.
             let .Some(schema) = tool.get_view("inputSchema") else {
                 assert false
@@ -365,6 +377,15 @@ test "mcp: build_mcp_catalog validates and tools/list exposes all 30 tools" {
                 assert props.get_view("topic") is .Some(tp)
                     && tp.get_view("type") is .Some(tt)
                     && tt.as_str() == .Some("string")
+                assert tool.get_view("annotations") is .Some(ann)
+                    && ann.get_view("readOnlyHint") is .Some(ro)
+                    && ro.as_bool() == .Some(true)
+                    && ann.get_view("openWorldHint") is .Some(ow)
+                    && ow.as_bool() == .Some(false)
+            } else if name == "slack_tool_schema" {
+                assert props.get_view("tools") is .Some(tp)
+                    && tp.get_view("type") is .Some(tt)
+                    && tt.as_str() == .Some("array")
                 assert tool.get_view("annotations") is .Some(ann)
                     && ann.get_view("readOnlyHint") is .Some(ro)
                     && ro.as_bool() == .Some(true)
@@ -2584,5 +2605,215 @@ test "mcp: search_channels, search_people, team_info, files_list, and files_read
         assert mcp_test_req_body(reqs[3u64])?.contains("team=TGRID9999")
         assert reqs[5u64].url.contains("files.list")
         assert mcp_test_req_body(reqs[5u64])?.contains("channel=C01234567")
+    }
+}
+
+test "mcp: lazy mode lists only 2 discovery tools, inspects schemas on demand, and invokes unlisted tools" {
+    let lazy_catalog = build_mcp_catalog(true)?
+    assert lazy_catalog.tools().len() == 31u64
+
+    let replies: Vec<http.StubReply> = [
+        mcp_test_json_reply(
+            r#"{"ok":true,"team_id":"TACME0001","team":"Acme","user":"alice","user_id":"U01234567"}"#,
+        )?,
+    ]
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        RefreshLockIo.Mem,
+        McpTestNoopRefreshHooks,
+        http.Client.Stub(http.ClientStubConfig { default_reply: .None }),
+        McpTestScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/mcp_lazy_cfg")
+        mcp_test_seed_standard_ws(
+            "/mcp_lazy_cfg",
+            "acme",
+            "TACME0001",
+            "Acme",
+            "U01234567",
+            "xoxp-user-lazy",
+            .User,
+        )?
+
+        std.sys.Stdio.Capture.feed_text(mcp_test_init_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_initialized_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_tools_list_line(2u64))
+        // id=3: list all 31 tool summaries compactly (no inputSchema)
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(3u64, "slack_tool_schema", "{}"),
+        )
+        // id=4: search by substring query
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(4u64, "slack_tool_schema", r#"{"query":"draft"}"#),
+        )
+        // id=5: fetch exact schema for specific tool + report partial missing
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                5u64,
+                "slack_tool_schema",
+                r#"{"tools":["slack_search_messages","slack_nonexistent"]}"#,
+            ),
+        )
+        // id=6: all-unknown tools returns isError=true
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                6u64,
+                "slack_tool_schema",
+                r#"{"tools":["slack_nope"]}"#,
+            ),
+        )
+        // id=7: directly invoke unlisted tool slack_auth_whoami
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(7u64, "slack_auth_whoami", "{}"),
+        )
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        let rc = run_mcp_stdio_server(lim, refresher, true)
+        assert rc == 0u8
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 7u64
+
+        // init instructions mention lazy mode
+        let init_resp = std.json.Value.parse(lines[0u64])?
+        assert init_resp.get_view("result") is .Some(ir)
+            && ir.get_view("instructions") is .Some(ins)
+            && ins.as_str() is .Some(ins_s)
+            && ins_s.contains("lazy mode")
+
+        // tools/list returns ONLY 2 listed discovery tools
+        let list_resp = std.json.Value.parse(lines[1u64])?
+        let .Some(list_res) = list_resp.get_view("result") else {
+            assert false
+            return
+        }
+        let .Some(tools_arr) = list_res.get_view("tools") else {
+            assert false
+            return
+        }
+        assert tools_arr.len() == 2u64
+        assert tools_arr.at_view(0u64) is .Some(t0)
+            && t0.get_view("name") is .Some(n0)
+            && n0.as_str() == .Some("slack_tool_schema")
+        assert tools_arr.at_view(1u64) is .Some(t1)
+            && t1.get_view("name") is .Some(n1)
+            && n1.as_str() == .Some("slack_guide")
+
+        // id=3: compact list has all 31 tools, without inputSchema
+        let (e3, r3) = mcp_test_parse_tool_text_json(lines[2u64])?
+        assert !e3
+        assert r3.get_view("total_tools") is .Some(tt3) && tt3.as_u64() == .Some(31u64)
+        assert r3.get_view("matched_count") is .Some(mc3) && mc3.as_u64() == .Some(31u64)
+        assert r3.get_view("tools") is .Some(ts3)
+            && ts3.at_view(0u64) is .Some(e0)
+            && e0.get_view("inputSchema") is .None
+
+        // id=4: query="draft" matches the 4 draft tools
+        let (e4, r4) = mcp_test_parse_tool_text_json(lines[3u64])?
+        assert !e4
+        assert r4.get_view("matched_count") is .Some(mc4) && mc4.as_u64() == .Some(4u64)
+
+        // id=5: specific tools[] returns inputSchema + missing[]
+        let (e5, r5) = mcp_test_parse_tool_text_json(lines[4u64])?
+        assert !e5
+        assert r5.get_view("matched_count") is .Some(mc5) && mc5.as_u64() == .Some(1u64)
+        assert r5.get_view("tools") is .Some(ts5)
+            && ts5.at_view(0u64) is .Some(sm)
+            && sm.get_view("name") is .Some(smn)
+            && smn.as_str() == .Some("slack_search_messages")
+            && sm.get_view("inputSchema") is .Some(sschema)
+            && sschema.get_view("properties") is .Some(sprops)
+            && sprops.get_view("from_user") is .Some(_)
+        assert r5.get_view("missing") is .Some(miss)
+            && miss.at_view(0u64) is .Some(m0)
+            && m0.as_str() == .Some("slack_nonexistent")
+
+        // id=6: unknown-only returns error
+        let (e6, _) = mcp_test_parse_tool_text_json(lines[5u64])?
+        assert e6
+
+        // id=7: unlisted tool slack_auth_whoami executes cleanly
+        let (e7, r7) = mcp_test_parse_tool_text_json(lines[6u64])?
+        assert !e7
+        assert r7.get_view("workspace_id") is .Some(wid) && wid.as_str() == .Some("TACME0001")
+        assert http.ClientStubCtrl.requests().len() == 1u64
+    }
+}
+
+test "mcp: 2026-07-28 stateless server/discover returns CachePolicy TTL and serverInfo.title" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        RefreshLockIo.Mem,
+        McpTestNoopRefreshHooks,
+        http.Client.Stub(http.ClientStubConfig { default_reply: .None }),
+    } {
+        std.sys.Stdio.Capture.feed_text(
+            r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+        )
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+        )
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"slack_tool_schema","arguments":{"tools":["slack_guide"]}}}"#,
+        )
+        std.sys.Stdio.Capture.feed_text("\n")
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        let rc = run_mcp_stdio_server(lim, refresher, true)
+        assert rc == 0u8
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 3u64
+
+        let disc = std.json.Value.parse(lines[0u64])?
+        let .Some(dres) = disc.get_view("result") else {
+            assert false
+            return
+        }
+        assert dres.get_view("ttlMs") is .Some(ttl) && ttl.as_u64() == .Some(300_000u64)
+        assert dres.get_view("cacheScope") is .Some(cs) && cs.as_str() == .Some("private")
+        assert dres.get_view("_meta") is .Some(meta)
+            && meta.get_view("io.modelcontextprotocol/serverInfo") is .Some(si)
+            && si.get_view("title") is .Some(sit)
+            && sit.as_str() == .Some("Slack (slack-blood)")
+
+        let tlist = std.json.Value.parse(lines[1u64])?
+        assert tlist.get_view("result") is .Some(tlr)
+            && tlr.get_view("ttlMs") is .Some(ttl2)
+            && ttl2.as_u64() == .Some(300_000u64)
+            && tlr.get_view("tools") is .Some(tlarr)
+            && tlarr.len() == 2u64
+
+        let tcall = std.json.Value.parse(lines[2u64])?
+        assert tcall.get_view("result") is .Some(tcr)
+            && tcr.get_view("structuredContent") is .Some(sc)
+            && sc.get_view("matched_count") is .Some(mc)
+            && mc.as_u64() == .Some(1u64)
     }
 }

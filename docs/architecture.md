@@ -30,7 +30,7 @@ It is ported from [`shaharia-lab/slackcli`](https://github.com/shaharia-lab/slac
     ├── main.blood              # Entrypoint providing live OS, FastTlsRoots, HTTP Decompress, MCP, refresh
     ├── tls_roots.blood         # Fast PEM TLS root loader (/etc/ssl/cert.pem, SSL_CERT_FILE, fallback)
     ├── cli.blood               # CLI subcommands, flag parsing, NDJSON --stream, watch, SecretStoreRouter
-    ├── mcp_server.blood        # 30-tool MCP stdio JSON-RPC server
+    ├── mcp_server.blood        # 31-tool MCP stdio JSON-RPC server (eager & --lazy unlisted modes)
     ├── guide.blood             # Built-in 12-topic `slack-blood guide` engine
     ├── json_fields.blood       # `--fields` dot-path parser and envelope-preserving JSON projector
     ├── slack_client.blood      # Dual-auth Slack HTTP transport, rate limiter, retry split
@@ -89,7 +89,7 @@ It is ported from [`shaharia-lab/slackcli`](https://github.com/shaharia-lab/slac
 | `json_fields.blood` | `slackcli`-compatible `--fields` dot-path parser, field-tree builder, envelope-preserving JSON projection, pretty/NDJSON encoding | `json_fields_tests.blood` |
 | `guide.blood` | Built-in 12-topic `slack-blood guide` engine (`GuideTopic`, `find_guide_topic`, `format_guide_list`) | `guide_tests.blood` |
 | `cli.blood` | `@derive(cli.Command)` CLI tree, `SecretStoreRouter`, `AutoLoginRunner`, `SessionRefreshHooks.Live`, all command handlers, NDJSON `--stream` & `watch`, structured stderr errors | `cli_tests.blood` |
-| `mcp_server.blood` | 30-tool MCP stdio JSON-RPC server over `mcp` + `mcp.stdio`, `fields` projection, bounded `slack_conversations_watch`, `slack_guide`, output redaction | `mcp_server_tests.blood` |
+| `mcp_server.blood` | 31-tool MCP stdio JSON-RPC server (`2025-06-18`/`2025-11-25`/`2026-07-28`), `title`s, `CachePolicy`, `structuredContent`, `--lazy` unlisted progressive discovery (`slack_tool_schema`), `fields` projection, bounded `slack_conversations_watch`, `slack_guide`, output redaction | `mcp_server_tests.blood` |
 
 ---
 
@@ -98,7 +98,7 @@ It is ported from [`shaharia-lab/slackcli`](https://github.com/shaharia-lab/slac
 ```mermaid
 flowchart TD
     User["User / Coding Agent"] --> CLI["cli.blood (CLI subcommands)"]
-    User --> MCP["mcp_server.blood (30 MCP stdio tools)"]
+    User --> MCP["mcp_server.blood (31 MCP stdio tools; --lazy mode)"]
 
     CLI --> Guide["guide.blood (12 offline topics)"]
     MCP --> Guide

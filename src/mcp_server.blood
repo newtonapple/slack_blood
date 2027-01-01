@@ -655,6 +655,13 @@ priv struct GuideToolArgs {
 }
 
 @derive(std.Json)
+priv struct ToolSchemaToolArgs {
+    pub tools: Option<Vec<str>> = .None,
+    pub query: Option<str> = .None,
+    pub include_schemas: Option<bool> = .None,
+}
+
+@derive(std.Json)
 priv struct ConversationsListToolArgs {
     types: Option<str> = .None,
     limit: Option<u64> = .None,
@@ -1115,8 +1122,59 @@ priv struct McpFilesUploadResult {
 }
 
 // ============================================================================
-// 5. MCP Tool Catalog (30 Tools)
+// 5. MCP Tool Catalog (31 Tools, Eager & Lazy Modes)
 // ============================================================================
+
+pub const MCP_LAZY_ENV: str = "SLACK_BLOOD_MCP_LAZY"
+pub const MCP_CACHE_TTL_SECS: i64 = 300i64
+
+/// Returns true when `SLACK_BLOOD_MCP_LAZY` is set to a truthy value
+/// (`1`, `true`, `yes`, or `on`, case-insensitive).
+pub fn mcp_lazy_env_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(MCP_LAZY_ENV) {
+        .Some(raw) => {
+            let v = std.text.ascii_lower_str(raw.trim())
+            v == "1" || v == "true" || v == "yes" || v == "on"
+        }
+        .None => false,
+    }
+}
+
+priv struct McpToolSpec {
+    pub name: str,
+    pub title: str,
+    pub description: str,
+    pub schema_json: str,
+    pub annotations: mcp.Tool.Annotations,
+    pub eager_in_lazy_mode: bool = false,
+}
+
+@derive(Copy, std.Json)
+priv struct McpToolAnnotationsJson {
+    pub read_only: bool,
+    pub destructive: bool,
+    pub idempotent: bool,
+    pub open_world: bool,
+}
+
+@derive(std.Json)
+priv struct McpToolSchemaEntryJson {
+    pub name: str,
+    pub title: str,
+    pub description: str,
+    pub annotations: McpToolAnnotationsJson,
+    @std.Json(rename: "inputSchema", omit_empty)
+    pub input_schema: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+priv struct McpToolSchemaResult {
+    pub total_tools: u64,
+    pub matched_count: u64,
+    pub tools: Vec<McpToolSchemaEntryJson>,
+    @std.Json(omit_empty)
+    pub missing: Option<Vec<str>> = .None,
+}
 
 priv fn mcp_ann_local_read_only() -> mcp.Tool.Annotations {
     mcp.Tool.Annotations {
@@ -1163,200 +1221,256 @@ priv fn mcp_ann_destructive(idempotent: bool) -> mcp.Tool.Annotations {
     }
 }
 
-priv fn mcp_make_tool(
-    name: str,
-    description: str,
-    schema_json: str,
-    annotations: mcp.Tool.Annotations,
-) -> mcp.Tool fails { mcp.Error } {
-    let schema = mcp.Schema.parse(schema_json)?
-    mcp.Tool.new(name.clone(), description.clone(), move schema).with_annotations(annotations.clone())
+priv fn mcp_tool_definitions() -> Vec<McpToolSpec> {
+    [
+        McpToolSpec {
+            name: "slack_tool_schema",
+            title: "Inspect Slack Tool Schema",
+            description: "Offline discovery tool for inspecting available slack_* MCP tools and fetching exact JSON inputSchema definitions on demand (especially useful in --lazy mode).",
+            schema_json: r#"{"type":"object","properties":{"tools":{"type":"array","items":{"type":"string"},"description":"Specific slack_* tool names to fetch full schemas for."},"query":{"type":"string","description":"Optional case-insensitive substring filter across tool name, title, and description when tools is omitted."},"include_schemas":{"type":"boolean","description":"Include full inputSchema when listing/searching without tools[] (default false; always true when tools[] is specified)."}}}"#,
+            annotations: mcp_ann_local_read_only(),
+            eager_in_lazy_mode: true,
+        },
+        McpToolSpec {
+            name: "slack_guide",
+            title: "Read Slack Guide",
+            description: "Read built-in slack-blood agent documentation offline (no auth or network required). Pass topic='list' for available topics.",
+            schema_json: r#"{"type":"object","properties":{"topic":{"type":"string","description":"Guide topic name (default 'overview'), or 'list' to list all topics."}}}"#,
+            annotations: mcp_ann_local_read_only(),
+            eager_in_lazy_mode: true,
+        },
+        McpToolSpec {
+            name: "slack_auth_whoami",
+            title: "Verify Active Workspace",
+            description: "Verify the active Slack credentials via auth.test and return workspace identity.",
+            schema_json: r#"{"type":"object","properties":{"workspace":{"type":"string","description":"Optional workspace profile name, workspace ID, or workspace name."}}}"#,
+            annotations: mcp_ann_read_only(),
+        },
+        McpToolSpec {
+            name: "slack_conversations_list",
+            title: "List Conversations",
+            description: "List Slack channels, private channels, group DMs, and direct messages with pagination cursor.",
+            schema_json: r#"{"type":"object","properties":{"types":{"type":"string","description":"Comma-separated types (public_channel,private_channel,mpim,im)."},"limit":{"type":"integer","minimum":1,"maximum":1000,"description":"Maximum conversations per page (default 100)."},"exclude_archived":{"type":"boolean","description":"Exclude archived conversations (default false)."},"cursor":{"type":"string","description":"Pagination cursor from a previous response."},"team_id":{"type":"string","description":"Optional Enterprise Grid workspace/team ID (T...)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
+            annotations: mcp_ann_read_only(),
+        },
+        McpToolSpec {
+            name: "slack_conversations_history",
+            title: "Read Conversation History",
+            description: "Read chronological (oldest-first) messages from a Slack channel or DM, with resolved mentions and formatted_text.",
+            schema_json: r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, @user handle, or Slack channel URL."},"limit":{"type":"integer","minimum":1,"description":"Maximum messages to fetch (default 20)."},"oldest":{"type":"string","description":"Exclusive lower Slack timestamp bound or epoch seconds."},"latest":{"type":"string","description":"Upper Slack timestamp bound or epoch seconds."},"exclude_replies":{"type":"boolean","description":"Exclude threaded replies from channel history (default false)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
+            annotations: mcp_ann_read_only(),
+        },
+        McpToolSpec {
+            name: "slack_conversations_thread",
+            title: "Read Thread Replies",
+            description: "Read chronological replies in a Slack thread from channel + thread_ts or a Slack message permalink URL.",
+            schema_json: r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"thread_ts":{"type":"string","description":"Thread parent or reply timestamp (optional when channel is a message URL)."},"limit":{"type":"integer","minimum":1,"description":"Maximum replies to fetch (default 100)."},"oldest":{"type":"string","description":"Exclusive lower timestamp bound."},"latest":{"type":"string","description":"Upper timestamp bound."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
+            annotations: mcp_ann_read_only(),
+        },
+        McpToolSpec {
+            name: "slack_conversations_unread",
+            title: "List Unread Conversations",
+            description: "List unread Slack conversations and threads, optionally fetching unread messages (include_messages=true requires browser auth).",
+            schema_json: r#"{"type":"object","properties":{"types":{"type":"string","description":"Comma-separated filter: channels,dms,groups (default channels,dms,groups)."},"include_messages":{"type":"boolean","description":"Fetch unread messages and followed threads (requires browser auth, default false)."},"max_conversations":{"type":"integer","minimum":1,"description":"Maximum unread conversations to fetch messages for when include_messages=true (default 10)."},"limit":{"type":"integer","minimum":1,"maximum":999,"description":"Maximum messages per conversation/thread when include_messages=true (default 20)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
+            annotations: mcp_ann_read_only(),
+        },
+        McpToolSpec {
+            name: "slack_conversations_watch",
+            title: "Watch Conversation",
+            description: "Bounded poll/watch of a Slack channel, DM, or thread for new messages strictly newer than oldest, returning enriched messages and next_oldest cursor.",
+            schema_json: r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, @user handle, or Slack URL."},"thread_ts":{"type":"string","description":"Optional thread parent timestamp to watch a specific thread."},"oldest":{"type":"string","description":"Exclusive lower Slack timestamp bound or epoch seconds (seeds from latest when omitted)."},"interval_secs":{"type":"integer","minimum":1,"maximum":30,"description":"Seconds between polls (default 2, min 1, max 30)."},"max_polls":{"type":"integer","minimum":1,"maximum":30,"description":"Maximum poll iterations (default 1, min 1, max 30)."},"max_events":{"type":"integer","minimum":1,"maximum":200,"description":"Maximum new messages to collect (default 50, min 1, max 200)."},"exclude_replies":{"type":"boolean","description":"Exclude threaded replies in channel watch mode (default false)."},"exclude_self":{"type":"boolean","description":"Exclude messages authored by the authenticated user (default false)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
+            annotations: mcp_ann_read_only(),
+        },
+        McpToolSpec {
+            name: "slack_conversations_mark_read",
+            title: "Mark Conversation Read",
+            description: "Mark a Slack conversation read up to a message timestamp via conversations.mark (accepts channel + ts or message permalink URL).",
+            schema_json: r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"ts":{"type":"string","description":"Message timestamp to mark as read (optional when channel is a message URL)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
+            annotations: mcp_ann_write_idempotent(),
+        },
+        McpToolSpec {
+            name: "slack_messages_get",
+            title: "Get Message",
+            description: "Fetch a single Slack message by channel + ts or Slack message permalink URL, with resolved mentions and formatted_text.",
+            schema_json: r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"ts":{"type":"string","description":"Message timestamp (optional when channel is a message permalink URL)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
+            annotations: mcp_ann_read_only(),
+        },
+        McpToolSpec {
+            name: "slack_messages_send",
+            title: "Send Message",
+            description: "Send a Slack text message or upload local files (with optional initial comment) to a channel, #channel, @user DM, or URL.",
+            schema_json: r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, @user handle, user ID, or Slack URL."},"text":{"type":"string","description":"Message text (or initial comment when file_paths is provided)."},"file_paths":{"type":"array","items":{"type":"string"},"description":"Optional local file paths to upload to the target conversation."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
+            annotations: mcp_ann_write_append(),
+        },
+        McpToolSpec {
+            name: "slack_messages_reply",
+            title: "Reply in Thread",
+            description: "Reply to a Slack thread using channel + thread_ts or a Slack message permalink URL.",
+            schema_json: r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"thread_ts":{"type":"string","description":"Thread parent or reply timestamp (optional when channel is a message URL)."},"text":{"type":"string","description":"Reply message text."},"broadcast":{"type":"boolean","description":"Also post reply to the channel (default false)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel","text"]}"#,
+            annotations: mcp_ann_write_append(),
+        },
+        McpToolSpec {
+            name: "slack_messages_edit",
+            title: "Edit Message",
+            description: "Edit an existing Slack message via chat.update (with parse=none to preserve mrkdwn links).",
+            schema_json: r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"ts":{"type":"string","description":"Message timestamp (optional when channel is a message URL)."},"text":{"type":"string","description":"Replacement message text."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel","text"]}"#,
+            annotations: mcp_ann_write_idempotent(),
+        },
+        McpToolSpec {
+            name: "slack_messages_delete",
+            title: "Delete Message",
+            description: "Delete a Slack message via chat.delete (idempotent if already deleted).",
+            schema_json: r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"ts":{"type":"string","description":"Message timestamp (optional when channel is a message URL)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
+            annotations: mcp_ann_destructive(true),
+        },
+        McpToolSpec {
+            name: "slack_messages_react",
+            title: "Add Reaction",
+            description: "Add an emoji reaction to a Slack message (optional surrounding colons are stripped).",
+            schema_json: r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"ts":{"type":"string","description":"Message timestamp (optional when channel is a message URL)."},"emoji":{"type":"string","description":"Emoji name, with or without surrounding colons (e.g. thumbsup or :thumbsup:)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel","emoji"]}"#,
+            annotations: mcp_ann_write_append(),
+        },
+        McpToolSpec {
+            name: "slack_messages_unreact",
+            title: "Remove Reaction",
+            description: "Remove an emoji reaction from a Slack message via reactions.remove (optional surrounding colons are stripped).",
+            schema_json: r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"ts":{"type":"string","description":"Message timestamp (optional when channel is a message URL)."},"emoji":{"type":"string","description":"Emoji name to remove, with or without surrounding colons (e.g. thumbsup or :thumbsup:)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel","emoji"]}"#,
+            annotations: mcp_ann_write_idempotent(),
+        },
+        McpToolSpec {
+            name: "slack_messages_draft",
+            title: "Create Draft",
+            description: "Create a native Slack draft in a channel, DM, or thread (requires browser authentication).",
+            schema_json: r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, @user handle, or Slack URL."},"text":{"type":"string","description":"Draft mrkdwn text (converted to rich_text blocks)."},"thread_ts":{"type":"string","description":"Optional parent thread timestamp for a thread draft."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel","text"]}"#,
+            annotations: mcp_ann_write_append(),
+        },
+        McpToolSpec {
+            name: "slack_messages_list_drafts",
+            title: "List Drafts",
+            description: "List active native Slack drafts (requires browser authentication).",
+            schema_json: r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"description":"Maximum drafts to return (default 100)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
+            annotations: mcp_ann_read_only(),
+        },
+        McpToolSpec {
+            name: "slack_messages_send_draft",
+            title: "Send Draft",
+            description: "Send an existing native Slack draft by draft_id and delete it afterwards (requires browser authentication).",
+            schema_json: r#"{"type":"object","properties":{"draft_id":{"type":"string","description":"Slack draft ID (e.g. Dr...)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["draft_id"]}"#,
+            annotations: mcp_ann_write_append(),
+        },
+        McpToolSpec {
+            name: "slack_messages_delete_draft",
+            title: "Delete Draft",
+            description: "Delete a native Slack draft by draft_id (requires browser authentication).",
+            schema_json: r#"{"type":"object","properties":{"draft_id":{"type":"string","description":"Slack draft ID (e.g. Dr...)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["draft_id"]}"#,
+            annotations: mcp_ann_destructive(false),
+        },
+        McpToolSpec {
+            name: "slack_search_messages",
+            title: "Search Messages",
+            description: "Search Slack messages across channels and users (requires user token or browser auth; bot tokens are rejected).",
+            schema_json: r#"{"type":"object","properties":{"query":{"type":"string","description":"Search query text (required unless in_channel or from_user is provided)."},"in_channel":{"type":"string","description":"Filter by channel (appends in:<channel>)."},"from_user":{"type":"string","description":"Filter by author (appends from:<user>)."},"limit":{"type":"integer","minimum":1,"description":"Matches per page (default 20)."},"page":{"type":"integer","minimum":1,"description":"1-based page number (default 1)."},"sort":{"type":"string","enum":["timestamp","score"],"description":"Sort field (default timestamp)."},"sort_dir":{"type":"string","enum":["desc","asc"],"description":"Sort direction (default desc)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
+            annotations: mcp_ann_read_only(),
+        },
+        McpToolSpec {
+            name: "slack_search_channels",
+            title: "Search Channels",
+            description: "Search Slack channels by name, topic, or purpose (uses search.modules on browser auth, filtered conversations.list on standard auth).",
+            schema_json: r#"{"type":"object","properties":{"query":{"type":"string","description":"Channel search query text."},"limit":{"type":"integer","minimum":1,"description":"Maximum matching channels to return (default 20)."},"team_id":{"type":"string","description":"Optional Enterprise Grid workspace/team ID (T...)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["query"]}"#,
+            annotations: mcp_ann_read_only(),
+        },
+        McpToolSpec {
+            name: "slack_search_people",
+            title: "Search People",
+            description: "Search Slack workspace people by name, real name, display name, or email (uses search.modules on browser auth, filtered users.list on standard auth).",
+            schema_json: r#"{"type":"object","properties":{"query":{"type":"string","description":"People search query text."},"limit":{"type":"integer","minimum":1,"description":"Maximum matching people to return (default 20)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["query"]}"#,
+            annotations: mcp_ann_read_only(),
+        },
+        McpToolSpec {
+            name: "slack_users_list",
+            title: "List Users",
+            description: "List Slack workspace users filtered by account status (all, active, or deactivated).",
+            schema_json: r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"description":"Maximum users to return (default 200)."},"status":{"type":"string","enum":["all","active","deactivated"],"description":"Account status filter (default all)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
+            annotations: mcp_ann_read_only(),
+        },
+        McpToolSpec {
+            name: "slack_users_info",
+            title: "Get User Info",
+            description: "Fetch a Slack user profile and account_status by user ID (U...), @handle, or email address.",
+            schema_json: r#"{"type":"object","properties":{"user":{"type":"string","description":"Slack user ID (U.../W...), @handle, or email address."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["user"]}"#,
+            annotations: mcp_ann_read_only(),
+        },
+        McpToolSpec {
+            name: "slack_team_info",
+            title: "Get Team Info",
+            description: "Fetch Slack workspace/team metadata via team.info (supports optional Enterprise Grid team_id).",
+            schema_json: r#"{"type":"object","properties":{"team_id":{"type":"string","description":"Optional Enterprise Grid workspace/team ID (T...)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
+            annotations: mcp_ann_read_only(),
+        },
+        McpToolSpec {
+            name: "slack_files_list",
+            title: "List Files",
+            description: "List Slack files via files.list, optionally filtered by channel ID, #channel, @user, or Slack URL.",
+            schema_json: r#"{"type":"object","properties":{"channel":{"type":"string","description":"Optional channel ID, #channel name, @user handle, or Slack URL."},"count":{"type":"integer","minimum":1,"description":"Number of files per page (default 20)."},"page":{"type":"integer","minimum":1,"description":"1-based page number (default 1)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
+            annotations: mcp_ann_read_only(),
+        },
+        McpToolSpec {
+            name: "slack_files_info",
+            title: "Get File Info",
+            description: "Fetch Slack file metadata by file ID (F...) or Slack file URL.",
+            schema_json: r#"{"type":"object","properties":{"file":{"type":"string","description":"Slack file ID (F...) or Slack file URL."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["file"]}"#,
+            annotations: mcp_ann_read_only(),
+        },
+        McpToolSpec {
+            name: "slack_files_read",
+            title: "Read Text File",
+            description: "Read a textual Slack file's content by file ID (F...) or Slack file URL (10 MiB cap; rejects binary files).",
+            schema_json: r#"{"type":"object","properties":{"file":{"type":"string","description":"Slack file ID (F...) or Slack file URL."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["file"]}"#,
+            annotations: mcp_ann_read_only(),
+        },
+        McpToolSpec {
+            name: "slack_files_download",
+            title: "Download File",
+            description: "Download a Slack-hosted file securely to a local path with HTTPS/origin checks and auth-page detection.",
+            schema_json: r#"{"type":"object","properties":{"file":{"type":"string","description":"Slack file ID (F...) or Slack file URL."},"output_path":{"type":"string","description":"Local filesystem destination path."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["file","output_path"]}"#,
+            annotations: mcp_ann_write_idempotent(),
+        },
+        McpToolSpec {
+            name: "slack_files_upload",
+            title: "Upload Files",
+            description: "Upload one or more local files to Slack via the external upload API, optionally sharing to a channel or thread.",
+            schema_json: r#"{"type":"object","properties":{"file_paths":{"type":"array","items":{"type":"string"},"minItems":1,"description":"Non-empty list of local file paths to upload."},"channel":{"type":"string","description":"Optional target channel ID, #channel, @user, or Slack URL."},"initial_comment":{"type":"string","description":"Optional message text accompanying the uploaded files."},"thread_ts":{"type":"string","description":"Optional parent thread timestamp."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["file_paths"]}"#,
+            annotations: mcp_ann_write_append(),
+        },
+    ]
 }
 
-/// Builds the validated MCP tool catalog exposing all 30 `slack_*` tools.
-pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
-    let tools: Vec<mcp.Tool> = [
-        mcp_make_tool(
-            "slack_guide",
-            "Read built-in slack-blood agent documentation offline (no auth or network required). Pass topic='list' for available topics.",
-            r#"{"type":"object","properties":{"topic":{"type":"string","description":"Guide topic name (default 'overview'), or 'list' to list all topics."}}}"#,
-            mcp_ann_local_read_only(),
-        )?,
-        mcp_make_tool(
-            "slack_auth_whoami",
-            "Verify the active Slack credentials via auth.test and return workspace identity.",
-            r#"{"type":"object","properties":{"workspace":{"type":"string","description":"Optional workspace profile name, workspace ID, or workspace name."}}}"#,
-            mcp_ann_read_only(),
-        )?,
-        mcp_make_tool(
-            "slack_conversations_list",
-            "List Slack channels, private channels, group DMs, and direct messages with pagination cursor.",
-            r#"{"type":"object","properties":{"types":{"type":"string","description":"Comma-separated types (public_channel,private_channel,mpim,im)."},"limit":{"type":"integer","minimum":1,"maximum":1000,"description":"Maximum conversations per page (default 100)."},"exclude_archived":{"type":"boolean","description":"Exclude archived conversations (default false)."},"cursor":{"type":"string","description":"Pagination cursor from a previous response."},"team_id":{"type":"string","description":"Optional Enterprise Grid workspace/team ID (T...)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
-            mcp_ann_read_only(),
-        )?,
-        mcp_make_tool(
-            "slack_conversations_history",
-            "Read chronological (oldest-first) messages from a Slack channel or DM, with resolved mentions and formatted_text.",
-            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, @user handle, or Slack channel URL."},"limit":{"type":"integer","minimum":1,"description":"Maximum messages to fetch (default 20)."},"oldest":{"type":"string","description":"Exclusive lower Slack timestamp bound or epoch seconds."},"latest":{"type":"string","description":"Upper Slack timestamp bound or epoch seconds."},"exclude_replies":{"type":"boolean","description":"Exclude threaded replies from channel history (default false)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
-            mcp_ann_read_only(),
-        )?,
-        mcp_make_tool(
-            "slack_conversations_thread",
-            "Read chronological replies in a Slack thread from channel + thread_ts or a Slack message permalink URL.",
-            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"thread_ts":{"type":"string","description":"Thread parent or reply timestamp (optional when channel is a message URL)."},"limit":{"type":"integer","minimum":1,"description":"Maximum replies to fetch (default 100)."},"oldest":{"type":"string","description":"Exclusive lower timestamp bound."},"latest":{"type":"string","description":"Upper timestamp bound."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
-            mcp_ann_read_only(),
-        )?,
-        mcp_make_tool(
-            "slack_conversations_unread",
-            "List unread Slack conversations and threads, optionally fetching unread messages (include_messages=true requires browser auth).",
-            r#"{"type":"object","properties":{"types":{"type":"string","description":"Comma-separated filter: channels,dms,groups (default channels,dms,groups)."},"include_messages":{"type":"boolean","description":"Fetch unread messages and followed threads (requires browser auth, default false)."},"max_conversations":{"type":"integer","minimum":1,"description":"Maximum unread conversations to fetch messages for when include_messages=true (default 10)."},"limit":{"type":"integer","minimum":1,"maximum":999,"description":"Maximum messages per conversation/thread when include_messages=true (default 20)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
-            mcp_ann_read_only(),
-        )?,
-        mcp_make_tool(
-            "slack_conversations_watch",
-            "Bounded poll/watch of a Slack channel, DM, or thread for new messages strictly newer than oldest, returning enriched messages and next_oldest cursor.",
-            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, @user handle, or Slack URL."},"thread_ts":{"type":"string","description":"Optional thread parent timestamp to watch a specific thread."},"oldest":{"type":"string","description":"Exclusive lower Slack timestamp bound or epoch seconds (seeds from latest when omitted)."},"interval_secs":{"type":"integer","minimum":1,"maximum":30,"description":"Seconds between polls (default 2, min 1, max 30)."},"max_polls":{"type":"integer","minimum":1,"maximum":30,"description":"Maximum poll iterations (default 1, min 1, max 30)."},"max_events":{"type":"integer","minimum":1,"maximum":200,"description":"Maximum new messages to collect (default 50, min 1, max 200)."},"exclude_replies":{"type":"boolean","description":"Exclude threaded replies in channel watch mode (default false)."},"exclude_self":{"type":"boolean","description":"Exclude messages authored by the authenticated user (default false)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
-            mcp_ann_read_only(),
-        )?,
-        mcp_make_tool(
-            "slack_conversations_mark_read",
-            "Mark a Slack conversation read up to a message timestamp via conversations.mark (accepts channel + ts or message permalink URL).",
-            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"ts":{"type":"string","description":"Message timestamp to mark as read (optional when channel is a message URL)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
-            mcp_ann_write_idempotent(),
-        )?,
-        mcp_make_tool(
-            "slack_messages_get",
-            "Fetch a single Slack message by channel + ts or Slack message permalink URL, with resolved mentions and formatted_text.",
-            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"ts":{"type":"string","description":"Message timestamp (optional when channel is a message permalink URL)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
-            mcp_ann_read_only(),
-        )?,
-        mcp_make_tool(
-            "slack_messages_send",
-            "Send a Slack text message or upload local files (with optional initial comment) to a channel, #channel, @user DM, or URL.",
-            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, @user handle, user ID, or Slack URL."},"text":{"type":"string","description":"Message text (or initial comment when file_paths is provided)."},"file_paths":{"type":"array","items":{"type":"string"},"description":"Optional local file paths to upload to the target conversation."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
-            mcp_ann_write_append(),
-        )?,
-        mcp_make_tool(
-            "slack_messages_reply",
-            "Reply to a Slack thread using channel + thread_ts or a Slack message permalink URL.",
-            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"thread_ts":{"type":"string","description":"Thread parent or reply timestamp (optional when channel is a message URL)."},"text":{"type":"string","description":"Reply message text."},"broadcast":{"type":"boolean","description":"Also post reply to the channel (default false)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel","text"]}"#,
-            mcp_ann_write_append(),
-        )?,
-        mcp_make_tool(
-            "slack_messages_edit",
-            "Edit an existing Slack message via chat.update (with parse=none to preserve mrkdwn links).",
-            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"ts":{"type":"string","description":"Message timestamp (optional when channel is a message URL)."},"text":{"type":"string","description":"Replacement message text."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel","text"]}"#,
-            mcp_ann_write_idempotent(),
-        )?,
-        mcp_make_tool(
-            "slack_messages_delete",
-            "Delete a Slack message via chat.delete (idempotent if already deleted).",
-            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"ts":{"type":"string","description":"Message timestamp (optional when channel is a message URL)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel"]}"#,
-            mcp_ann_destructive(true),
-        )?,
-        mcp_make_tool(
-            "slack_messages_react",
-            "Add an emoji reaction to a Slack message (optional surrounding colons are stripped).",
-            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"ts":{"type":"string","description":"Message timestamp (optional when channel is a message URL)."},"emoji":{"type":"string","description":"Emoji name, with or without surrounding colons (e.g. thumbsup or :thumbsup:)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel","emoji"]}"#,
-            mcp_ann_write_append(),
-        )?,
-        mcp_make_tool(
-            "slack_messages_unreact",
-            "Remove an emoji reaction from a Slack message via reactions.remove (optional surrounding colons are stripped).",
-            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, or Slack message permalink URL."},"ts":{"type":"string","description":"Message timestamp (optional when channel is a message URL)."},"emoji":{"type":"string","description":"Emoji name to remove, with or without surrounding colons (e.g. thumbsup or :thumbsup:)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel","emoji"]}"#,
-            mcp_ann_write_idempotent(),
-        )?,
-        mcp_make_tool(
-            "slack_messages_draft",
-            "Create a native Slack draft in a channel, DM, or thread (requires browser authentication).",
-            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Channel ID, #channel name, @user handle, or Slack URL."},"text":{"type":"string","description":"Draft mrkdwn text (converted to rich_text blocks)."},"thread_ts":{"type":"string","description":"Optional parent thread timestamp for a thread draft."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["channel","text"]}"#,
-            mcp_ann_write_append(),
-        )?,
-        mcp_make_tool(
-            "slack_messages_list_drafts",
-            "List active native Slack drafts (requires browser authentication).",
-            r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"description":"Maximum drafts to return (default 100)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
-            mcp_ann_read_only(),
-        )?,
-        mcp_make_tool(
-            "slack_messages_send_draft",
-            "Send an existing native Slack draft by draft_id and delete it afterwards (requires browser authentication).",
-            r#"{"type":"object","properties":{"draft_id":{"type":"string","description":"Slack draft ID (e.g. Dr...)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["draft_id"]}"#,
-            mcp_ann_write_append(),
-        )?,
-        mcp_make_tool(
-            "slack_messages_delete_draft",
-            "Delete a native Slack draft by draft_id (requires browser authentication).",
-            r#"{"type":"object","properties":{"draft_id":{"type":"string","description":"Slack draft ID (e.g. Dr...)."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["draft_id"]}"#,
-            mcp_ann_destructive(false),
-        )?,
-        mcp_make_tool(
-            "slack_search_messages",
-            "Search Slack messages across channels and users (requires user token or browser auth; bot tokens are rejected).",
-            r#"{"type":"object","properties":{"query":{"type":"string","description":"Search query text (required unless in_channel or from_user is provided)."},"in_channel":{"type":"string","description":"Filter by channel (appends in:<channel>)."},"from_user":{"type":"string","description":"Filter by author (appends from:<user>)."},"limit":{"type":"integer","minimum":1,"description":"Matches per page (default 20)."},"page":{"type":"integer","minimum":1,"description":"1-based page number (default 1)."},"sort":{"type":"string","enum":["timestamp","score"],"description":"Sort field (default timestamp)."},"sort_dir":{"type":"string","enum":["desc","asc"],"description":"Sort direction (default desc)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
-            mcp_ann_read_only(),
-        )?,
-        mcp_make_tool(
-            "slack_search_channels",
-            "Search Slack channels by name, topic, or purpose (uses search.modules on browser auth, filtered conversations.list on standard auth).",
-            r#"{"type":"object","properties":{"query":{"type":"string","description":"Channel search query text."},"limit":{"type":"integer","minimum":1,"description":"Maximum matching channels to return (default 20)."},"team_id":{"type":"string","description":"Optional Enterprise Grid workspace/team ID (T...)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["query"]}"#,
-            mcp_ann_read_only(),
-        )?,
-        mcp_make_tool(
-            "slack_search_people",
-            "Search Slack workspace people by name, real name, display name, or email (uses search.modules on browser auth, filtered users.list on standard auth).",
-            r#"{"type":"object","properties":{"query":{"type":"string","description":"People search query text."},"limit":{"type":"integer","minimum":1,"description":"Maximum matching people to return (default 20)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["query"]}"#,
-            mcp_ann_read_only(),
-        )?,
-        mcp_make_tool(
-            "slack_users_list",
-            "List Slack workspace users filtered by account status (all, active, or deactivated).",
-            r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"description":"Maximum users to return (default 200)."},"status":{"type":"string","enum":["all","active","deactivated"],"description":"Account status filter (default all)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
-            mcp_ann_read_only(),
-        )?,
-        mcp_make_tool(
-            "slack_users_info",
-            "Fetch a Slack user profile and account_status by user ID (U...), @handle, or email address.",
-            r#"{"type":"object","properties":{"user":{"type":"string","description":"Slack user ID (U.../W...), @handle, or email address."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["user"]}"#,
-            mcp_ann_read_only(),
-        )?,
-        mcp_make_tool(
-            "slack_team_info",
-            "Fetch Slack workspace/team metadata via team.info (supports optional Enterprise Grid team_id).",
-            r#"{"type":"object","properties":{"team_id":{"type":"string","description":"Optional Enterprise Grid workspace/team ID (T...)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
-            mcp_ann_read_only(),
-        )?,
-        mcp_make_tool(
-            "slack_files_list",
-            "List Slack files via files.list, optionally filtered by channel ID, #channel, @user, or Slack URL.",
-            r#"{"type":"object","properties":{"channel":{"type":"string","description":"Optional channel ID, #channel name, @user handle, or Slack URL."},"count":{"type":"integer","minimum":1,"description":"Number of files per page (default 20)."},"page":{"type":"integer","minimum":1,"description":"1-based page number (default 1)."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}}}"#,
-            mcp_ann_read_only(),
-        )?,
-        mcp_make_tool(
-            "slack_files_info",
-            "Fetch Slack file metadata by file ID (F...) or Slack file URL.",
-            r#"{"type":"object","properties":{"file":{"type":"string","description":"Slack file ID (F...) or Slack file URL."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["file"]}"#,
-            mcp_ann_read_only(),
-        )?,
-        mcp_make_tool(
-            "slack_files_read",
-            "Read a textual Slack file's content by file ID (F...) or Slack file URL (10 MiB cap; rejects binary files).",
-            r#"{"type":"object","properties":{"file":{"type":"string","description":"Slack file ID (F...) or Slack file URL."},"fields":{"type":"string","description":"Comma-separated JSON fields to keep (dot paths allowed, e.g. 'ts,user,text'). Preserves envelope keys."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["file"]}"#,
-            mcp_ann_read_only(),
-        )?,
-        mcp_make_tool(
-            "slack_files_download",
-            "Download a Slack-hosted file securely to a local path with HTTPS/origin checks and auth-page detection.",
-            r#"{"type":"object","properties":{"file":{"type":"string","description":"Slack file ID (F...) or Slack file URL."},"output_path":{"type":"string","description":"Local filesystem destination path."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["file","output_path"]}"#,
-            mcp_ann_write_idempotent(),
-        )?,
-        mcp_make_tool(
-            "slack_files_upload",
-            "Upload one or more local files to Slack via the external upload API, optionally sharing to a channel or thread.",
-            r#"{"type":"object","properties":{"file_paths":{"type":"array","items":{"type":"string"},"minItems":1,"description":"Non-empty list of local file paths to upload."},"channel":{"type":"string","description":"Optional target channel ID, #channel, @user, or Slack URL."},"initial_comment":{"type":"string","description":"Optional message text accompanying the uploaded files."},"thread_ts":{"type":"string","description":"Optional parent thread timestamp."},"workspace":{"type":"string","description":"Optional workspace selector."}},"required":["file_paths"]}"#,
-            mcp_ann_write_append(),
-        )?,
-    ]
+priv fn mcp_make_tool(
+    spec: McpToolSpec,
+    lazy: bool,
+) -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse(spec.schema_json)?
+    let visibility: mcp.Tool.Visibility = if lazy && !spec.eager_in_lazy_mode {
+        .Unlisted
+    } else {
+        .Listed
+    }
+    mcp.Tool.new(spec.name.clone(), spec.description.clone(), move schema)
+        .with_title(spec.title.clone())
+        .with_annotations(spec.annotations.clone())
+        .with_visibility(visibility)
+}
+
+/// Builds the validated MCP tool catalog exposing all 31 `slack_*` tools.
+/// When `lazy` is true, only compact discovery tools (`slack_tool_schema`,
+/// `slack_guide`) are `.Listed` in `tools/list`; the remaining 29 tools are
+/// `.Unlisted` yet directly callable via `tools/call`.
+pub fn build_mcp_catalog(lazy: bool = false) -> mcp.Catalog fails { mcp.Error } {
+    let specs = mcp_tool_definitions()
+    let tools: Vec<mcp.Tool> = []
+    for i in 0u64..specs.len() {
+        tools.push(mcp_make_tool(specs[i], lazy)?)
+    }
     mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
 }
 
@@ -1468,6 +1582,105 @@ priv fn mcp_process_messages_page(
         users,
         warning: warning.clone(),
     }
+}
+
+priv fn mcp_spec_to_schema_entry(
+    spec: McpToolSpec,
+    include_schema: bool,
+) -> McpToolSchemaEntryJson {
+    let schema_val: Option<std.json.Value> = if include_schema {
+        try {
+            .Some(std.json.Value.parse(spec.schema_json)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+    } else {
+        .None
+    }
+    McpToolSchemaEntryJson {
+        name: spec.name.clone(),
+        title: spec.title.clone(),
+        description: spec.description.clone(),
+        annotations: McpToolAnnotationsJson {
+            read_only: spec.annotations.read_only_hint ?? false,
+            destructive: spec.annotations.destructive_hint ?? false,
+            idempotent: spec.annotations.idempotent_hint ?? false,
+            open_world: spec.annotations.open_world_hint ?? true,
+        },
+        input_schema: schema_val,
+    }
+}
+
+priv fn mcp_tool_schema(args: ToolSchemaToolArgs) -> mcp.Tool.Result fails { SlackError } {
+    let specs = mcp_tool_definitions()
+    let total_tools = specs.len()
+    let matched: Vec<McpToolSchemaEntryJson> = []
+    let missing: Vec<str> = []
+
+    if args.tools is .Some(requested) && !requested.is_empty() {
+        let seen: Set<str> = Set.new<str>()
+        for i in 0u64..requested.len() {
+            let name = requested[i].trim()
+            if name.is_empty() || seen.contains(name) {
+                continue
+            }
+            seen.insert(name.clone())
+            let found: bool = for j in 0u64..specs.len() {
+                if specs[j].name == name {
+                    matched.push(mcp_spec_to_schema_entry(specs[j], true))
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                missing.push(name)
+            }
+        }
+        if matched.is_empty() && !missing.is_empty() {
+            let bad = redact_text(std.text.join(missing, ", "))
+            fail SlackError.invalid_input(
+                "Unknown Slack MCP tool(s): ${bad}. Call slack_tool_schema with {} to list all available tools.",
+            )
+        }
+        let missing_opt: Option<Vec<str>> = if missing.is_empty() {
+            .None
+        } else {
+            .Some(missing)
+        }
+        return mcp_ok_json(McpToolSchemaResult {
+            total_tools,
+            matched_count: matched.len(),
+            tools: matched,
+            missing: missing_opt,
+        })
+    }
+
+    let query_lower: Option<str> = match mcp_nonempty_trimmed(args.query) {
+        .Some(q) => .Some(std.text.ascii_lower_str(q)),
+        .None => .None,
+    }
+    let include_schemas = args.include_schemas ?? false
+    for i in 0u64..specs.len() {
+        let spec = specs[i]
+        let keep = match query_lower {
+            .None => true,
+            .Some(q) => {
+                std.text.ascii_lower_str(spec.name).contains(q)
+                    || std.text.ascii_lower_str(spec.title).contains(q)
+                    || std.text.ascii_lower_str(spec.description).contains(q)
+            }
+        }
+        if keep {
+            matched.push(mcp_spec_to_schema_entry(spec, include_schemas))
+        }
+    }
+    mcp_ok_json(McpToolSchemaResult {
+        total_tools,
+        matched_count: matched.len(),
+        tools: matched,
+        missing: .None,
+    })
 }
 
 priv fn mcp_tool_guide(args: GuideToolArgs) -> mcp.Tool.Result fails { SlackError } {
@@ -3405,6 +3618,10 @@ priv fn mcp_dispatch_tool(
     }
     fails { SlackError } {
     match call.name {
+        "slack_tool_schema" => {
+            let args = mcp_decode_args<ToolSchemaToolArgs>(call)?
+            mcp_tool_schema(args)?
+        }
         "slack_guide" => {
             let args = mcp_decode_args<GuideToolArgs>(call)?
             mcp_tool_guide(args)?
@@ -3562,6 +3779,7 @@ priv fn mcp_handle_tool_call(
 pub fn run_mcp_stdio_server(
     lim: SlackRateLimiter,
     refresher: SessionRefresher,
+    lazy: bool = false,
 ) -> u8
     needs {
         std.sys.Env,
@@ -3576,7 +3794,7 @@ pub fn run_mcp_stdio_server(
         http.Client,
     } {
     let catalog_res: Result<mcp.Catalog, mcp.Error> = try {
-        .Ok(build_mcp_catalog()?)
+        .Ok(build_mcp_catalog(lazy)?)
     } catch {
         mcp.Error { kind, message } => .Err(mcp.Error { kind, message }),
     }
@@ -3588,10 +3806,23 @@ pub fn run_mcp_stdio_server(
         }
     }
 
+    let instructions_text = if lazy {
+        "Slack MCP server powered by slack-blood (lazy mode: 2 discovery tools listed, 29 Slack API tools unlisted and directly callable). Call slack_tool_schema to inspect tool names and exact inputSchema before calling any unlisted slack_* tool, or slack_guide for workflows."
+    } else {
+        "Slack MCP server powered by slack-blood. Supports standard tokens and browser session auth with automatic session refresh."
+    }
+    let server_impl = mcp.Implementation {
+        name: CLI_NAME.clone(),
+        version: CLI_VERSION.clone(),
+        title: .Some("Slack (slack-blood)"),
+    }
     let session_cfg = mcp.Session.Config {
-        instructions: .Some(
-            "Slack MCP server powered by slack-blood. Supports standard tokens and browser session auth with automatic session refresh.",
-        ),
+        server: server_impl,
+        instructions: .Some(instructions_text),
+        cache: mcp.CachePolicy {
+            ttl: .Some(std.time.seconds(MCP_CACHE_TTL_SECS)),
+            scope: .Private,
+        },
         ..mcp.Session.Config.new(CLI_NAME.clone(), CLI_VERSION.clone())
     }
     let session_res: Result<mcp.Session, mcp.Error> = try {
