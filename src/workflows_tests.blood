@@ -1,0 +1,658 @@
+namespace slack_blood
+
+// ============================================================================
+// Test Helpers for `workflows.blood`
+// ============================================================================
+
+priv fn wftest_release_counter(move a: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.release_atomic<u64>(move a)
+}
+
+priv layer WfScriptedReplies(move replies: Vec<http.StubReply>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    let idx: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    defer wftest_release_counter(move idx)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let i: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(idx) { a =>
+            a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        }
+        let chosen: http.StubReply = if i < replies.len() {
+            replies[i].clone()
+        } else {
+            replies[replies.len() - 1u64].clone()
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.set_default_reply(.Some(chosen))
+        http.Client.open(req)?
+    }
+
+    ..
+}
+
+priv fn wftest_ok_json(body: str) -> http.StubReply fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", "application/json")?
+    http.StubReply.Ok {
+        status: 200u16,
+        headers,
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv fn wftest_status_reply(status: u16, body: str) -> http.StubReply fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", "application/json")?
+    http.StubReply.Ok {
+        status,
+        headers,
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv fn wftest_body_text(req: http.ClientRequest) -> str fails { std.Malformed } {
+    match req.body {
+        .Empty => "",
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_slice(data.view_of())?,
+    }
+}
+
+priv fn wftest_standard_client() -> SlackClient fails { SlackError } {
+    let creds = WorkspaceCredentials.Standard {
+        token: std.Redacted.new<str>("xoxb-wf-standard-123"),
+        token_type: .Bot,
+    }
+    SlackClient.new(creds, "Acme", RetryConfig { max_retries: 0u64 })?
+}
+
+priv fn wftest_browser_client() -> SlackClient fails { SlackError } {
+    let creds = WorkspaceCredentials.Browser {
+        workspace_url: "https://acme.slack.com",
+        xoxc: std.Redacted.new<str>("xoxc-wf-browser-999"),
+        xoxd: std.Redacted.new<str>("xoxd-wf-cookie"),
+        dbd: .None,
+        dbd_scope: .None,
+        user_agent: .Some("Mozilla/5.0 Test"),
+    }
+    SlackClient.new(creds, "Acme", RetryConfig { max_retries: 0u64 })?
+}
+
+priv fn wftest_form_param(body: str, key: str) -> Option<str> fails { std.Malformed } {
+    let params = std.url.QueryParams.parse(body)?
+    match params.get(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+// ============================================================================
+// 1. Browser-Auth Guard Tests
+// ============================================================================
+
+test "browser-auth guard rejects standard auth on drafts and unread detailed without HTTP calls" {
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(wftest_ok_json("{\"ok\":true}")?),
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(move cfg) } {
+        let client = wftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let r1 = try create_draft(client, lim, "C123", "[]", .None)
+        match r1 {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .UnsupportedAuthType
+                assert err.message.contains("Draft creation requires browser authentication.")
+                assert (err.hint ?? "").contains("slack-blood auth login-auto")
+            }
+        }
+
+        let r2 = try list_drafts(client, lim, 10u64)
+        match r2 {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .UnsupportedAuthType
+                assert err.message.contains("Listing drafts requires browser authentication.")
+            }
+        }
+
+        let r3 = try delete_draft(client, lim, "Dr123", 1_712_345_678_000_000_000i64)
+        match r3 {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .UnsupportedAuthType
+                assert err.message.contains("Deleting drafts requires browser authentication.")
+            }
+        }
+
+        let r4 = try fetch_unread_detailed(client, lim, "channels,dms,groups", 5u64, 10u64)
+        match r4 {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .UnsupportedAuthType
+                assert err.message.contains("`conversations unread --messages` requires browser authentication.")
+            }
+        }
+
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+// ============================================================================
+// 2. Native Drafts Tests (`create_draft`, `list_drafts`, `delete_draft`)
+// ============================================================================
+
+test "create_draft sends RFC 4122 v4 UUID, blocks, destinations (top-level and threaded), and fixed params" {
+    let replies: Vec<http.StubReply> = [
+        wftest_ok_json("{\"ok\":true,\"draft\":{\"id\":\"DrTop01\"}}")?,
+        wftest_ok_json("{\"ok\":true,\"draft_id\":\"DrThread02\"}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        WfScriptedReplies(move replies),
+    } {
+        let client = wftest_browser_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let blocks = "[{\"type\":\"rich_text\",\"elements\":[{\"type\":\"rich_text_section\",\"elements\":[{\"type\":\"text\",\"text\":\"hello\"}]}]}]"
+        let top = create_draft(client, lim, "C100", blocks, .None)?
+        assert top == CreatedDraft {
+            channel_id: "C100",
+            draft_id: "DrTop01",
+            thread_ts: .None,
+        }
+
+        let threaded = create_draft(client, lim, "C100", blocks, .Some("1712345600.000100"))?
+        assert threaded == CreatedDraft {
+            channel_id: "C100",
+            draft_id: "DrThread02",
+            thread_ts: .Some("1712345600.000100"),
+        }
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+
+        // Top-level draft wire checks
+        let req0 = reqs[0u64]
+        assert req0.url == "https://acme.slack.com/api/drafts.create"
+        let body0 = wftest_body_text(req0)?
+        assert body0.starts_with("token=xoxc-wf-browser-999&")
+        let uuid0 = wftest_form_param(body0, "client_msg_id")? ?? ""
+        assert uuid0.len() == 36u64
+        assert uuid0.byte(8u64) == 45u8
+        assert uuid0.byte(13u64) == 45u8
+        assert uuid0.byte(18u64) == 45u8
+        assert uuid0.byte(23u64) == 45u8
+        // RFC 4122 v4 version digit '4' (52u8) at index 14 and variant nibble in {8,9,a,b} at index 19
+        assert uuid0.byte(14u64) == 52u8
+        let vbyte = uuid0.byte(19u64)
+        assert vbyte == 56u8 || vbyte == 57u8 || vbyte == 97u8 || vbyte == 98u8
+        assert wftest_form_param(body0, "blocks")? == .Some(blocks)
+        assert wftest_form_param(body0, "destinations")? == .Some("[{\"channel_id\":\"C100\"}]")
+        assert wftest_form_param(body0, "file_ids")? == .Some("[]")
+        assert wftest_form_param(body0, "is_from_composer")? == .Some("false")
+
+        // Threaded draft wire checks
+        let req1 = reqs[1u64]
+        let body1 = wftest_body_text(req1)?
+        assert wftest_form_param(body1, "destinations")?
+            == .Some("[{\"channel_id\":\"C100\",\"thread_ts\":\"1712345600.000100\",\"broadcast\":false}]")
+    }
+}
+
+test "list_drafts filters deleted, sent, and destinationless drafts, extracts rich_text, and truncates to limit" {
+    let payload = "{\"ok\":true,\"drafts\":["
+    payload.push("{\"id\":\"DrDel\",\"is_deleted\":true,\"is_sent\":false,\"date_created\":100,\"destinations\":[{\"channel_id\":\"C1\"}],\"blocks\":[]},")
+    payload.push("{\"id\":\"DrSent\",\"is_deleted\":false,\"is_sent\":true,\"date_created\":101,\"destinations\":[{\"channel_id\":\"C1\"}],\"blocks\":[]},")
+    payload.push("{\"id\":\"DrNoDest\",\"is_deleted\":false,\"is_sent\":false,\"date_created\":102,\"destinations\":[],\"blocks\":[]},")
+    payload.push("{\"id\":\"DrEmptyChan\",\"is_deleted\":false,\"is_sent\":false,\"date_created\":103,\"destinations\":[{\"channel_id\":\"\"}],\"blocks\":[]},")
+    payload.push("{\"id\":\"Dr1\",\"is_deleted\":false,\"is_sent\":false,\"date_created\":1712345600,\"date_scheduled\":1712399999,\"file_ids\":[\"F1\",\"F2\"],\"destinations\":[{\"channel_id\":\"C100\",\"thread_ts\":\"1712300000.000001\"}],\"blocks\":[{\"type\":\"rich_text\",\"elements\":[{\"type\":\"rich_text_section\",\"elements\":[{\"type\":\"text\",\"text\":\"Hi \"},{\"type\":\"user\",\"user_id\":\"U1\"},{\"type\":\"text\",\"text\":\" in \"},{\"type\":\"channel\",\"channel_id\":\"C2\"},{\"type\":\"text\",\"text\":\" \"},{\"type\":\"emoji\",\"name\":\"wave\"},{\"type\":\"text\",\"text\":\" \"},{\"type\":\"link\",\"url\":\"https://example.com\",\"text\":\"docs\"},{\"type\":\"text\",\"text\":\" \"},{\"type\":\"link\",\"url\":\"https://bare.example\"},{\"type\":\"text\",\"text\":\" \"},{\"type\":\"usergroup\",\"usergroup_id\":\"S9\"},{\"type\":\"text\",\"text\":\" \"},{\"type\":\"broadcast\",\"range\":\"here\"},{\"type\":\"text\",\"text\":\" \"},{\"type\":\"date\",\"fallback\":\"tomorrow\"}]},{\"type\":\"rich_text_list\",\"elements\":[{\"type\":\"rich_text_section\",\"elements\":[{\"type\":\"text\",\"text\":\"step one\"}]},{\"type\":\"rich_text_section\",\"elements\":[{\"type\":\"text\",\"text\":\"step two\"}]}]}]}]},")
+    payload.push("{\"id\":\"Dr2\",\"is_deleted\":false,\"is_sent\":false,\"date_created\":1712345700,\"date_scheduled\":0,\"destinations\":[{\"channel_id\":\"C200\"}],\"blocks\":[{\"type\":\"rich_text\",\"elements\":[{\"type\":\"rich_text_section\",\"elements\":[{\"type\":\"text\",\"text\":\"Second active\"}]}]}]},")
+    payload.push("{\"id\":\"Dr3\",\"is_deleted\":false,\"is_sent\":false,\"date_created\":1712345800,\"destinations\":[{\"channel_id\":\"C300\"}],\"blocks\":[{\"type\":\"rich_text\",\"elements\":[{\"type\":\"rich_text_section\",\"elements\":[{\"type\":\"text\",\"text\":\"Truncated third\"}]}]}]}")
+    payload.push("]}")
+
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(wftest_ok_json(payload)?),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let client = wftest_browser_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        // Limit 0 rejected before HTTP call
+        let bad = try list_drafts(client, lim, 0u64)
+        match bad {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == .InvalidInput,
+        }
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        let drafts = list_drafts(client, lim, 2u64)?
+        assert drafts.len() == 2u64
+
+        let d0 = drafts[0u64]
+        assert d0.draft_id == "Dr1"
+        assert d0.channel_id == "C100"
+        assert d0.thread_ts == .Some("1712300000.000001")
+        assert d0.date_created == 1712345600i64
+        assert d0.date_scheduled == .Some(1712399999i64)
+        assert d0.file_ids == ["F1", "F2"]
+        assert d0.text == "Hi <@U1> in <#C2> :wave: docs https://bare.example <!subteam^S9> <!here> tomorrow\nstep one\nstep two"
+
+        let d1 = drafts[1u64]
+        assert d1.draft_id == "Dr2"
+        assert d1.channel_id == "C200"
+        assert d1.thread_ts == .None
+        assert d1.date_scheduled == .None
+        assert d1.text == "Second active"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].url == "https://acme.slack.com/api/drafts.list"
+        let body = wftest_body_text(reqs[0u64])?
+        assert wftest_form_param(body, "is_active")? == .Some("true")
+        assert wftest_form_param(body, "limit")? == .Some("2")
+    }
+}
+
+test "delete_draft formats client_last_updated_ts as secs.7-digit-frac and rejects negative wall_ns" {
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(wftest_ok_json("{\"ok\":true}")?),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let client = wftest_browser_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let neg = try delete_draft(client, lim, "Dr1", -1i64)
+        match neg {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == .InvalidInput,
+        }
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        delete_draft(client, lim, "DrA", 1_712_345_678_123_456_700i64)?
+        delete_draft(client, lim, "DrB", 1_712_345_678_005_000_000i64)?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        let body0 = wftest_body_text(reqs[0u64])?
+        assert wftest_form_param(body0, "draft_id")? == .Some("DrA")
+        assert wftest_form_param(body0, "client_last_updated_ts")? == .Some("1712345678.1234567")
+
+        let body1 = wftest_body_text(reqs[1u64])?
+        assert wftest_form_param(body1, "draft_id")? == .Some("DrB")
+        assert wftest_form_param(body1, "client_last_updated_ts")? == .Some("1712345678.0050000")
+    }
+}
+
+// ============================================================================
+// 3. Unread Catch-Up Summary & Detailed Tests
+// ============================================================================
+
+test "is_usable_unread_cursor rejects all-zero and malformed cursors and accepts valid nonzero timestamps" {
+    assert !is_usable_unread_cursor("")
+    assert !is_usable_unread_cursor("0")
+    assert !is_usable_unread_cursor("0000000000.000000")
+    assert !is_usable_unread_cursor("0.0")
+    assert !is_usable_unread_cursor("1712345600.")
+    assert !is_usable_unread_cursor(".123456")
+    assert !is_usable_unread_cursor("1712345600.000000.1")
+    assert !is_usable_unread_cursor(" 1712345600.000000 ")
+    assert !is_usable_unread_cursor("abc")
+
+    assert is_usable_unread_cursor("1712345600.000000")
+    assert is_usable_unread_cursor("0.000001")
+    assert is_usable_unread_cursor("1712345600")
+}
+
+test "fetch_unread_summary browser path uses client.counts, enriches conversations and IM users, and falls back gracefully" {
+    let counts_body = "{\"ok\":true,\"channels\":[{\"id\":\"C1\",\"has_unreads\":true,\"mention_count\":2,\"last_read\":\"1712345600.000000\",\"latest\":\"1712345700.000000\"},{\"id\":\"C2\",\"has_unreads\":false,\"mention_count\":0},{\"id\":\"C3\",\"has_unreads\":true,\"mention_count\":0}],\"mpims\":[{\"id\":\"G1\",\"has_unreads\":true,\"mention_count\":1}],\"ims\":[{\"id\":\"D1\",\"has_unreads\":true,\"mention_count\":3}],\"threads\":{\"has_unreads\":true,\"mention_count\":4}}"
+    let replies: Vec<http.StubReply> = [
+        wftest_ok_json(counts_body)?,
+        wftest_ok_json("{\"ok\":true,\"channel\":{\"id\":\"C1\",\"name\":\"general\",\"is_im\":false,\"is_mpim\":false,\"is_private\":false}}")?,
+        // C3 conversations.info fails -> gracefully falls back to ID
+        wftest_ok_json("{\"ok\":false,\"error\":\"channel_not_found\"}")?,
+        wftest_ok_json("{\"ok\":true,\"channel\":{\"id\":\"G1\",\"name\":\"mpdm-team\",\"is_im\":false,\"is_mpim\":true,\"is_private\":true}}")?,
+        wftest_ok_json("{\"ok\":true,\"channel\":{\"id\":\"D1\",\"is_im\":true,\"is_mpim\":false,\"is_private\":false,\"user\":\"U42\"}}")?,
+        wftest_ok_json("{\"ok\":true,\"user\":{\"id\":\"U42\",\"name\":\"alice\",\"real_name\":\"Alice Smith\"}}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        WfScriptedReplies(move replies),
+    } {
+        let client = wftest_browser_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let summary = fetch_unread_summary(client, lim, "channels,dms,groups")?
+        assert summary.threads == .Some(UnreadThreadsSummary { has_unreads: true, mention_count: 4u64 })
+        assert summary.unread_channels.len() == 4u64
+
+        // Sorted by mention_count descending: D1(3), C1(2), G1(1), C3(0)
+        assert summary.unread_channels[0u64].id == "D1"
+        assert summary.unread_channels[0u64].name == "Alice Smith"
+        assert summary.unread_channels[0u64].is_im
+        assert summary.unread_channels[0u64].mention_count == 3u64
+
+        assert summary.unread_channels[1u64].id == "C1"
+        assert summary.unread_channels[1u64].name == "general"
+        assert summary.unread_channels[1u64].last_read == .Some("1712345600.000000")
+        assert summary.unread_channels[1u64].latest == .Some("1712345700.000000")
+
+        assert summary.unread_channels[2u64].id == "G1"
+        assert summary.unread_channels[2u64].name == "mpdm-team"
+        assert summary.unread_channels[2u64].is_mpim
+        assert summary.unread_channels[2u64].is_private
+
+        assert summary.unread_channels[3u64].id == "C3"
+        assert summary.unread_channels[3u64].name == "C3"
+    }
+}
+
+test "fetch_unread_summary standard fallback uses conversations.list and filters by is_member and types_csv" {
+    let list_body = "{\"ok\":true,\"channels\":[{\"id\":\"C1\",\"name\":\"general\",\"is_member\":true,\"unread_count\":3,\"unread_count_display\":2,\"mention_count_display\":1,\"is_im\":false,\"is_mpim\":false,\"is_private\":false},{\"id\":\"C2\",\"name\":\"not-member\",\"is_member\":false,\"unread_count\":5,\"is_im\":false,\"is_mpim\":false,\"is_private\":false},{\"id\":\"C3\",\"name\":\"read-chan\",\"is_member\":true,\"unread_count\":0,\"unread_count_display\":0,\"is_im\":false,\"is_mpim\":false,\"is_private\":false},{\"id\":\"D1\",\"user\":\"U9\",\"is_member\":true,\"unread_count\":1,\"is_im\":true,\"is_mpim\":false,\"is_private\":false}]}"
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(wftest_ok_json(list_body)?),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let client = wftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let summary = fetch_unread_summary(client, lim, "channels")?
+        assert summary.threads == .None
+        assert summary.unread_channels.len() == 1u64
+        assert summary.unread_channels[0u64].id == "C1"
+        assert summary.unread_channels[0u64].unread_count == .Some(2u64)
+        assert summary.unread_channels[0u64].mention_count == 1u64
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].url == "https://slack.com/api/conversations.list"
+        let body = wftest_body_text(reqs[0u64])?
+        assert wftest_form_param(body, "types")? == .Some("public_channel,private_channel,mpim,im")
+        assert wftest_form_param(body, "limit")? == .Some("1000")
+    }
+}
+
+test "fetch_unread_detailed sorts by mentions, omits all-zero oldest, cuts strictly > last_read, paginates threads without max_ts, and fetches authors" {
+    let counts = "{\"ok\":true,\"channels\":["
+    // C_LOW has 0 mentions (should be dropped by max_conversations=2)
+    // C_HIGH has 5 mentions and usable last_read
+    // C_ZERO has 2 mentions and unusable all-zero last_read
+    counts.push("{\"id\":\"C_LOW\",\"has_unreads\":true,\"mention_count\":0,\"last_read\":\"1712345000.000000\"},")
+    counts.push("{\"id\":\"C_HIGH\",\"has_unreads\":true,\"mention_count\":5,\"last_read\":\"1712345600.000000\"},")
+    counts.push("{\"id\":\"C_ZERO\",\"has_unreads\":true,\"mention_count\":2,\"last_read\":\"0000000000.000000\"}")
+    counts.push("],\"threads\":{\"has_unreads\":true,\"mention_count\":1}}")
+
+    // History for C_HIGH: includes ts == last_read (must be excluded!), plus 3 strictly newer messages (out of order) with limit=2 -> keeps earliest 2 & has_more=true
+    let hist_high = "{\"ok\":true,\"has_more\":false,\"messages\":[{\"ts\":\"1712345603.000000\",\"user\":\"U3\",\"text\":\"third\"},{\"ts\":\"1712345600.000000\",\"user\":\"U0\",\"text\":\"already-read\"},{\"ts\":\"1712345601.000000\",\"user\":\"U1\",\"text\":\"first\"},{\"ts\":\"1712345602.000000\",\"user\":\"U2\",\"text\":\"second\"}]}"
+    // History for C_ZERO (unusable cursor): 3 messages with limit=2 -> keeps newest 2 oldest-first & has_more=true
+    let hist_zero = "{\"ok\":true,\"has_more\":false,\"messages\":[{\"ts\":\"1712340001.000000\",\"user\":\"U1\",\"text\":\"oldest\"},{\"ts\":\"1712340003.000000\",\"user\":\"U2\",\"text\":\"newest\"},{\"ts\":\"1712340002.000000\",\"user\":\"U1\",\"text\":\"middle\"}]}"
+
+    // Thread view page 1: max_ts is huge (MUST NOT be used!), last item latest_reply is 1712341111.000000
+    let tv_page1 = "{\"ok\":true,\"has_more\":true,\"max_ts\":\"9999999999.999999\",\"threads\":[{\"root_msg\":{\"ts\":\"1712341000.000000\",\"channel\":\"C_HIGH\",\"user\":\"U1\",\"text\":\"root1\",\"latest_reply\":\"1712341111.000000\"},\"unread_replies\":[{\"ts\":\"1712341111.000000\",\"user\":\"U4\",\"text\":\"reply1\"}]}]}"
+    // Thread view page 2: repeats C_HIGH:1712341000 (deduplicated!), adds a read thread (empty unread_replies) so pagination stops even though has_more=true
+    let tv_page2 = "{\"ok\":true,\"has_more\":true,\"max_ts\":\"9999999999.999999\",\"threads\":[{\"root_msg\":{\"ts\":\"1712341000.000000\",\"channel\":\"C_HIGH\",\"user\":\"U1\",\"text\":\"root1\"},\"unread_replies\":[{\"ts\":\"1712341111.000000\",\"user\":\"U4\",\"text\":\"reply1\"}]},{\"root_msg\":{\"ts\":\"1712330000.000000\",\"channel\":\"C_HIGH\",\"user\":\"U1\",\"text\":\"old\"},\"unread_replies\":[]}]}"
+
+    let replies: Vec<http.StubReply> = [
+        wftest_ok_json(counts)?,
+        // 3x conversations.info in fetch_unread_summary
+        wftest_ok_json("{\"ok\":true,\"channel\":{\"id\":\"C_LOW\",\"name\":\"low\"}}")?,
+        wftest_ok_json("{\"ok\":true,\"channel\":{\"id\":\"C_HIGH\",\"name\":\"high\"}}")?,
+        wftest_ok_json("{\"ok\":true,\"channel\":{\"id\":\"C_ZERO\",\"name\":\"zero\"}}")?,
+        // 2x conversations.history (C_HIGH then C_ZERO)
+        wftest_ok_json(hist_high)?,
+        wftest_ok_json(hist_zero)?,
+        // 2x subscriptions.thread.getView
+        wftest_ok_json(tv_page1)?,
+        wftest_ok_json(tv_page2)?,
+        // Author lookups for U1, U2, U4 (U2 fails best-effort and is silently skipped)
+        wftest_ok_json("{\"ok\":true,\"user\":{\"id\":\"U1\",\"name\":\"alice\"}}")?,
+        wftest_ok_json("{\"ok\":false,\"error\":\"user_not_found\"}")?,
+        wftest_ok_json("{\"ok\":true,\"user\":{\"id\":\"U4\",\"name\":\"dave\"}}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        WfScriptedReplies(move replies),
+    } {
+        let client = wftest_browser_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        // Validation guards
+        let bad_mc = try fetch_unread_detailed(client, lim, "channels", 0u64, 10u64)
+        assert bad_mc is .Err(SlackError { code: .InvalidInput, .. })
+        let bad_lim0 = try fetch_unread_detailed(client, lim, "channels", 1u64, 0u64)
+        assert bad_lim0 is .Err(SlackError { code: .InvalidInput, .. })
+        let bad_lim1000 = try fetch_unread_detailed(client, lim, "channels", 1u64, 1000u64)
+        assert bad_lim1000 is .Err(SlackError { code: .InvalidInput, .. })
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        let res = fetch_unread_detailed(client, lim, "channels,dms,groups", 2u64, 2u64)?
+        assert res.channels.len() == 2u64
+        assert !res.threads_unavailable
+        assert !res.threads_has_more
+
+        // Channel 0: C_HIGH, strictly > 1712345600.000000, earliest 2 oldest-first
+        assert res.channels[0u64].channel.id == "C_HIGH"
+        assert res.channels[0u64].has_more
+        assert res.channels[0u64].messages.len() == 2u64
+        assert res.channels[0u64].messages[0u64].get_view("ts") == .Some(std.json.Value.Str { value: "1712345601.000000" })
+        assert res.channels[0u64].messages[1u64].get_view("ts") == .Some(std.json.Value.Str { value: "1712345602.000000" })
+
+        // Channel 1: C_ZERO, unusable cursor -> newest 2 oldest-first
+        assert res.channels[1u64].channel.id == "C_ZERO"
+        assert res.channels[1u64].has_more
+        assert res.channels[1u64].messages.len() == 2u64
+        assert res.channels[1u64].messages[0u64].get_view("ts") == .Some(std.json.Value.Str { value: "1712340002.000000" })
+        assert res.channels[1u64].messages[1u64].get_view("ts") == .Some(std.json.Value.Str { value: "1712340003.000000" })
+
+        // Threads deduplicated across pages
+        assert res.thread_items.len() == 1u64
+        assert res.thread_items[0u64].channel_id == "C_HIGH"
+        assert res.thread_items[0u64].thread_ts == "1712341000.000000"
+
+        // Best-effort users: U1 and U4 fetched, failed U2 skipped
+        assert res.users.len() == 2u64
+        assert res.users[0u64].get_view("id") == .Some(std.json.Value.Str { value: "U1" })
+        assert res.users[1u64].get_view("id") == .Some(std.json.Value.Str { value: "U4" })
+
+        // Verify wire calls: oldest sent for C_HIGH, omitted for C_ZERO, and thread page 2 used latest_reply not max_ts
+        let reqs = http.ClientStubCtrl.requests()
+        let hist0_body = wftest_body_text(reqs[4u64])?
+        assert wftest_form_param(hist0_body, "channel")? == .Some("C_HIGH")
+        assert wftest_form_param(hist0_body, "oldest")? == .Some("1712345600.000000")
+
+        let hist1_body = wftest_body_text(reqs[5u64])?
+        assert wftest_form_param(hist1_body, "channel")? == .Some("C_ZERO")
+        assert wftest_form_param(hist1_body, "oldest")? == .None
+
+        let tv1_body = wftest_body_text(reqs[6u64])?
+        assert wftest_form_param(tv1_body, "current_ts")? == .None
+
+        let tv2_body = wftest_body_text(reqs[7u64])?
+        assert wftest_form_param(tv2_body, "current_ts")? == .Some("1712341111.000000")
+    }
+}
+
+test "fetch_unread_detailed degrades gracefully when subscriptions.thread.getView fails on page 1" {
+    let counts = "{\"ok\":true,\"channels\":[],\"threads\":{\"has_unreads\":true,\"mention_count\":2}}"
+    let replies: Vec<http.StubReply> = [
+        wftest_ok_json(counts)?,
+        wftest_status_reply(500u16, "internal error")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        WfScriptedReplies(move replies),
+    } {
+        let client = wftest_browser_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let res = fetch_unread_detailed(client, lim, "channels,dms,groups", 5u64, 10u64)?
+        assert res.channels.is_empty()
+        assert res.threads_summary == .Some(UnreadThreadsSummary { has_unreads: true, mention_count: 2u64 })
+        assert res.thread_items.is_empty()
+        assert res.threads_unavailable
+        assert !res.threads_has_more
+    }
+}
+
+test "fetch_unread_detailed thread pagination falls back to unread_replies[-1].ts and caps at 5 pages" {
+    let counts = "{\"ok\":true,\"channels\":[],\"threads\":{\"has_unreads\":true,\"mention_count\":5}}"
+    let p1 = "{\"ok\":true,\"has_more\":true,\"max_ts\":\"9999999999.000000\",\"threads\":[{\"root_msg\":{\"ts\":\"1712345001.000000\",\"channel\":\"C1\"},\"unread_replies\":[{\"ts\":\"1712345010.000000\",\"text\":\"r1\"}]}]}"
+    let p2 = "{\"ok\":true,\"has_more\":true,\"max_ts\":\"9999999999.000000\",\"threads\":[{\"root_msg\":{\"ts\":\"1712344001.000000\",\"channel\":\"C1\"},\"unread_replies\":[{\"ts\":\"1712344010.000000\",\"text\":\"r2\"}]}]}"
+    let p3 = "{\"ok\":true,\"has_more\":true,\"max_ts\":\"9999999999.000000\",\"threads\":[{\"root_msg\":{\"ts\":\"1712343001.000000\",\"channel\":\"C1\"},\"unread_replies\":[{\"ts\":\"1712343010.000000\",\"text\":\"r3\"}]}]}"
+    let p4 = "{\"ok\":true,\"has_more\":true,\"max_ts\":\"9999999999.000000\",\"threads\":[{\"root_msg\":{\"ts\":\"1712342001.000000\",\"channel\":\"C1\"},\"unread_replies\":[{\"ts\":\"1712342010.000000\",\"text\":\"r4\"}]}]}"
+    let p5 = "{\"ok\":true,\"has_more\":true,\"max_ts\":\"9999999999.000000\",\"threads\":[{\"root_msg\":{\"ts\":\"1712341001.000000\",\"channel\":\"C1\"},\"unread_replies\":[{\"ts\":\"1712341010.000000\",\"text\":\"r5\"}]}]}"
+    let p6_unreachable = "{\"ok\":true,\"has_more\":false,\"threads\":[]}"
+
+    let replies: Vec<http.StubReply> = [
+        wftest_ok_json(counts)?,
+        wftest_ok_json(p1)?,
+        wftest_ok_json(p2)?,
+        wftest_ok_json(p3)?,
+        wftest_ok_json(p4)?,
+        wftest_ok_json(p5)?,
+        wftest_ok_json(p6_unreachable)?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        WfScriptedReplies(move replies),
+    } {
+        let client = wftest_browser_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let res = fetch_unread_detailed(client, lim, "channels,dms,groups", 5u64, 10u64)?
+        assert !res.threads_unavailable
+        assert res.threads_has_more
+        assert res.thread_items.len() == 5u64
+
+        // 1 client.counts + 5 subscriptions.thread.getView pages = 6 total requests
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 6u64
+        assert wftest_form_param(wftest_body_text(reqs[2u64])?, "current_ts")? == .Some("1712345010.000000")
+        assert wftest_form_param(wftest_body_text(reqs[5u64])?, "current_ts")? == .Some("1712342010.000000")
+    }
+}
+
+// ============================================================================
+// 4. Users & Conversation Helpers Tests
+// ============================================================================
+
+test "user_account_status classifies deactivated, bot, guests, and active" {
+    assert user_account_status(std.json.Value.parse("{\"deleted\":true,\"is_bot\":true}")?) == "DEACTIVATED"
+    assert user_account_status(std.json.Value.parse("{\"deleted\":false,\"is_bot\":true}")?) == "bot"
+    assert user_account_status(std.json.Value.parse("{\"is_ultra_restricted\":true,\"is_restricted\":true}")?) == "guest (single-channel)"
+    assert user_account_status(std.json.Value.parse("{\"is_restricted\":true}")?) == "guest (multi-channel)"
+    assert user_account_status(std.json.Value.parse("{\"id\":\"U1\",\"name\":\"alice\"}")?) == "active"
+}
+
+test "list_users filters by status across pages and guards against cursor cycles" {
+    // Active filter across 2 pages stopping once limit=2 is reached
+    let page1 = "{\"ok\":true,\"members\":[{\"id\":\"U1\",\"deleted\":true},{\"id\":\"U2\",\"deleted\":false}],\"response_metadata\":{\"next_cursor\":\"cur2\"}}"
+    let page2 = "{\"ok\":true,\"members\":[{\"id\":\"U3\",\"deleted\":true},{\"id\":\"U4\",\"deleted\":false},{\"id\":\"U5\",\"deleted\":false}],\"response_metadata\":{\"next_cursor\":\"cur3\"}}"
+    let replies1: Vec<http.StubReply> = [
+        wftest_ok_json(page1)?,
+        wftest_ok_json(page2)?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        WfScriptedReplies(move replies1),
+    } {
+        let client = wftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        // Validation guards
+        assert (try list_users(client, lim, 0u64, "all")) is .Err(SlackError { code: .InvalidInput, .. })
+        assert (try list_users(client, lim, 10u64, "bogus")) is .Err(SlackError { code: .InvalidInput, .. })
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        let active = list_users(client, lim, 2u64, "active")?
+        assert active.len() == 2u64
+        assert active[0u64].get_view("id") == .Some(std.json.Value.Str { value: "U2" })
+        assert active[1u64].get_view("id") == .Some(std.json.Value.Str { value: "U4" })
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+
+    // Deactivated filter + cursor cycle guard (page 2 repeats cursor "loop_cur")
+    let cyc1 = "{\"ok\":true,\"members\":[{\"id\":\"U1\",\"deleted\":true}],\"response_metadata\":{\"next_cursor\":\"loop_cur\"}}"
+    let cyc2 = "{\"ok\":true,\"members\":[{\"id\":\"U2\",\"deleted\":true}],\"response_metadata\":{\"next_cursor\":\"loop_cur\"}}"
+    let replies2: Vec<http.StubReply> = [
+        wftest_ok_json(cyc1)?,
+        wftest_ok_json(cyc2)?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        WfScriptedReplies(move replies2),
+    } {
+        let client = wftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let deact = list_users(client, lim, 50u64, "deactivated")?
+        assert deact.len() == 2u64
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "lookup_user_by_email, open_conversation, and conversation_info send expected wire payloads" {
+    let replies: Vec<http.StubReply> = [
+        wftest_ok_json("{\"ok\":true,\"user\":{\"id\":\"U7\",\"name\":\"bob\"}}")?,
+        wftest_ok_json("{\"ok\":false,\"error\":\"missing_scope\"}")?,
+        wftest_ok_json("{\"ok\":true,\"channel\":{\"id\":\"D999\"}}")?,
+        wftest_ok_json("{\"ok\":true,\"channel\":{\"id\":\"C555\",\"name\":\"eng\"}}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        WfScriptedReplies(move replies),
+    } {
+        let client = wftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let u = lookup_user_by_email(client, lim, "bob@example.com")?
+        assert u.get_view("id") == .Some(std.json.Value.Str { value: "U7" })
+
+        let missing = try lookup_user_by_email(client, lim, "bob@example.com")
+        match missing {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .PermissionDenied
+                assert (err.hint ?? "").contains("users:read.email")
+            }
+        }
+
+        let dm_id = open_conversation(client, lim, ["U1", "U2"])?
+        assert dm_id == "D999"
+
+        let ch = conversation_info(client, lim, "C555")?
+        assert ch.get_view("name") == .Some(std.json.Value.Str { value: "eng" })
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4u64
+        assert wftest_form_param(wftest_body_text(reqs[0u64])?, "email")? == .Some("bob@example.com")
+        assert wftest_form_param(wftest_body_text(reqs[2u64])?, "users")? == .Some("U1,U2")
+        assert wftest_form_param(wftest_body_text(reqs[3u64])?, "channel")? == .Some("C555")
+
+        // Empty user list rejected before HTTP call
+        assert (try open_conversation(client, lim, [])) is .Err(SlackError { code: .InvalidInput, .. })
+        assert http.ClientStubCtrl.request_count() == 4u64
+    }
+}

@@ -1,0 +1,405 @@
+namespace slack_blood
+
+pub const AUTO_REFRESH_ENV: str = "SLACK_BLOOD_AUTO_REFRESH"
+pub const DEFAULT_REFRESH_LOCK_WAIT_MS: u64 = 90_000u64
+pub const DEFAULT_REFRESH_LOCK_STALE_MS: u64 = 180_000u64
+pub const DEFAULT_REFRESH_LOCK_POLL_MS: u64 = 250u64
+pub const DEFAULT_REFRESH_CAPTURE_TIMEOUT_MS: u64 = 60_000u64
+
+priv const REFRESH_NS_PER_MS: u64 = 1_000_000u64
+priv const MAX_IMMEDIATE_STALE_REMOVALS: u64 = 3u64
+
+/// Returns `false` iff `SLACK_BLOOD_AUTO_REFRESH` (trimmed and ASCII-lowercased)
+/// is `"0"`, `"false"`, `"off"`, or `"no"`; otherwise returns `true`.
+pub fn auto_refresh_enabled() -> bool needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(AUTO_REFRESH_ENV) else {
+        return true
+    }
+    let normalized = std.text.ascii_lower_str(raw.trim())
+    match normalized {
+        "0" | "false" | "off" | "no" => false,
+        _ => true,
+    }
+}
+
+/// Strips trailing `/` bytes from `profile_dir` and returns `<norm>.refresh.lock`.
+pub fn refresh_lock_path(profile_dir: str) -> str {
+    let end: u64 = profile_dir.len()
+    while end > 0u64 && profile_dir.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    let norm: view str = profile_dir[0u64..end]
+    "${norm}.refresh.lock"
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SessionRefreshConfig {
+    pub lock_wait_ms: u64 = DEFAULT_REFRESH_LOCK_WAIT_MS,
+    pub lock_stale_ms: u64 = DEFAULT_REFRESH_LOCK_STALE_MS,
+    pub lock_poll_ms: u64 = DEFAULT_REFRESH_LOCK_POLL_MS,
+    pub capture_timeout_ms: u64 = DEFAULT_REFRESH_CAPTURE_TIMEOUT_MS,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LockAcquireOutcome {
+    Acquired,
+    Exists,
+}
+
+/// Low-level seam for atomic `0600` cross-process refresh lockfile operations.
+pub shareable service RefreshLockIo {
+    fn try_create_exclusive_0600(path: str) -> LockAcquireOutcome fails { std.sys.IoError };
+    fn mtime_ns(path: str) -> Option<i64>;
+    fn remove_quiet(path: str);
+}
+
+priv fn remove_lockfile_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub layer RefreshLockIo.Live: RefreshLockIo needs { std.sys.Fs, std.os.Libc } {
+    fn try_create_exclusive_0600(path: str) -> LockAcquireOutcome fails { std.sys.IoError } {
+        let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL
+        let fd_res: Result<std.os.Fd, std.os.Errno> = try {
+            .Ok(std.os.open(path, flags, 0o600u32)?)
+        } catch {
+            std.os.Errno { code } => .Err(std.os.Errno { code }),
+        }
+        match move fd_res {
+            .Ok(fd) => {
+                try {
+                    std.os.close(move fd)?
+                } catch {
+                    std.os.Errno { code } => {
+                        let _ = remove_lockfile_best_effort(path)
+                        fail std.sys.io_of(code, path)
+                    }
+                }
+                LockAcquireOutcome.Acquired
+            }
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EEXIST {
+                    LockAcquireOutcome.Exists
+                } else {
+                    fail std.sys.io_of(code, path)
+                }
+            }
+        }
+    }
+
+    fn mtime_ns(path: str) -> Option<i64> {
+        try {
+            let st = std.sys.Fs.lstat(path)?
+            .Some(st.modified.ns)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+    }
+
+    fn remove_quiet(path: str) {
+        let _ = remove_lockfile_best_effort(path)
+    }
+}
+
+pub layer RefreshLockIo.Mem: RefreshLockIo needs { std.sys.Fs } {
+    fn try_create_exclusive_0600(path: str) -> LockAcquireOutcome fails { std.sys.IoError } {
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?)
+        } catch {
+            std.sys.IoError { kind, path: err_path } => {
+                .Err(std.sys.IoError { kind, path: err_path })
+            }
+        }
+        match move fd_res {
+            .Ok(fd) => {
+                std.sys.Fs.close_quiet(move fd)
+                LockAcquireOutcome.Acquired
+            }
+            .Err(err) => {
+                if err.kind == std.sys.IoKind.Exists {
+                    LockAcquireOutcome.Exists
+                } else {
+                    fail err
+                }
+            }
+        }
+    }
+
+    fn mtime_ns(path: str) -> Option<i64> {
+        try {
+            let st = std.sys.Fs.lstat(path)?
+            .Some(st.modified.ns)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+    }
+
+    fn remove_quiet(path: str) {
+        let _ = remove_lockfile_best_effort(path)
+    }
+}
+
+/// Testable seam supplying stored credential lookup, headless browser re-capture,
+/// and wall-clock timestamps for stale-lock age checks.
+pub shareable service SessionRefreshHooks {
+    fn lookup_credentials(profile: str) -> Option<WorkspaceCredentials>;
+    fn capture_headless(workspace_url: str, timeout_ms: u64) -> bool;
+    fn now_wall_ns() -> i64;
+}
+
+pub layer SessionRefreshHooks.Disabled: SessionRefreshHooks {
+    fn lookup_credentials(_profile: str) -> Option<WorkspaceCredentials> {
+        .None
+    }
+
+    fn capture_headless(_workspace_url: str, _timeout_ms: u64) -> bool {
+        false
+    }
+
+    fn now_wall_ns() -> i64 {
+        0i64
+    }
+}
+
+/// Linear guard owning a cross-process refresh lockfile; release removes it on every exit path.
+pub linear struct RefreshLockGuard {
+    pub path: str,
+}
+
+pub fn RefreshLockGuard.release(move guard: RefreshLockGuard) needs { RefreshLockIo } {
+    let RefreshLockGuard { path } = move guard
+    RefreshLockIo.remove_quiet(path)
+}
+
+priv fn refresh_lock_parent_dir(path: str) -> Option<str> {
+    match std.path.parent_view(path) {
+        .Some(parent) => {
+            if parent.is_empty() || parent == "." || parent == "/" {
+                .None
+            } else {
+                .Some(parent.to_owned())
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn is_refresh_lock_stale(wall_now_ns: i64, mtime_ns: i64, stale_ms: u64) -> bool {
+    if wall_now_ns <= mtime_ns {
+        return false
+    }
+    // Both operands are ordered (`wall_now_ns > mtime_ns`), so unsigned wrapping
+    // subtraction yields the exact non-negative nanosecond age across the full `i64` range.
+    let age_ns: u64 = std.u64.wrapping_sub(
+        std.i64.cast_unsigned(wall_now_ns),
+        std.i64.cast_unsigned(mtime_ns),
+    )
+    let stale_ns: u64 = std.u64.saturating_mul(stale_ms, REFRESH_NS_PER_MS)
+    age_ns > stale_ns
+}
+
+/// Acquires the exclusive `0600` lockfile at `lock_path`, recovering locks older
+/// than `config.lock_stale_ms` and polling up to `config.lock_wait_ms` on monotonic time.
+pub fn acquire_refresh_lock(
+    lock_path: str,
+    config: SessionRefreshConfig = SessionRefreshConfig {},
+) -> Option<RefreshLockGuard>
+    needs { std.sys.Fs, std.sys.Clock, RefreshLockIo, SessionRefreshHooks }
+    fails { std.sys.IoError } {
+    if refresh_lock_parent_dir(lock_path) is .Some(parent) {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+
+    let start_ns: u64 = std.sys.Clock.now()
+    let wait_ns: u64 = std.u64.saturating_mul(config.lock_wait_ms, REFRESH_NS_PER_MS)
+    let deadline_ns: u64 = std.u64.saturating_add(start_ns, wait_ns)
+    let stale_removals: u64 = 0u64
+
+    loop {
+        match RefreshLockIo.try_create_exclusive_0600(lock_path)? {
+            .Acquired => return .Some(RefreshLockGuard { path: lock_path.clone() }),
+            .Exists => {
+                let removed_stale: bool = if RefreshLockIo.mtime_ns(lock_path) is .Some(mtime) {
+                    let wall_now: i64 = SessionRefreshHooks.now_wall_ns()
+                    if is_refresh_lock_stale(wall_now, mtime, config.lock_stale_ms) {
+                        RefreshLockIo.remove_quiet(lock_path)
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                if removed_stale {
+                    if stale_removals < MAX_IMMEDIATE_STALE_REMOVALS {
+                        stale_removals = stale_removals + 1u64
+                        continue
+                    }
+                } else {
+                    stale_removals = 0u64
+                }
+
+                let now_ns: u64 = std.sys.Clock.now()
+                if now_ns >= deadline_ns {
+                    return .None
+                }
+                let remaining_ns: u64 = deadline_ns - now_ns
+                let remaining_ms: u64 =
+                    std.u64.saturating_add(remaining_ns, REFRESH_NS_PER_MS - 1u64) / REFRESH_NS_PER_MS
+                let poll_ms: u64 = if config.lock_poll_ms == 0u64 { 1u64 } else { config.lock_poll_ms }
+                let sleep_ms: u64 = std.num.min<u64>(poll_ms, remaining_ms)
+                let sleep_ns: u64 = std.u64.saturating_mul(sleep_ms, REFRESH_NS_PER_MS)
+                std.sys.Clock.sleep(std.time.nanos(sleep_ns))
+            }
+        }
+    }
+}
+
+/// Process-local coalescer for automatic headless browser session renewal.
+/// Share handles with `SessionRefresher.share` and release every handle with `SessionRefresher.release`.
+pub struct SessionRefresher {
+    priv sf: std.sync.SingleFlight<str, Option<WorkspaceCredentials>, str>,
+    pub config: SessionRefreshConfig,
+}
+
+pub fn SessionRefresher.new(
+    config: SessionRefreshConfig = SessionRefreshConfig {},
+) -> SessionRefresher {
+    SessionRefresher {
+        sf: std.sync.SingleFlight.new<str, Option<WorkspaceCredentials>, str>(),
+        config,
+    }
+}
+
+pub fn SessionRefresher.share(r: SessionRefresher) -> SessionRefresher {
+    SessionRefresher {
+        sf: std.sync.SingleFlight.share<str, Option<WorkspaceCredentials>, str>(r.sf),
+        config: r.config,
+    }
+}
+
+pub fn SessionRefresher.release(move r: SessionRefresher) {
+    let SessionRefresher { sf, config: _ } = move r
+    std.sync.SingleFlight.release<str, Option<WorkspaceCredentials>, str>(move sf)
+}
+
+priv fn run_locked_session_refresh(
+    profile: str,
+    profile_dir: str,
+    origin: str,
+    stale: WorkspaceCredentials,
+    config: SessionRefreshConfig,
+) -> Result<Option<WorkspaceCredentials>, str>
+    needs { std.sys.Fs, std.sys.Clock, RefreshLockIo, SessionRefreshHooks } {
+    let lock_path = refresh_lock_path(profile_dir)
+    let guard_opt: Option<RefreshLockGuard> = try {
+        acquire_refresh_lock(lock_path, config)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(guard) = move guard_opt else {
+        return .Ok(.None)
+    }
+    defer RefreshLockGuard.release(move guard)
+
+    // Post-lock reuse: another process may have renewed the session while we waited.
+    if SessionRefreshHooks.lookup_credentials(profile) is .Some(current) {
+        if current.auth_type() == .Browser && !same_workspace_creds(current, stale) {
+            return .Ok(.Some(current))
+        }
+    }
+
+    if !SessionRefreshHooks.capture_headless(origin, config.capture_timeout_ms) {
+        return .Ok(.None)
+    }
+
+    // Post-capture verification: only accept renewed browser credentials distinct from `stale`.
+    if SessionRefreshHooks.lookup_credentials(profile) is .Some(renewed) {
+        if renewed.auth_type() == .Browser && !same_workspace_creds(renewed, stale) {
+            return .Ok(.Some(renewed))
+        }
+    }
+    .Ok(.None)
+}
+
+/// Coalesces concurrent same-profile browser session renewals in-process and serializes
+/// across processes via an exclusive `0600` sibling lockfile.
+pub fn SessionRefresher.refresh_if_needed(
+    r: SessionRefresher,
+    profile: str,
+    profile_dir: str,
+    stale: WorkspaceCredentials,
+) -> Option<WorkspaceCredentials>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, RefreshLockIo, SessionRefreshHooks } {
+    if !auto_refresh_enabled() {
+        return .None
+    }
+    let workspace_url: str = match stale {
+        .Standard { .. } => return .None,
+        .Browser { workspace_url, .. } => workspace_url.clone(),
+    }
+    if !is_owned_profile_dir(profile_dir) {
+        return .None
+    }
+    let .Some(origin) = slack_workspace_origin(workspace_url) else {
+        return .None
+    }
+
+    let flight_res: Result<Option<WorkspaceCredentials>, str> = try {
+        r.sf.run_cloned(profile.clone()) {
+            run_locked_session_refresh(profile, profile_dir, origin, stale, r.config)
+        }?
+    } catch {
+        std.tasks.Cancelled {} => .Ok(.None),
+    }
+    match flight_res {
+        .Ok(opt) => opt,
+        .Err(_) => .None,
+    }
+}
+
+/// Runs a Slack API request and, on a browser-auth HTTP 401/403 `session_rejected`
+/// error, performs at most one automatic headless session renewal and retries once.
+pub fn request_with_auto_refresh(
+    mut client: SlackClient,
+    lim: SlackRateLimiter,
+    refresher: SessionRefresher,
+    profile: str,
+    profile_dir: str,
+    method: str,
+    params: Vec<SlackParam>,
+) -> (SlackClient, std.json.Value)
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, RefreshLockIo, SessionRefreshHooks }
+    fails { SlackError } {
+    let first_res: Result<std.json.Value, SlackError> = try {
+        client.request_with_limiter(lim, method, params)?
+    }
+    match first_res {
+        .Ok(val) => (client.clone(), val),
+        .Err(err) => {
+            let can_refresh: bool = err.session_rejected
+                && (err.http_status is .Some(401u16) | .Some(403u16))
+                && client.auth_type() == .Browser
+            if !can_refresh {
+                fail err
+            }
+            let fresh_opt: Option<WorkspaceCredentials> =
+                match SessionRefreshHooks.lookup_credentials(profile) {
+                    .Some(stale) => refresher.refresh_if_needed(profile, profile_dir, stale),
+                    .None => .None,
+                }
+            let .Some(fresh) = fresh_opt else {
+                fail err
+            }
+            let updated = client.with_credentials(fresh)?
+            client = updated.clone()
+            let retry_val = updated.request_with_limiter(lim, method, params)?
+            (updated, retry_val)
+        }
+    }
+}

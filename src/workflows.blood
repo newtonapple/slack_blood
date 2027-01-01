@@ -1,0 +1,1512 @@
+namespace slack_blood
+
+// ============================================================================
+// 1. Auth-Mode Guard
+// ============================================================================
+
+/// Enforces that `client` is authenticated with browser credentials (`xoxc` + `xoxd`).
+pub fn require_browser_auth(client: SlackClient, feature: str) fails { SlackError } {
+    if client.auth_type() != .Browser {
+        fail SlackError.unsupported_auth(
+            "${feature} requires browser authentication.",
+            .Some("Authenticate via `slack-blood auth login-auto` to use ${feature}."),
+        )
+    }
+}
+
+// ============================================================================
+// Internal JSON & Formatting Helpers
+// ============================================================================
+
+priv fn wf_json_str(obj: view std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn wf_json_nonempty_str(obj: view std.json.Value, key: str) -> Option<str> {
+    match wf_json_str(obj, key) {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s) },
+        .None => .None,
+    }
+}
+
+priv fn wf_json_bool(obj: view std.json.Value, key: str) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn wf_json_u64(obj: view std.json.Value, key: str) -> Option<u64> {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => .Some(n),
+            .None => match v.as_i64() {
+                .Some(n) => if n >= 0i64 { .Some(n.to_u64()) } else { .None },
+                .None => match v.as_f64() {
+                    .Some(f) => if f >= 0.0f64 { .Some(f.to_u64()) } else { .None },
+                    .None => .None,
+                },
+            },
+        },
+        .None => .None,
+    }
+}
+
+priv fn wf_json_i64(obj: view std.json.Value, key: str) -> Option<i64> {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => .Some(n),
+            .None => match v.as_f64() {
+                .Some(f) => .Some(f.to_i64()),
+                .None => .None,
+            },
+        },
+        .None => .None,
+    }
+}
+
+priv fn wf_hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn wf_push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(wf_hex_nibble((b >> 4u8) & 0x0Fu8))
+    out.push_byte(wf_hex_nibble(b & 0x0Fu8))
+}
+
+/// Generates an RFC 4122 version 4 UUID from `std.sys.Random`.
+priv fn wf_uuid_v4() -> str needs { std.sys.Random } fails { SlackError } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        std.os.Errno { code } => {
+            fail SlackError {
+                code: .Unknown,
+                message: "Failed to generate random UUID (os error ${code}).",
+            }
+        }
+    }
+    if raw.len() != 16u64 {
+        fail SlackError {
+            code: .Unknown,
+            message: "Random byte source returned unexpected length for UUID.",
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0u64..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte(45u8)
+        }
+        let b: u8 = if i == 6u64 {
+            (raw[i] & 0x0Fu8) | 0x40u8
+        } else if i == 8u64 {
+            (raw[i] & 0x3Fu8) | 0x80u8
+        } else {
+            raw[i]
+        }
+        wf_push_hex_byte(mut out, b)
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => {
+            fail SlackError {
+                code: .Unknown,
+                message: "Generated UUID was not valid UTF-8.",
+            }
+        }
+    }
+}
+
+/// Formats a non-negative wall-clock nanosecond timestamp as `<secs>.<7-digit-frac>`.
+priv fn wf_format_wall_ts_7(now_wall_ns: i64) -> str fails { SlackError } {
+    if now_wall_ns < 0i64 {
+        fail SlackError.invalid_input("Wall-clock timestamp must be non-negative.")
+    }
+    let total_ns: u64 = now_wall_ns.to_u64()
+    let secs: u64 = total_ns / 1_000_000_000u64
+    let frac7: u64 = (total_ns % 1_000_000_000u64) / 100u64
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    out.push_u64(secs)
+    out.push_byte(46u8)
+    let div: u64 = 1_000_000u64
+    for _ in 0u64..7u64 {
+        let digit: u8 = ((frac7 / div) % 10u64).to_u8()
+        out.push_byte(48u8 + digit)
+        div /= 10u64
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => {
+            fail SlackError {
+                code: .Unknown,
+                message: "Formatted wall-clock timestamp was not valid UTF-8.",
+            }
+        }
+    }
+}
+
+priv fn wf_is_valid_ts(raw: str) -> bool {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return false
+    }
+    let seen_dot: bool = false
+    let before_dot: u64 = 0u64
+    let after_dot: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = raw.byte(i)
+        if b == 46u8 {
+            if seen_dot || before_dot == 0u64 {
+                return false
+            }
+            seen_dot = true
+        } else if b >= 48u8 && b <= 57u8 {
+            if seen_dot {
+                after_dot += 1u64
+            } else {
+                before_dot += 1u64
+            }
+        } else {
+            return false
+        }
+    }
+    if before_dot == 0u64 {
+        return false
+    }
+    if seen_dot && after_dot == 0u64 {
+        return false
+    }
+    true
+}
+
+/// Returns true iff `cursor` is a valid numeric Slack timestamp (`\d+(\.\d+)?`)
+/// containing at least one non-zero digit `'1'..'9'`.
+/// Rejects all-zero cursors such as `"0000000000.000000"` which `conversations.history`
+/// rejects with `invalid_ts_oldest`.
+pub fn is_usable_unread_cursor(cursor: str) -> bool {
+    if !wf_is_valid_ts(cursor) {
+        return false
+    }
+    let n: u64 = cursor.len()
+    for i in 0u64..n {
+        let b: u8 = cursor.byte(i)
+        if b >= 49u8 && b <= 57u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wf_compare_str_ascii_ci(a: str, b: str) -> std.Ordering {
+    let la = std.text.ascii_lower_str(a)
+    let lb = std.text.ascii_lower_str(b)
+    let alen: u64 = la.len()
+    let blen: u64 = lb.len()
+    let min_len: u64 = std.num.min<u64>(alen, blen)
+    for i in 0u64..min_len {
+        let ab: u8 = la.byte(i)
+        let bb: u8 = lb.byte(i)
+        if ab < bb {
+            return std.Ordering.Less
+        }
+        if ab > bb {
+            return std.Ordering.Greater
+        }
+    }
+    if alen < blen {
+        return std.Ordering.Less
+    }
+    if alen > blen {
+        return std.Ordering.Greater
+    }
+    let raw_min: u64 = std.num.min<u64>(a.len(), b.len())
+    for i in 0u64..raw_min {
+        let ab: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ab < bb {
+            return std.Ordering.Less
+        }
+        if ab > bb {
+            return std.Ordering.Greater
+        }
+    }
+    if a.len() < b.len() {
+        std.Ordering.Less
+    } else if a.len() > b.len() {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+priv fn wf_cmp_slack_ts_ordering(a: str, b: str) -> std.Ordering {
+    let c: i32 = compare_slack_ts(a, b)
+    if c < 0i32 {
+        std.Ordering.Less
+    } else if c > 0i32 {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+// ============================================================================
+// 2. Native Drafts (Browser Auth Required)
+// ============================================================================
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct DraftSummary {
+    pub draft_id: str,
+    pub channel_id: str,
+    pub text: str,
+    pub date_created: i64,
+    pub file_ids: Vec<str>,
+    @std.Json(omit_empty)
+    pub thread_ts: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub date_scheduled: Option<i64> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct CreatedDraft {
+    pub channel_id: str,
+    pub draft_id: str,
+    @std.Json(omit_empty)
+    pub thread_ts: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct WfDraftDestinationTop {
+    channel_id: str,
+}
+
+@derive(std.Json)
+priv struct WfDraftDestinationThread {
+    channel_id: str,
+    thread_ts: str,
+    broadcast: bool,
+}
+
+priv fn wf_render_rich_text_leaf(el: view std.json.Value) -> str {
+    let kind: str = wf_json_str(el, "type") ?? ""
+    match kind {
+        "text" => wf_json_str(el, "text") ?? "",
+        "emoji" => match wf_json_nonempty_str(el, "name") {
+            .Some(name) => ":${name}:",
+            .None => "",
+        },
+        "link" => match wf_json_nonempty_str(el, "text") {
+            .Some(label) => label,
+            .None => wf_json_str(el, "url") ?? "",
+        },
+        "user" => match wf_json_nonempty_str(el, "user_id") {
+            .Some(uid) => "<@${uid}>",
+            .None => "",
+        },
+        "channel" => match wf_json_nonempty_str(el, "channel_id") {
+            .Some(cid) => "<#${cid}>",
+            .None => "",
+        },
+        "usergroup" => match wf_json_nonempty_str(el, "usergroup_id") {
+            .Some(ugid) => "<!subteam^${ugid}>",
+            .None => "",
+        },
+        "broadcast" => match wf_json_nonempty_str(el, "range") {
+            .Some(r) => "<!${r}>",
+            .None => "",
+        },
+        "date" => wf_json_str(el, "fallback") ?? "",
+        _ => wf_json_str(el, "text") ?? "",
+    }
+}
+
+priv fn wf_render_rich_text_element(el: view std.json.Value) -> str {
+    let kind: str = wf_json_str(el, "type") ?? ""
+    match kind {
+        "rich_text_section" | "rich_text_quote" | "rich_text_preformatted" => {
+            let .Some(children) = el.get_view("elements") else {
+                return ""
+            }
+            if !children.is_array() {
+                return ""
+            }
+            let out: str = ""
+            let n: u64 = children.len()
+            for i in 0u64..n {
+                if children.at_view(i) is .Some(child) {
+                    out.push(wf_render_rich_text_leaf(child))
+                }
+            }
+            out
+        }
+        "rich_text_list" => {
+            let .Some(children) = el.get_view("elements") else {
+                return ""
+            }
+            if !children.is_array() {
+                return ""
+            }
+            let parts: Vec<str> = []
+            let n: u64 = children.len()
+            for i in 0u64..n {
+                if children.at_view(i) is .Some(child) {
+                    parts.push(wf_render_rich_text_element(child))
+                }
+            }
+            std.text.join(parts, "\n")
+        }
+        _ => wf_render_rich_text_leaf(el),
+    }
+}
+
+priv fn wf_extract_blocks_text(blocks_val: view std.json.Value) -> str {
+    if !blocks_val.is_array() {
+        return ""
+    }
+    let block_texts: Vec<str> = []
+    let bn: u64 = blocks_val.len()
+    for i in 0u64..bn {
+        let .Some(blk) = blocks_val.at_view(i) else {
+            continue
+        }
+        let btype: str = wf_json_str(blk, "type") ?? ""
+        if btype == "rich_text" {
+            let .Some(els) = blk.get_view("elements") else {
+                continue
+            }
+            if !els.is_array() {
+                continue
+            }
+            let en: u64 = els.len()
+            let acc: str = ""
+            let prev_type: str = ""
+            for j in 0u64..en {
+                let .Some(el) = els.at_view(j) else {
+                    continue
+                }
+                let el_type: str = wf_json_str(el, "type") ?? ""
+                let part: str = wf_render_rich_text_element(el)
+                let needs_break: bool = el_type != "rich_text_section"
+                    || (!prev_type.is_empty() && prev_type != "rich_text_section")
+                if !acc.is_empty() && !part.is_empty() && needs_break {
+                    if !acc.ends_with("\n") && !part.starts_with("\n") {
+                        acc.push("\n")
+                    }
+                }
+                acc.push(part)
+                prev_type = el_type
+            }
+            block_texts.push(acc)
+        } else if blk.get_view("text") is .Some(tv) {
+            if tv.as_str() is .Some(s) {
+                block_texts.push(s)
+            } else if wf_json_str(tv, "text") is .Some(inner) {
+                block_texts.push(inner)
+            }
+        }
+    }
+    std.text.join(block_texts, "\n")
+}
+
+/// Creates a native Slack draft via `drafts.create` (browser authentication required).
+pub fn create_draft(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    channel_id: str,
+    blocks_json: str,
+    thread_ts: Option<str>,
+) -> CreatedDraft needs { http.Client, std.sys.Clock, std.sys.Random } fails { SlackError } {
+    require_browser_auth(client, "Draft creation")?
+    let trimmed_channel: str = channel_id.trim()
+    if trimmed_channel.is_empty() {
+        fail SlackError.invalid_input("Channel ID must not be empty.")
+    }
+    let norm_thread_ts: Option<str> = match thread_ts {
+        .Some(ts) => {
+            let trimmed: str = ts.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None,
+    }
+    let client_msg_id: str = wf_uuid_v4()?
+    let destinations: str = match norm_thread_ts {
+        .Some(ts) => {
+            let dests: Vec<WfDraftDestinationThread> = [
+                WfDraftDestinationThread {
+                    channel_id: trimmed_channel.clone(),
+                    thread_ts: ts.clone(),
+                    broadcast: false,
+                },
+            ]
+            std.json.encode<Vec<WfDraftDestinationThread>>(dests)
+        }
+        .None => {
+            let dests: Vec<WfDraftDestinationTop> = [
+                WfDraftDestinationTop {
+                    channel_id: trimmed_channel.clone(),
+                },
+            ]
+            std.json.encode<Vec<WfDraftDestinationTop>>(dests)
+        }
+    }
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "client_msg_id", value: client_msg_id },
+        SlackParam.Text { name: "blocks", value: blocks_json.clone() },
+        SlackParam.Text { name: "destinations", value: destinations },
+        SlackParam.Text { name: "file_ids", value: "[]" },
+        SlackParam.Text { name: "is_from_composer", value: "false" },
+    ]
+    let resp = client.request_with_limiter(lim, "drafts.create", params)?
+    let draft_id_opt: Option<str> = match resp.get_view("draft") {
+        .Some(draft_obj) => match wf_json_nonempty_str(draft_obj, "id") {
+            .Some(id) => .Some(id),
+            .None => wf_json_nonempty_str(draft_obj, "draft_id"),
+        },
+        .None => .None,
+    }
+    let resolved_id: Option<str> = match draft_id_opt {
+        .Some(id) => .Some(id),
+        .None => match wf_json_nonempty_str(resp, "draft_id") {
+            .Some(id) => .Some(id),
+            .None => wf_json_nonempty_str(resp, "id"),
+        },
+    }
+    let .Some(draft_id) = resolved_id else {
+        fail SlackError {
+            code: .Unknown,
+            message: "Slack API error: drafts.create response missing draft ID.",
+        }
+    }
+    CreatedDraft {
+        channel_id: trimmed_channel,
+        draft_id,
+        thread_ts: norm_thread_ts,
+    }
+}
+
+/// Lists active native Slack drafts via `drafts.list` (browser authentication required).
+pub fn list_drafts(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    limit: u64 = 100u64,
+) -> Vec<DraftSummary> needs { http.Client, std.sys.Clock } fails { SlackError } {
+    require_browser_auth(client, "Listing drafts")?
+    if limit == 0u64 {
+        fail SlackError.invalid_input("Draft limit must be greater than 0.")
+    }
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "is_active", value: "true" },
+        SlackParam.Text { name: "limit", value: "${limit}" },
+    ]
+    let resp = client.request_with_limiter(lim, "drafts.list", params)?
+    let out: Vec<DraftSummary> = []
+    let .Some(drafts_val) = resp.get_view("drafts") else {
+        return out
+    }
+    if !drafts_val.is_array() {
+        return out
+    }
+    let n: u64 = drafts_val.len()
+    for i in 0u64..n {
+        if out.len() >= limit {
+            break
+        }
+        let .Some(d) = drafts_val.at_view(i) else {
+            continue
+        }
+        if wf_json_bool(d, "is_deleted") || wf_json_bool(d, "is_sent") {
+            continue
+        }
+        let .Some(draft_id) = wf_json_nonempty_str(d, "id") else {
+            continue
+        }
+        let .Some(dests) = d.get_view("destinations") else {
+            continue
+        }
+        if !dests.is_array() {
+            continue
+        }
+        let .Some(dest0) = dests.at_view(0u64) else {
+            continue
+        }
+        let .Some(channel_id) = wf_json_nonempty_str(dest0, "channel_id") else {
+            continue
+        }
+        let thread_ts: Option<str> = wf_json_nonempty_str(dest0, "thread_ts")
+        let date_created: i64 = wf_json_i64(d, "date_created") ?? 0i64
+        let date_scheduled: Option<i64> = match wf_json_i64(d, "date_scheduled") {
+            .Some(sched) => if sched > 0i64 { .Some(sched) } else { .None },
+            .None => .None,
+        }
+        let file_ids: Vec<str> = []
+        if d.get_view("file_ids") is .Some(fids) && fids.is_array() {
+            let fn_len: u64 = fids.len()
+            for j in 0u64..fn_len {
+                if fids.at_view(j) is .Some(fv) {
+                    if fv.as_str() is .Some(fid) && !fid.is_empty() {
+                        file_ids.push(fid)
+                    }
+                }
+            }
+        }
+        let text: str = match d.get_view("blocks") {
+            .Some(blocks_val) => wf_extract_blocks_text(blocks_val),
+            .None => "",
+        }
+        out.push(DraftSummary {
+            draft_id,
+            channel_id,
+            text,
+            date_created,
+            file_ids,
+            thread_ts,
+            date_scheduled,
+        })
+    }
+    out
+}
+
+/// Deletes a native Slack draft via `drafts.delete` (browser authentication required).
+pub fn delete_draft(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    draft_id: str,
+    now_wall_ns: i64,
+) needs { http.Client, std.sys.Clock } fails { SlackError } {
+    require_browser_auth(client, "Deleting drafts")?
+    let trimmed_id: str = draft_id.trim()
+    if trimmed_id.is_empty() {
+        fail SlackError.invalid_input("Draft ID must not be empty.")
+    }
+    let client_ts: str = wf_format_wall_ts_7(now_wall_ns)?
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "draft_id", value: trimmed_id },
+        SlackParam.Text { name: "client_last_updated_ts", value: client_ts },
+    ]
+    let _ = client.request_with_limiter(lim, "drafts.delete", params)?
+}
+
+// ============================================================================
+// 3. Unread Catch-Up (`conversations unread` & `--messages`)
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct UnreadThreadsSummary {
+    pub has_unreads: bool,
+    pub mention_count: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct UnreadChannel {
+    pub id: str,
+    pub name: str,
+    pub mention_count: u64,
+    pub has_unreads: bool,
+    @std.Json(omit_empty)
+    pub unread_count: Option<u64> = .None,
+    pub is_im: bool,
+    pub is_mpim: bool,
+    pub is_private: bool,
+    @std.Json(omit_empty)
+    pub last_read: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub latest: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct UnreadChannelWithMessages {
+    pub channel: UnreadChannel,
+    pub messages: Vec<std.json.Value>,
+    pub has_more: bool,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct UnreadThreadItem {
+    pub channel_id: str,
+    pub thread_ts: str,
+    pub root: std.json.Value,
+    pub unread_replies: Vec<std.json.Value>,
+    pub has_more: bool,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct UnreadSummaryResult {
+    pub unread_channels: Vec<UnreadChannel>,
+    @std.Json(omit_empty)
+    pub threads: Option<UnreadThreadsSummary> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct UnreadDetailedResult {
+    pub channels: Vec<UnreadChannelWithMessages>,
+    @std.Json(omit_empty)
+    pub threads_summary: Option<UnreadThreadsSummary> = .None,
+    pub thread_items: Vec<UnreadThreadItem>,
+    pub threads_has_more: bool,
+    pub threads_unavailable: bool,
+    pub users: Vec<std.json.Value>,
+}
+
+priv struct WfRawUnreadEntry {
+    id: str,
+    mention_count: u64,
+    has_unreads: bool,
+    default_is_im: bool,
+    default_is_mpim: bool,
+    last_read: Option<str>,
+    latest: Option<str>,
+}
+
+@derive(Copy)
+priv struct WfTypesFilter {
+    keep_all: bool,
+    channels: bool,
+    dms: bool,
+    groups: bool,
+}
+
+priv fn wf_parse_types_filter(types_csv: str) -> WfTypesFilter {
+    let trimmed: str = types_csv.trim()
+    if trimmed.is_empty() {
+        return WfTypesFilter { keep_all: true, channels: true, dms: true, groups: true }
+    }
+    let parts: Vec<str> = trimmed.split(",")
+    let channels: bool = false
+    let dms: bool = false
+    let groups: bool = false
+    let saw_any: bool = false
+    for i in 0u64..parts.len() {
+        let tok: str = std.text.ascii_lower_str(parts[i].trim())
+        if tok.is_empty() {
+            continue
+        }
+        saw_any = true
+        if tok == "channels" {
+            channels = true
+        } else if tok == "dms" {
+            dms = true
+        } else if tok == "groups" {
+            groups = true
+        }
+    }
+    if !saw_any {
+        return WfTypesFilter { keep_all: true, channels: true, dms: true, groups: true }
+    }
+    WfTypesFilter { keep_all: false, channels, dms, groups }
+}
+
+priv fn wf_matches_type_filter(ch: UnreadChannel, filt: WfTypesFilter) -> bool {
+    if filt.keep_all {
+        return true
+    }
+    if ch.is_im {
+        return filt.dms
+    }
+    if ch.is_mpim {
+        return filt.groups
+    }
+    filt.channels
+}
+
+priv fn wf_collect_counts_bucket(
+    mut entries: Vec<WfRawUnreadEntry>,
+    resp: view std.json.Value,
+    key: str,
+    default_is_im: bool,
+    default_is_mpim: bool,
+) {
+    let .Some(arr) = resp.get_view(key) else {
+        return
+    }
+    if !arr.is_array() {
+        return
+    }
+    let n: u64 = arr.len()
+    for i in 0u64..n {
+        let .Some(item) = arr.at_view(i) else {
+            continue
+        }
+        let .Some(id) = wf_json_nonempty_str(item, "id") else {
+            continue
+        }
+        let has_unreads: bool = wf_json_bool(item, "has_unreads")
+        let mention_count: u64 = wf_json_u64(item, "mention_count") ?? 0u64
+        if !has_unreads && mention_count == 0u64 {
+            continue
+        }
+        let last_read: Option<str> = wf_json_nonempty_str(item, "last_read")
+        let latest: Option<str> = wf_json_nonempty_str(item, "latest")
+        entries.push(WfRawUnreadEntry {
+            id,
+            mention_count,
+            has_unreads,
+            default_is_im,
+            default_is_mpim,
+            last_read,
+            latest,
+        })
+    }
+}
+
+priv fn wf_sort_unread_channels(mut channels: Vec<UnreadChannel>) {
+    channels.sort_by(|a: UnreadChannel, b: UnreadChannel| -> std.Ordering {
+        if a.mention_count > b.mention_count {
+            std.Ordering.Less
+        } else if a.mention_count < b.mention_count {
+            std.Ordering.Greater
+        } else {
+            wf_compare_str_ascii_ci(a.name, b.name)
+        }
+    })
+}
+
+priv fn wf_lookup_im_user_display(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    user_id: str,
+) -> str needs { http.Client, std.sys.Clock } {
+    let res = try client.users_info(lim, user_id)
+    match res {
+        .Ok(resp) => match resp.get_view("user") {
+            .Some(u) => match wf_json_nonempty_str(u, "real_name") {
+                .Some(rn) => rn,
+                .None => wf_json_nonempty_str(u, "name") ?? user_id.clone(),
+            },
+            .None => user_id.clone(),
+        },
+        .Err(_) => user_id.clone(),
+    }
+}
+
+priv fn wf_enrich_unread_entry(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    entry: WfRawUnreadEntry,
+) -> UnreadChannel needs { http.Client, std.sys.Clock } {
+    let info_res = try conversation_info(client, lim, entry.id)
+    let is_im: bool = entry.default_is_im
+    let is_mpim: bool = entry.default_is_mpim
+    let is_private: bool = false
+    let name: str = entry.id.clone()
+    match info_res {
+        .Ok(ch) => {
+            is_im = match ch.get_view("is_im") {
+                .Some(v) => v.as_bool() ?? entry.default_is_im,
+                .None => entry.default_is_im,
+            }
+            is_mpim = match ch.get_view("is_mpim") {
+                .Some(v) => v.as_bool() ?? entry.default_is_mpim,
+                .None => entry.default_is_mpim,
+            }
+            is_private = wf_json_bool(ch, "is_private")
+            if is_im {
+                match wf_json_nonempty_str(ch, "user") {
+                    .Some(uid) => {
+                        name = wf_lookup_im_user_display(client, lim, uid)
+                    }
+                    .None => {
+                        name = wf_json_nonempty_str(ch, "name") ?? entry.id.clone()
+                    }
+                }
+            } else {
+                name = wf_json_nonempty_str(ch, "name") ?? entry.id.clone()
+            }
+        }
+        .Err(_) => {}
+    }
+    UnreadChannel {
+        id: entry.id.clone(),
+        name,
+        mention_count: entry.mention_count,
+        has_unreads: entry.has_unreads,
+        unread_count: .None,
+        is_im,
+        is_mpim,
+        is_private,
+        last_read: entry.last_read.clone(),
+        latest: entry.latest.clone(),
+    }
+}
+
+priv fn wf_parse_threads_summary(resp: view std.json.Value) -> Option<UnreadThreadsSummary> {
+    let .Some(t) = resp.get_view("threads") else {
+        return .None
+    }
+    if !t.is_object() {
+        return .None
+    }
+    let has_unreads: bool = wf_json_bool(t, "has_unreads")
+    let mention_count: u64 = wf_json_u64(t, "mention_count") ?? 0u64
+    .Some(UnreadThreadsSummary { has_unreads, mention_count })
+}
+
+/// Fetches a summary of unread conversations (and workspace-wide thread summary under browser auth).
+pub fn fetch_unread_summary(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    types_csv: str = "channels,dms,groups",
+) -> UnreadSummaryResult needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let filt: WfTypesFilter = wf_parse_types_filter(types_csv)
+    match client.auth_type() {
+        .Browser => {
+            let resp = client.request_with_limiter(lim, "client.counts", [])?
+            let raw_entries: Vec<WfRawUnreadEntry> = []
+            wf_collect_counts_bucket(mut raw_entries, resp, "channels", false, false)
+            wf_collect_counts_bucket(mut raw_entries, resp, "mpims", false, true)
+            wf_collect_counts_bucket(mut raw_entries, resp, "ims", true, false)
+
+            let channels: Vec<UnreadChannel> = []
+            for i in 0u64..raw_entries.len() {
+                let enriched = wf_enrich_unread_entry(client, lim, raw_entries[i])
+                if wf_matches_type_filter(enriched, filt) {
+                    channels.push(enriched)
+                }
+            }
+            wf_sort_unread_channels(mut channels)
+            let threads = wf_parse_threads_summary(resp)
+            UnreadSummaryResult { unread_channels: channels, threads }
+        }
+        .Standard => {
+            let params: Vec<SlackParam> = [
+                SlackParam.Text { name: "types", value: "public_channel,private_channel,mpim,im" },
+                SlackParam.Text { name: "limit", value: "1000" },
+            ]
+            let resp = client.request_with_limiter(lim, "conversations.list", params)?
+            let channels: Vec<UnreadChannel> = []
+            if resp.get_view("channels") is .Some(arr) && arr.is_array() {
+                let n: u64 = arr.len()
+                for i in 0u64..n {
+                    let .Some(ch) = arr.at_view(i) else {
+                        continue
+                    }
+                    if !wf_json_bool(ch, "is_member") {
+                        continue
+                    }
+                    let uc: u64 = wf_json_u64(ch, "unread_count") ?? 0u64
+                    let ucd: u64 = wf_json_u64(ch, "unread_count_display") ?? 0u64
+                    if uc == 0u64 && ucd == 0u64 {
+                        continue
+                    }
+                    let .Some(id) = wf_json_nonempty_str(ch, "id") else {
+                        continue
+                    }
+                    let is_im: bool = wf_json_bool(ch, "is_im")
+                    let is_mpim: bool = wf_json_bool(ch, "is_mpim")
+                    let is_private: bool = wf_json_bool(ch, "is_private")
+                    let name: str = match wf_json_nonempty_str(ch, "name") {
+                        .Some(nm) => nm,
+                        .None => wf_json_nonempty_str(ch, "user") ?? id.clone(),
+                    }
+                    let mention_count: u64 = wf_json_u64(ch, "mention_count_display") ?? 0u64
+                    let unread_count_val: u64 = if ucd > 0u64 { ucd } else { uc }
+                    let last_read: Option<str> = wf_json_nonempty_str(ch, "last_read")
+                    let latest: Option<str> = match ch.get_view("latest") {
+                        .Some(lv) => match lv.as_str() {
+                            .Some(s) => if s.is_empty() { .None } else { .Some(s) },
+                            .None => wf_json_nonempty_str(lv, "ts"),
+                        },
+                        .None => .None,
+                    }
+                    let item = UnreadChannel {
+                        id,
+                        name,
+                        mention_count,
+                        has_unreads: true,
+                        unread_count: .Some(unread_count_val),
+                        is_im,
+                        is_mpim,
+                        is_private,
+                        last_read,
+                        latest,
+                    }
+                    if wf_matches_type_filter(item, filt) {
+                        channels.push(item)
+                    }
+                }
+            }
+            wf_sort_unread_channels(mut channels)
+            UnreadSummaryResult { unread_channels: channels, threads: .None }
+        }
+    }
+}
+
+priv fn wf_sort_messages_oldest_first(mut msgs: Vec<std.json.Value>) {
+    msgs.sort_by(|a: std.json.Value, b: std.json.Value| -> std.Ordering {
+        let ta: str = wf_json_str(a, "ts") ?? ""
+        let tb: str = wf_json_str(b, "ts") ?? ""
+        wf_cmp_slack_ts_ordering(ta, tb)
+    })
+}
+
+priv fn wf_extract_valid_messages(arr_val: view std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if !arr_val.is_array() {
+        return out
+    }
+    let n: u64 = arr_val.len()
+    for i in 0u64..n {
+        let .Some(msg) = arr_val.at_view(i) else {
+            continue
+        }
+        if !msg.is_object() {
+            continue
+        }
+        if wf_json_nonempty_str(msg, "ts") is .Some(ts) && wf_is_valid_ts(ts) {
+            out.push(msg.to_owned())
+        }
+    }
+    out
+}
+
+priv fn wf_cut_messages_at_last_read(
+    mut msgs: Vec<std.json.Value>,
+    usable_last_read: Option<str>,
+    limit: u64,
+    resp_has_more: bool,
+) -> (Vec<std.json.Value>, bool) {
+    wf_sort_messages_oldest_first(mut msgs)
+    match usable_last_read {
+        .Some(lr) => {
+            let unread: Vec<std.json.Value> = []
+            for i in 0u64..msgs.len() {
+                let ts: str = wf_json_str(msgs[i], "ts") ?? ""
+                if compare_slack_ts(ts, lr) > 0i32 {
+                    unread.push(msgs[i].clone())
+                }
+            }
+            let cut_more: bool = unread.len() > limit
+            let take: u64 = std.num.min<u64>(unread.len(), limit)
+            let out: Vec<std.json.Value> = []
+            for i in 0u64..take {
+                out.push(unread[i].clone())
+            }
+            (out, cut_more || resp_has_more)
+        }
+        .None => {
+            let total: u64 = msgs.len()
+            let cut_more: bool = total > limit
+            let start: u64 = if total > limit { total - limit } else { 0u64 }
+            let out: Vec<std.json.Value> = []
+            for i in start..total {
+                out.push(msgs[i].clone())
+            }
+            (out, cut_more || resp_has_more)
+        }
+    }
+}
+
+priv const WF_MAX_THREAD_PAGES: u64 = 5u64
+
+priv struct WfThreadFetchOutcome {
+    items: Vec<UnreadThreadItem>,
+    has_more: bool,
+    unavailable: bool,
+}
+
+priv fn wf_next_thread_cursor_from_entry(entry: view std.json.Value) -> Option<str> {
+    if entry.get_view("root_msg") is .Some(root) {
+        if wf_json_nonempty_str(root, "latest_reply") is .Some(lr) {
+            if is_usable_unread_cursor(lr) {
+                return .Some(lr)
+            }
+        }
+    }
+    if entry.get_view("unread_replies") is .Some(replies) && replies.is_array() {
+        let rlen: u64 = replies.len()
+        if rlen > 0u64 {
+            if replies.at_view(rlen - 1u64) is .Some(last_reply) {
+                if wf_json_nonempty_str(last_reply, "ts") is .Some(rts) {
+                    if is_usable_unread_cursor(rts) {
+                        return .Some(rts)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn wf_fetch_unread_threads(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    threads_summary: Option<UnreadThreadsSummary>,
+    limit: u64,
+) -> WfThreadFetchOutcome needs { http.Client, std.sys.Clock } {
+    if threads_summary is .Some(ts) && !ts.has_unreads && ts.mention_count == 0u64 {
+        return WfThreadFetchOutcome { items: [], has_more: false, unavailable: false }
+    }
+    let items: Vec<UnreadThreadItem> = []
+    let seen_keys: Set<str> = Set.new<str>()
+    let current_ts: Option<str> = .None
+    let threads_has_more: bool = false
+    let threads_unavailable: bool = false
+    let skipped_malformed: u64 = 0u64
+
+    for page in 0u64..WF_MAX_THREAD_PAGES {
+        let params: Vec<SlackParam> = []
+        if current_ts is .Some(cts) {
+            params.push(SlackParam.Text { name: "current_ts", value: cts.clone() })
+        }
+        let outcome = try client.request_with_limiter(lim, "subscriptions.thread.getView", params)
+        let raw: std.json.Value = match outcome {
+            .Ok(v) => v,
+            .Err(_) => {
+                if page == 0u64 {
+                    threads_unavailable = true
+                } else {
+                    threads_has_more = true
+                }
+                break
+            }
+        }
+        let .Some(threads_arr) = raw.get_view("threads") else {
+            if page == 0u64 {
+                threads_unavailable = true
+            } else {
+                threads_has_more = true
+            }
+            break
+        }
+        if !raw.is_object() || !threads_arr.is_array() {
+            if page == 0u64 {
+                threads_unavailable = true
+            } else {
+                threads_has_more = true
+            }
+            break
+        }
+
+        let tlen: u64 = threads_arr.len()
+        let page_unread: u64 = 0u64
+        let page_read: u64 = 0u64
+        let page_malformed: u64 = 0u64
+
+        for i in 0u64..tlen {
+            let .Some(entry) = threads_arr.at_view(i) else {
+                page_malformed += 1u64
+                skipped_malformed += 1u64
+                continue
+            }
+            if !entry.is_object() {
+                page_malformed += 1u64
+                skipped_malformed += 1u64
+                continue
+            }
+            // Classify read entries: unread_replies is absent, null, or [].
+            let unread_replies_opt = entry.get_view("unread_replies")
+            let is_read_entry: bool = match unread_replies_opt {
+                .None => true,
+                .Some(rv) => rv.is_null() || (rv.is_array() && rv.len() == 0u64),
+            }
+            if is_read_entry {
+                page_read += 1u64
+                continue
+            }
+            let .Some(replies_val) = unread_replies_opt else {
+                page_malformed += 1u64
+                skipped_malformed += 1u64
+                continue
+            }
+            let .Some(root_val) = entry.get_view("root_msg") else {
+                page_malformed += 1u64
+                skipped_malformed += 1u64
+                continue
+            }
+            if !root_val.is_object() || !replies_val.is_array() {
+                page_malformed += 1u64
+                skipped_malformed += 1u64
+                continue
+            }
+            let .Some(root_ts) = wf_json_nonempty_str(root_val, "ts") else {
+                page_malformed += 1u64
+                skipped_malformed += 1u64
+                continue
+            }
+            if !wf_is_valid_ts(root_ts) {
+                page_malformed += 1u64
+                skipped_malformed += 1u64
+                continue
+            }
+            let .Some(channel_id) = wf_json_nonempty_str(root_val, "channel") else {
+                page_malformed += 1u64
+                skipped_malformed += 1u64
+                continue
+            }
+            let valid_replies = wf_extract_valid_messages(replies_val)
+            if valid_replies.is_empty() {
+                page_malformed += 1u64
+                skipped_malformed += 1u64
+                continue
+            }
+            wf_sort_messages_oldest_first(mut valid_replies)
+            let item_has_more: bool = valid_replies.len() > limit
+            let take: u64 = std.num.min<u64>(valid_replies.len(), limit)
+            let sliced_replies: Vec<std.json.Value> = []
+            for j in 0u64..take {
+                sliced_replies.push(valid_replies[j].clone())
+            }
+            let thread_ts: str = match wf_json_nonempty_str(root_val, "thread_ts") {
+                .Some(tts) => if wf_is_valid_ts(tts) { tts } else { root_ts.clone() },
+                .None => root_ts.clone(),
+            }
+            let dedup_key: str = "${channel_id}:${thread_ts}"
+            if !seen_keys.contains(dedup_key) {
+                seen_keys.insert(dedup_key)
+                items.push(UnreadThreadItem {
+                    channel_id,
+                    thread_ts,
+                    root: root_val.to_owned(),
+                    unread_replies: sliced_replies,
+                    has_more: item_has_more,
+                })
+            }
+            page_unread += 1u64
+        }
+
+        if page == 0u64 && page_unread == 0u64 && page_read == 0u64 && page_malformed > 0u64 {
+            threads_unavailable = true
+            break
+        }
+
+        let raw_has_more: bool = wf_json_bool(raw, "has_more")
+        if !raw_has_more || page_read > 0u64 {
+            threads_has_more = skipped_malformed > 0u64
+            break
+        }
+
+        // Compute next cursor strictly from the last thread entry (never response.max_ts).
+        let next_cursor: Option<str> = if tlen > 0u64 {
+            match threads_arr.at_view(tlen - 1u64) {
+                .Some(last_entry) => wf_next_thread_cursor_from_entry(last_entry),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+
+        let .Some(nc) = next_cursor else {
+            threads_has_more = true
+            break
+        }
+        if current_ts == .Some(nc.clone()) || page + 1u64 >= WF_MAX_THREAD_PAGES {
+            threads_has_more = true
+            break
+        }
+        current_ts = .Some(nc)
+    }
+
+    WfThreadFetchOutcome {
+        items,
+        has_more: threads_has_more,
+        unavailable: threads_unavailable,
+    }
+}
+
+priv fn wf_record_author(mut seen: Set<str>, mut order: Vec<str>, msg: view std.json.Value) {
+    if wf_json_nonempty_str(msg, "user") is .Some(uid) {
+        if !seen.contains(uid) {
+            seen.insert(uid.clone())
+            order.push(uid)
+        }
+    }
+}
+
+/// Fetches detailed unread messages across top unread conversations plus unread followed threads
+/// and best-effort author metadata (browser authentication required).
+pub fn fetch_unread_detailed(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    types_csv: str = "channels,dms,groups",
+    max_conversations: u64 = 10u64,
+    limit: u64 = 20u64,
+) -> UnreadDetailedResult needs { http.Client, std.sys.Clock } fails { SlackError } {
+    require_browser_auth(client, "`conversations unread --messages`")?
+    if max_conversations < 1u64 {
+        fail SlackError.invalid_input("max_conversations must be at least 1.")
+    }
+    if limit < 1u64 || limit > 999u64 {
+        fail SlackError.invalid_input("limit must be between 1 and 999.")
+    }
+
+    let summary = fetch_unread_summary(client, lim, types_csv)?
+    let candidates: Vec<UnreadChannel> = summary.unread_channels
+    // Stable sort by mention_count descending preserves tie-break ordering.
+    candidates.sort_by(|a: UnreadChannel, b: UnreadChannel| -> std.Ordering {
+        if a.mention_count > b.mention_count {
+            std.Ordering.Less
+        } else if a.mention_count < b.mention_count {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+
+    let selected_count: u64 = std.num.min<u64>(candidates.len(), max_conversations)
+    let channels_out: Vec<UnreadChannelWithMessages> = []
+    for i in 0u64..selected_count {
+        let ch: UnreadChannel = candidates[i].clone()
+        let usable_last_read: Option<str> = match ch.last_read {
+            .Some(lr) => if is_usable_unread_cursor(lr) { .Some(lr.clone()) } else { .None },
+            .None => .None,
+        }
+        let hist_resp = client.conversations_history(
+            lim,
+            ch.id,
+            limit,
+            usable_last_read,
+            .None,
+        )?
+        let raw_msgs: Vec<std.json.Value> = match hist_resp.get_view("messages") {
+            .Some(arr) => wf_extract_valid_messages(arr),
+            .None => [],
+        }
+        let resp_has_more: bool = wf_json_bool(hist_resp, "has_more")
+        let (cut_msgs, has_more) = wf_cut_messages_at_last_read(
+            mut raw_msgs,
+            usable_last_read,
+            limit,
+            resp_has_more,
+        )
+        channels_out.push(UnreadChannelWithMessages {
+            channel: ch,
+            messages: cut_msgs,
+            has_more,
+        })
+    }
+
+    let thread_res = wf_fetch_unread_threads(client, lim, summary.threads, limit)
+
+    // Collect unique author IDs across channel messages and unread thread roots/replies.
+    let author_seen: Set<str> = Set.new<str>()
+    let author_ids: Vec<str> = []
+    for i in 0u64..channels_out.len() {
+        let msgs = channels_out[i].messages
+        for j in 0u64..msgs.len() {
+            wf_record_author(mut author_seen, mut author_ids, msgs[j])
+        }
+    }
+    for i in 0u64..thread_res.items.len() {
+        let item = thread_res.items[i]
+        wf_record_author(mut author_seen, mut author_ids, item.root)
+        for j in 0u64..item.unread_replies.len() {
+            wf_record_author(mut author_seen, mut author_ids, item.unread_replies[j])
+        }
+    }
+
+    let users_out: Vec<std.json.Value> = []
+    for i in 0u64..author_ids.len() {
+        let ures = try client.users_info(lim, author_ids[i])
+        if ures is .Ok(uresp) {
+            if uresp.get_view("user") is .Some(u) && u.is_object() {
+                users_out.push(u.to_owned())
+            }
+        }
+    }
+
+    UnreadDetailedResult {
+        channels: channels_out,
+        threads_summary: summary.threads,
+        thread_items: thread_res.items,
+        threads_has_more: thread_res.has_more,
+        threads_unavailable: thread_res.unavailable,
+        users: users_out,
+    }
+}
+
+// ============================================================================
+// 4. Users & Conversation Helpers
+// ============================================================================
+
+/// Classifies a Slack user JSON object into one of:
+/// `DEACTIVATED`, `bot`, `guest (single-channel)`, `guest (multi-channel)`, or `active`.
+pub fn user_account_status(u: std.json.Value) -> str {
+    if wf_json_bool(u, "deleted") {
+        return "DEACTIVATED"
+    }
+    if wf_json_bool(u, "is_bot") {
+        return "bot"
+    }
+    if wf_json_bool(u, "is_ultra_restricted") {
+        return "guest (single-channel)"
+    }
+    if wf_json_bool(u, "is_restricted") {
+        return "guest (multi-channel)"
+    }
+    "active"
+}
+
+/// Paginates `users.list` (with cursor cycle guard) until `limit` users matching
+/// `status_filter` (`"all"`, `"active"`, or `"deactivated"`) are collected or pages end.
+pub fn list_users(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    limit: u64 = 200u64,
+    status_filter: str = "all",
+) -> Vec<std.json.Value> needs { http.Client, std.sys.Clock } fails { SlackError } {
+    if limit == 0u64 {
+        fail SlackError.invalid_input("User list limit must be greater than 0.")
+    }
+    if status_filter != "all" && status_filter != "active" && status_filter != "deactivated" {
+        fail SlackError.invalid_input(
+            "Invalid user status filter '${status_filter}': expected all, active, or deactivated.",
+        )
+    }
+    let out: Vec<std.json.Value> = []
+    let seen_cursors: Set<str> = Set.new<str>()
+    let cursor_opt: Option<str> = .None
+
+    loop {
+        let params: Vec<SlackParam> = [
+            SlackParam.Text { name: "limit", value: "200" },
+        ]
+        if cursor_opt is .Some(cur) {
+            params.push(SlackParam.Text { name: "cursor", value: cur.clone() })
+        }
+        let resp = client.request_with_limiter(lim, "users.list", params)?
+        if resp.get_view("members") is .Some(members) && members.is_array() {
+            let n: u64 = members.len()
+            for i in 0u64..n {
+                let .Some(u) = members.at_view(i) else {
+                    continue
+                }
+                let is_deleted: bool = wf_json_bool(u, "deleted")
+                let matches: bool = if status_filter == "all" {
+                    true
+                } else if status_filter == "active" {
+                    !is_deleted
+                } else {
+                    is_deleted
+                }
+                if matches {
+                    out.push(u.to_owned())
+                    if out.len() >= limit {
+                        return out
+                    }
+                }
+            }
+        }
+        let next_cursor: Option<str> = match resp.get_view("response_metadata") {
+            .Some(meta) => match wf_json_str(meta, "next_cursor") {
+                .Some(raw) => {
+                    let trimmed: str = raw.trim()
+                    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+                }
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let .Some(nc) = next_cursor else {
+            break
+        }
+        if seen_cursors.contains(nc) {
+            break
+        }
+        seen_cursors.insert(nc.clone())
+        cursor_opt = .Some(nc)
+    }
+    out
+}
+
+/// Looks up a Slack user by email address via `users.lookupByEmail`.
+pub fn lookup_user_by_email(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    email: str,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let trimmed: str = email.trim()
+    if trimmed.is_empty() {
+        fail SlackError.invalid_input("Email address must not be empty.")
+    }
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "email", value: trimmed },
+    ]
+    let outcome = try client.request_with_limiter(lim, "users.lookupByEmail", params)
+    let resp = match outcome {
+        .Ok(v) => v,
+        .Err(err) => {
+            if err.slack_error == .Some("missing_scope") {
+                fail SlackError {
+                    code: err.code,
+                    message: err.message,
+                    hint: .Some("Token requires the `users:read.email` scope for email lookup."),
+                    retryable: err.retryable,
+                    slack_error: err.slack_error,
+                    http_status: err.http_status,
+                    retry_after_ms: err.retry_after_ms,
+                    session_rejected: err.session_rejected,
+                    network_error: err.network_error,
+                }
+            }
+            fail err
+        }
+    }
+    match resp.get_view("user") {
+        .Some(u) if u.is_object() => u.to_owned(),
+        _ => fail SlackError.not_found("User not found for email."),
+    }
+}
+
+/// Opens a direct message or multi-person DM via `conversations.open` and returns the channel ID.
+pub fn open_conversation(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    user_ids: [str],
+) -> str needs { http.Client, std.sys.Clock } fails { SlackError } {
+    if user_ids.len() == 0u64 {
+        fail SlackError.invalid_input("At least one user ID is required to open a conversation.")
+    }
+    if user_ids.len() > 8u64 {
+        fail SlackError.invalid_input("At most 8 user IDs may be passed to conversations.open.")
+    }
+    let cleaned: Vec<str> = []
+    for i in 0u64..user_ids.len() {
+        let uid: str = user_ids[i].trim()
+        if uid.is_empty() {
+            fail SlackError.invalid_input("User ID must not be empty.")
+        }
+        cleaned.push(uid)
+    }
+    let joined: str = std.text.join(cleaned, ",")
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "users", value: joined },
+    ]
+    let resp = client.request_with_limiter(lim, "conversations.open", params)?
+    match resp.get_view("channel") {
+        .Some(ch) => match wf_json_nonempty_str(ch, "id") {
+            .Some(cid) => cid,
+            .None => fail SlackError {
+                code: .Unknown,
+                message: "Slack API error: conversations.open response missing channel ID.",
+            },
+        },
+        .None => fail SlackError {
+            code: .Unknown,
+            message: "Slack API error: conversations.open response missing channel object.",
+        },
+    }
+}
+
+/// Fetches conversation metadata via `conversations.info` and returns the `channel` JSON object.
+pub fn conversation_info(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    channel_id: str,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let trimmed: str = channel_id.trim()
+    if trimmed.is_empty() {
+        fail SlackError.invalid_input("Channel ID must not be empty.")
+    }
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "channel", value: trimmed },
+    ]
+    let resp = client.request_with_limiter(lim, "conversations.info", params)?
+    match resp.get_view("channel") {
+        .Some(ch) if ch.is_object() => ch.to_owned(),
+        _ => fail SlackError.not_found("Conversation not found."),
+    }
+}

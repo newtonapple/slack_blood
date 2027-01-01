@@ -1,0 +1,611 @@
+namespace slack_blood
+
+// ============================================================================
+// Test Helpers for `files.blood`
+// ============================================================================
+
+priv fn ftest_release_counter(move a: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.release_atomic<u64>(move a)
+}
+
+priv layer FScriptedReplies(move replies: Vec<http.StubReply>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    let idx: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    defer ftest_release_counter(move idx)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let i: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(idx) { a =>
+            a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        }
+        let chosen: http.StubReply = if i < replies.len() {
+            replies[i].clone()
+        } else {
+            replies[replies.len() - 1u64].clone()
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.set_default_reply(.Some(chosen))
+        http.Client.open(req)?
+    }
+
+    ..
+}
+
+priv fn ftest_reply(
+    status: u16,
+    body: Vec<u8>,
+    header_pairs: [(str, str)],
+) -> http.StubReply fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    for i in 0u64..header_pairs.len() {
+        let (k, v) = header_pairs[i]
+        headers.set(k, v)?
+    }
+    http.StubReply.Ok { status, headers, body: body.clone() }
+}
+
+priv fn ftest_json_reply(body: str) -> http.StubReply fails { http.InvalidHeader } {
+    ftest_reply(200u16, std.bytes.of_str(body), [("Content-Type", "application/json")])?
+}
+
+priv fn ftest_body_text(req: http.ClientRequest) -> str fails { std.Malformed } {
+    match req.body {
+        .Empty => "",
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_slice(data.view_of())?,
+    }
+}
+
+priv fn ftest_standard_client() -> SlackClient fails { SlackError } {
+    let creds = WorkspaceCredentials.Standard {
+        token: std.Redacted.new<str>("xoxb-file-secret-tok"),
+        token_type: .Bot,
+    }
+    SlackClient.new(creds, "Acme", RetryConfig { max_retries: 0u64 })?
+}
+
+priv fn ftest_browser_client_with_scope(scope: Option<DbdDownloadScope>) -> SlackClient fails { SlackError } {
+    let creds = WorkspaceCredentials.Browser {
+        workspace_url: "https://acme.slack.com",
+        xoxc: std.Redacted.new<str>("xoxc-file-tok"),
+        xoxd: std.Redacted.new<str>("xoxd-file-cookie"),
+        dbd: .Some(std.Redacted.new<str>("dbd-secret-val")),
+        dbd_scope: scope,
+        user_agent: .Some("Mozilla/5.0 FileTest"),
+    }
+    SlackClient.new(creds, "Acme", RetryConfig { max_retries: 0u64 })?
+}
+
+priv fn ftest_form_param(body: str, key: str) -> Option<str> fails { std.Malformed } {
+    let params = std.url.QueryParams.parse(body)?
+    match params.get(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+// ============================================================================
+// 1. URL Security & Sign-In HTML Detection Tests
+// ============================================================================
+
+test "assert_slack_file_url accepts https *.slack.com and rejects http, bare slack.com, and lookalikes" {
+    assert is_slack_file_host("files.slack.com")
+    assert is_slack_file_host("FILES.SLACK.COM")
+    assert is_slack_file_host("acme.slack.com")
+    assert !is_slack_file_host("slack.com")
+    assert !is_slack_file_host(".slack.com")
+    assert !is_slack_file_host("files.slack.com.evil.com")
+    assert !is_slack_file_host("evil.com")
+    assert !is_slack_file_host("")
+
+    let ok = assert_slack_file_url("https://files.slack.com/files-pri/T1-F1/report.pdf")?
+    assert ok.scheme == "https"
+    assert ok.host == "files.slack.com"
+
+    let bad_urls: Vec<str> = [
+        "http://files.slack.com/files-pri/T1-F1/report.pdf",
+        "https://slack.com/files-pri/T1-F1/report.pdf",
+        "https://files.slack.com.evil.com/files-pri/T1-F1/report.pdf",
+        "https://evil.example/file.bin",
+        "not-a-url",
+        "",
+    ]
+    for i in 0u64..bad_urls.len() {
+        let res = try assert_slack_file_url(bad_urls[i])
+        match res {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.code == .InvalidInput,
+        }
+    }
+}
+
+test "is_auth_page_html detects Slack sign-in markers within first 8 KiB and ignores normal or binary content" {
+    assert is_auth_page_html(std.bytes.of_str("<html><body><FORM id=\"signin_form\" action=\"/signin\"></form></body></html>").view_of())
+    assert is_auth_page_html(std.bytes.of_str("<div data-qa=\"signin_button\">Sign in</div>").view_of())
+    assert is_auth_page_html(std.bytes.of_str("<!DOCTYPE html><html><head><TITLE>Acme | Sign   in</TITLE></head></html>").view_of())
+
+    // Normal HTML and binary bytes must not trigger false positives
+    assert !is_auth_page_html(std.bytes.of_str("<html><head><title>Quarterly Report</title></head><body><form action=\"/submit\">ok</form></body></html>").view_of())
+    let png_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0xFFu8, 0xFEu8]
+    assert !is_auth_page_html(png_bytes.view_of())
+
+    // Marker past 8 KiB boundary is ignored
+    let padded = std.bytes.Bytes.with_capacity(8300u64)
+    for _ in 0u64..8200u64 {
+        padded.push_byte(32u8)
+    }
+    padded.push_str("<title>Sign in</title>")
+    assert !is_auth_page_html(padded.view_of())
+}
+
+// ============================================================================
+// 2. dbd_download_scope Matrix Tests
+// ============================================================================
+
+priv fn ftest_header_lookup(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for i in 0u64..headers.len() {
+        let (k, v) = headers[i]
+        if k == name {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+test "dbd_download_scope matrix enforces Api, Workspace, Files, and default-Files across Slack origins" {
+    let c_api = ftest_browser_client_with_scope(.Some(.Api))?
+    let c_ws = ftest_browser_client_with_scope(.Some(.Workspace))?
+    let c_files = ftest_browser_client_with_scope(.Some(.Files))?
+    let c_default = ftest_browser_client_with_scope(.None)?
+
+    // Api: never sends dbd to any download origin
+    assert !(ftest_header_lookup(c_api.file_auth_headers("https://acme.slack.com"), "Cookie") ?? "").contains("dbd=")
+    assert !(ftest_header_lookup(c_api.file_auth_headers("https://files.slack.com"), "Cookie") ?? "").contains("dbd=")
+    assert !(ftest_header_lookup(c_api.file_auth_headers("https://other.slack.com"), "Cookie") ?? "").contains("dbd=")
+    assert (ftest_header_lookup(c_api.file_auth_headers("https://files.slack.com"), "Cookie") ?? "").contains("d=xoxd-file-cookie")
+
+    // Workspace: sends dbd ONLY to exact workspace origin
+    assert (ftest_header_lookup(c_ws.file_auth_headers("https://acme.slack.com"), "Cookie") ?? "").contains("dbd=dbd-secret-val")
+    assert !(ftest_header_lookup(c_ws.file_auth_headers("https://files.slack.com"), "Cookie") ?? "").contains("dbd=")
+    assert !(ftest_header_lookup(c_ws.file_auth_headers("https://other.slack.com"), "Cookie") ?? "").contains("dbd=")
+
+    // Files: sends dbd to workspace origin AND files.slack.com, never other *.slack.com
+    assert (ftest_header_lookup(c_files.file_auth_headers("https://acme.slack.com"), "Cookie") ?? "").contains("dbd=dbd-secret-val")
+    assert (ftest_header_lookup(c_files.file_auth_headers("https://files.slack.com"), "Cookie") ?? "").contains("dbd=dbd-secret-val")
+    assert !(ftest_header_lookup(c_files.file_auth_headers("https://other.slack.com"), "Cookie") ?? "").contains("dbd=")
+
+    // None defaults to Files
+    assert (ftest_header_lookup(c_default.file_auth_headers("https://acme.slack.com"), "Cookie") ?? "").contains("dbd=dbd-secret-val")
+    assert (ftest_header_lookup(c_default.file_auth_headers("https://files.slack.com"), "Cookie") ?? "").contains("dbd=dbd-secret-val")
+    assert !(ftest_header_lookup(c_default.file_auth_headers("https://other.slack.com"), "Cookie") ?? "").contains("dbd=")
+
+    // Verify end-to-end wire headers sent by download_file_bytes under Workspace scope
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(ftest_reply(200u16, std.bytes.of_str("ok"), [("Content-Type", "text/plain")])?),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let _ = download_file_bytes(c_ws, lim, "https://acme.slack.com/files/a.txt")?
+        let _ = download_file_bytes(c_ws, lim, "https://files.slack.com/files/a.txt")?
+        let _ = download_file_bytes(c_ws, lim, "https://other.slack.com/files/a.txt")?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert (reqs[0u64].headers.get("Cookie") ?? "").contains("dbd=dbd-secret-val")
+        assert !(reqs[1u64].headers.get("Cookie") ?? "").contains("dbd=")
+        assert !(reqs[2u64].headers.get("Cookie") ?? "").contains("dbd=")
+    }
+}
+
+// ============================================================================
+// 3. Manual Redirect, Credential Stripping, & Auth Page Rejection Tests
+// ============================================================================
+
+test "download_file_bytes strips ALL Authorization and Cookie headers when redirecting from files.slack.com to S3" {
+    // Browser auth redirect to off-Slack S3
+    let replies_browser: Vec<http.StubReply> = [
+        ftest_reply(302u16, [], [("Location", "https://s3.amazonaws.com/slack-bucket/object?sig=abc")])?,
+        ftest_reply(200u16, std.bytes.of_str("binary-file-payload"), [("Content-Type", "application/octet-stream")])?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        FScriptedReplies(move replies_browser),
+    } {
+        let client = ftest_browser_client_with_scope(.Some(.Files))?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let (bytes, ct) = download_file_bytes(
+            client,
+            lim,
+            "https://files.slack.com/files-pri/T1-F1/payload.bin",
+            DEFAULT_MAX_DOWNLOAD_BYTES,
+        )?
+        assert std.text.from_utf8_slice(bytes.view_of())? == "binary-file-payload"
+        assert ct == .Some("application/octet-stream")
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        // Hop 1 (files.slack.com): has Cookie (with dbd), Origin, User-Agent
+        assert (reqs[0u64].headers.get("Cookie") ?? "").contains("dbd=dbd-secret-val")
+        assert reqs[0u64].headers.get("Origin") == .Some("https://app.slack.com")
+        // Hop 2 (off-Slack S3): ZERO auth headers!
+        assert reqs[1u64].url == "https://s3.amazonaws.com/slack-bucket/object?sig=abc"
+        assert reqs[1u64].headers.get("Authorization") == .None
+        assert reqs[1u64].headers.get("Cookie") == .None
+        assert reqs[1u64].headers.get("Origin") == .None
+        assert reqs[1u64].headers.get("User-Agent") == .None
+    }
+
+    // Standard auth redirect to off-Slack S3 also strips Authorization
+    let replies_std: Vec<http.StubReply> = [
+        ftest_reply(307u16, [], [("Location", "https://cdn.example.net/dl/file.txt")])?,
+        ftest_reply(200u16, std.bytes.of_str("hello-std"), [("Content-Type", "text/plain")])?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        FScriptedReplies(move replies_std),
+    } {
+        let client = ftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let (bytes, _) = download_file_bytes(
+            client,
+            lim,
+            "https://files.slack.com/files-pri/T1-F2/hello.txt",
+        )?
+        assert std.text.from_utf8_slice(bytes.view_of())? == "hello-std"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0u64].headers.get("Authorization") == .Some("Bearer xoxb-file-secret-tok")
+        assert reqs[1u64].headers.get("Authorization") == .None
+        assert reqs[1u64].headers.get("Cookie") == .None
+    }
+}
+
+test "download_file_bytes rejects HTTPS to HTTP redirect downgrade and >5 redirects" {
+    // HTTPS -> HTTP downgrade
+    let downgrade_replies: Vec<http.StubReply> = [
+        ftest_reply(302u16, [], [("Location", "http://s3.amazonaws.com/insecure")])?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        FScriptedReplies(move downgrade_replies),
+    } {
+        let client = ftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let res = try download_file_bytes(client, lim, "https://files.slack.com/files-pri/T1-F1/a.bin")
+        match res {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .InvalidInput
+                assert err.message.contains("not secure")
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+
+    // > MAX_FILE_REDIRECTS (6 consecutive 302s -> rejected on 6th redirect)
+    let loop_replies: Vec<http.StubReply> = [
+        ftest_reply(302u16, [], [("Location", "https://files.slack.com/hop1")])?,
+        ftest_reply(302u16, [], [("Location", "https://files.slack.com/hop2")])?,
+        ftest_reply(302u16, [], [("Location", "https://files.slack.com/hop3")])?,
+        ftest_reply(302u16, [], [("Location", "https://files.slack.com/hop4")])?,
+        ftest_reply(302u16, [], [("Location", "https://files.slack.com/hop5")])?,
+        ftest_reply(302u16, [], [("Location", "https://files.slack.com/hop6")])?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        FScriptedReplies(move loop_replies),
+    } {
+        let client = ftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let res = try download_file_bytes(client, lim, "https://files.slack.com/start")
+        match res {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.message.contains("too many redirects"),
+        }
+        assert http.ClientStubCtrl.request_count() == MAX_FILE_REDIRECTS + 1u64
+    }
+}
+
+test "download_file_bytes fails with AuthFailed on 401/403 and on 200 HTML sign-in page" {
+    let replies: Vec<http.StubReply> = [
+        ftest_reply(401u16, std.bytes.of_str("unauthorized"), [])?,
+        ftest_reply(
+            200u16,
+            std.bytes.of_str("<!DOCTYPE html><html><head><title>Sign in | Slack</title></head><body>login</body></html>"),
+            [("Content-Type", "text/html; charset=utf-8")],
+        )?,
+        ftest_reply(
+            200u16,
+            std.bytes.of_str("<html><head><title>Normal Export</title></head><body>ok</body></html>"),
+            [("Content-Type", "text/html; charset=utf-8")],
+        )?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        FScriptedReplies(move replies),
+    } {
+        let client = ftest_browser_client_with_scope(.Some(.Files))?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let r401 = try download_file_bytes(client, lim, "https://files.slack.com/files-pri/T1-F1/a.bin")
+        match r401 {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .AuthFailed
+                assert err.session_rejected
+                assert err.http_status == .Some(401u16)
+            }
+        }
+
+        let r_signin = try download_file_bytes(client, lim, "https://files.slack.com/files-pri/T1-F1/a.bin")
+        match r_signin {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .AuthFailed
+                assert err.session_rejected
+            }
+        }
+
+        // Legitimate non-signin HTML still succeeds
+        let (ok_html, _) = download_file_bytes(client, lim, "https://files.slack.com/files-pri/T1-F1/export.html")?
+        assert std.text.from_utf8_slice(ok_html.view_of())?.contains("Normal Export")
+    }
+
+    // Relative redirect preserves Slack auth; missing Location fails; non-HTML ct with <form signin fails AuthFailed
+    let extra_replies: Vec<http.StubReply> = [
+        ftest_reply(302u16, [], [("Location", "/files-pri/T1-F1/next.bin")])?,
+        ftest_reply(200u16, std.bytes.of_str("rel-ok"), [("Content-Type", "application/octet-stream")])?,
+        ftest_reply(302u16, [], [])?,
+        ftest_reply(200u16, std.bytes.of_str("  <form action=\"/signin\"></form>"), [("Content-Type", "application/octet-stream")])?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        FScriptedReplies(move extra_replies),
+    } {
+        let client = ftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let (rel_bytes, _) = download_file_bytes(client, lim, "https://files.slack.com/files-pri/T1-F1/start.bin")?
+        assert std.text.from_utf8_slice(rel_bytes.view_of())? == "rel-ok"
+
+        let no_loc = try download_file_bytes(client, lim, "https://files.slack.com/files-pri/T1-F1/noloc.bin")
+        assert no_loc is .Err(SlackError { code: .Unknown, .. })
+
+        let sniff_html = try download_file_bytes(client, lim, "https://files.slack.com/files-pri/T1-F1/sniff.bin")
+        assert sniff_html is .Err(SlackError { code: .AuthFailed, .. })
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[1u64].url == "https://files.slack.com/files-pri/T1-F1/next.bin"
+        assert reqs[1u64].headers.get("Authorization") == .Some("Bearer xoxb-file-secret-tok")
+    }
+}
+
+test "download_slack_file fetches files.info, downloads bytes, and writes via PrivateFileIo.Mem" {
+    let info_json = "{\"ok\":true,\"file\":{\"id\":\"F99\",\"name\":\"notes.txt\",\"mimetype\":\"text/plain\",\"url_private\":\"https://files.slack.com/files-pri/T1-F99/view\",\"url_private_download\":\"https://files.slack.com/files-pri/T1-F99/download/notes.txt\"}}"
+    let replies: Vec<http.StubReply> = [
+        ftest_json_reply(info_json)?,
+        ftest_reply(200u16, std.bytes.of_str("secret notes content"), [("Content-Type", "text/plain")])?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+        PrivateFileIo.Mem,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        FScriptedReplies(move replies),
+    } {
+        let client = ftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let dl = download_slack_file(client, lim, "F99", "/saved-notes.txt")?
+        assert dl == DownloadedFile {
+            file_id: "F99",
+            name: "notes.txt",
+            mimetype: "text/plain",
+            bytes_written: 20u64,
+            output_path: "/saved-notes.txt",
+        }
+        assert std.sys.Fs.read_text("/saved-notes.txt")? == "secret notes content"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0u64].url == "https://slack.com/api/files.info"
+        assert reqs[1u64].url == "https://files.slack.com/files-pri/T1-F99/download/notes.txt"
+    }
+}
+
+test "files_list sends channel, count, and page parameters" {
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(ftest_json_reply("{\"ok\":true,\"files\":[]}")?),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let client = ftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let _ = files_list(client, lim, .Some("C123"), 15u64, 2u64)?
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].url == "https://slack.com/api/files.list"
+        let body = ftest_body_text(reqs[0u64])?
+        assert ftest_form_param(body, "channel")? == .Some("C123")
+        assert ftest_form_param(body, "count")? == .Some("15")
+        assert ftest_form_param(body, "page")? == .Some("2")
+    }
+}
+
+// ============================================================================
+// 4. 3-Step External File Upload Tests (`upload_files_external`)
+// ============================================================================
+
+test "upload_files_external validates empty list, missing, empty, and directory files before any HTTP call" {
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(ftest_json_reply("{\"ok\":true}")?),
+    }
+    provide { std.sys.Clock.Test, std.sys.MemFs, http.Client.Stub(move cfg) } {
+        let client = ftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        std.sys.Fs.write("/ok.txt", std.bytes.of_str("non-empty"))?
+        std.sys.Fs.write("/empty.txt", [])?
+        std.sys.Fs.make_dir_all("/a-dir")?
+
+        assert (try upload_files_external(client, lim, [], .Some("C1"), .None, .None))
+            is .Err(SlackError { code: .InvalidInput, .. })
+        assert (try upload_files_external(client, lim, ["/missing.txt"], .Some("C1"), .None, .None))
+            is .Err(SlackError { code: .InvalidInput, .. })
+        assert (try upload_files_external(client, lim, ["/empty.txt"], .Some("C1"), .None, .None))
+            is .Err(SlackError { code: .InvalidInput, .. })
+        assert (try upload_files_external(client, lim, ["/a-dir"], .Some("C1"), .None, .None))
+            is .Err(SlackError { code: .InvalidInput, .. })
+        // Second file invalid must reject whole batch before Step 1 of first file!
+        assert (try upload_files_external(client, lim, ["/ok.txt", "/empty.txt"], .Some("C1"), .None, .None))
+            is .Err(SlackError { code: .InvalidInput, .. })
+
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "upload_files_external runs 3-step upload with zero Slack auth headers on Step 2" {
+    let replies: Vec<http.StubReply> = [
+        ftest_json_reply("{\"ok\":true,\"upload_url\":\"https://files.slack.com/upload/v1/u1\",\"file_id\":\"F101\"}")?,
+        ftest_reply(200u16, std.bytes.of_str("OK - 5"), [])?,
+        ftest_json_reply("{\"ok\":true,\"upload_url\":\"https://uploads.s3.amazonaws.com/u2\",\"file_id\":\"F102\"}")?,
+        ftest_reply(200u16, std.bytes.of_str("OK - 6"), [])?,
+        ftest_json_reply("{\"ok\":true,\"files\":[{\"id\":\"F101\",\"title\":\"one.txt\"},{\"id\":\"F102\",\"title\":\"two.bin\"}]}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        FScriptedReplies(move replies),
+    } {
+        let client = ftest_browser_client_with_scope(.Some(.Files))?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write("/work/one.txt", std.bytes.of_str("hello"))?
+        std.sys.Fs.write("/work/two.bin", std.bytes.of_str("world!"))?
+
+        let res = upload_files_external(
+            client,
+            lim,
+            ["/work/one.txt", "/work/two.bin"],
+            .Some("C777"),
+            .Some("Here are the files"),
+            .Some("1712345600.000100"),
+        )?
+
+        assert res == UploadFilesResult {
+            channel_id: .Some("C777"),
+            files: [
+                UploadedFileRef { id: "F101", title: "one.txt" },
+                UploadedFileRef { id: "F102", title: "two.bin" },
+            ],
+        }
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 5u64
+
+        // Step 1 for file 1
+        assert reqs[0u64].url == "https://acme.slack.com/api/files.getUploadURLExternal"
+        let s1a = ftest_body_text(reqs[0u64])?
+        assert ftest_form_param(s1a, "filename")? == .Some("one.txt")
+        assert ftest_form_param(s1a, "length")? == .Some("5")
+
+        // Step 2 for file 1: raw bytes, octet-stream, ZERO auth headers!
+        assert reqs[1u64].method == http.Method.Post
+        assert reqs[1u64].url == "https://files.slack.com/upload/v1/u1"
+        assert reqs[1u64].headers.get("Content-Type") == .Some("application/octet-stream")
+        assert reqs[1u64].headers.get("Authorization") == .None
+        assert reqs[1u64].headers.get("Cookie") == .None
+        assert ftest_body_text(reqs[1u64])? == "hello"
+
+        // Step 2 for file 2: raw bytes, octet-stream, ZERO auth headers!
+        assert reqs[3u64].url == "https://uploads.s3.amazonaws.com/u2"
+        assert reqs[3u64].headers.get("Content-Type") == .Some("application/octet-stream")
+        assert reqs[3u64].headers.get("Authorization") == .None
+        assert reqs[3u64].headers.get("Cookie") == .None
+        assert ftest_body_text(reqs[3u64])? == "world!"
+
+        // Step 3: single completeUploadExternal call
+        assert reqs[4u64].url == "https://acme.slack.com/api/files.completeUploadExternal"
+        let s3 = ftest_body_text(reqs[4u64])?
+        assert ftest_form_param(s3, "files")? == .Some("[{\"id\":\"F101\",\"title\":\"one.txt\"},{\"id\":\"F102\",\"title\":\"two.bin\"}]")
+        assert ftest_form_param(s3, "channel_id")? == .Some("C777")
+        assert ftest_form_param(s3, "initial_comment")? == .Some("Here are the files")
+        assert ftest_form_param(s3, "thread_ts")? == .Some("1712345600.000100")
+    }
+}
+
+test "upload_files_external aborts before Step 3 when Step 2 upload fails" {
+    let replies: Vec<http.StubReply> = [
+        ftest_json_reply("{\"ok\":true,\"upload_url\":\"https://uploads.s3.amazonaws.com/u1\",\"file_id\":\"F101\"}")?,
+        ftest_reply(500u16, std.bytes.of_str("upload failed"), [])?,
+        // Step 3 reply that MUST NOT be reached
+        ftest_json_reply("{\"ok\":true,\"files\":[]}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        FScriptedReplies(move replies),
+    } {
+        let client = ftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        std.sys.Fs.write("/report.csv", std.bytes.of_str("a,b\n1,2\n"))?
+
+        let res = try upload_files_external(client, lim, ["/report.csv"], .Some("C1"), .None, .None)
+        match res {
+            .Ok(_) => assert false,
+            .Err(err) => {
+                assert err.code == .Network
+                assert err.http_status == .Some(500u16)
+            }
+        }
+        // Only Step 1 + Step 2 executed; Step 3 never called
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+
+    // Non-HTTPS upload_url from Step 1 rejected before Step 2 and Step 3
+    let bad_url_replies: Vec<http.StubReply> = [
+        ftest_json_reply("{\"ok\":true,\"upload_url\":\"http://uploads.s3.amazonaws.com/insecure\",\"file_id\":\"F102\"}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        FScriptedReplies(move bad_url_replies),
+    } {
+        let client = ftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        std.sys.Fs.write("/report.csv", std.bytes.of_str("a,b\n1,2\n"))?
+        let res = try upload_files_external(client, lim, ["/report.csv"], .Some("C1"), .None, .None)
+        assert res is .Err(SlackError { code: .InvalidInput, .. })
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}

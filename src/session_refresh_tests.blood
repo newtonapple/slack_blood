@@ -1,0 +1,1211 @@
+namespace slack_blood
+
+// ============================================================================
+// Test Helpers & Mock Layers
+// ============================================================================
+
+priv fn sr_browser_creds(url: str, xoxc: str, xoxd: str) -> WorkspaceCredentials {
+    WorkspaceCredentials.Browser {
+        workspace_url: url.clone(),
+        xoxc: std.Redacted.new<str>(xoxc.clone()),
+        xoxd: std.Redacted.new<str>(xoxd.clone()),
+        dbd: .None,
+        dbd_scope: .None,
+        user_agent: .Some("Mozilla/5.0 Test"),
+    }
+}
+
+priv fn sr_standard_creds(tok: str) -> WorkspaceCredentials {
+    WorkspaceCredentials.Standard {
+        token: std.Redacted.new<str>(tok.clone()),
+        token_type: .Bot,
+    }
+}
+
+priv fn sr_release_u64_atomic(move a: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.release_atomic<u64>(move a)
+}
+
+priv fn sr_release_wait_flag(move f: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with<std.sync.WaitFlag>(move f) { move wf =>
+        std.sync.WaitFlag.close(move wf)
+    }
+}
+
+priv struct MockRefreshState {
+    stored: Option<WorkspaceCredentials>,
+    renewed_on_capture: Option<WorkspaceCredentials>,
+    capture_succeeds: bool,
+    wall_ns: i64,
+    lookup_calls: u64,
+    capture_calls: u64,
+    last_capture_url: str,
+    last_capture_timeout_ms: u64,
+}
+
+priv fn sr_release_mock_state(move s: std.sync.Shared<std.sync.Mutex<MockRefreshState>>) {
+    std.sync.Shared.release_mutex<MockRefreshState>(move s)
+}
+
+priv layer MockSessionRefreshHooks(
+    move state: std.sync.Shared<std.sync.Mutex<MockRefreshState>>,
+): SessionRefreshHooks {
+    defer sr_release_mock_state(move state)
+
+    fn lookup_credentials(_profile: str) -> Option<WorkspaceCredentials> {
+        std.sync.Shared.with_mutex<MockRefreshState, Option<WorkspaceCredentials>>(
+            state,
+            |mut s: MockRefreshState| -> Option<WorkspaceCredentials> {
+                s.lookup_calls = s.lookup_calls + 1u64
+                s.stored.clone()
+            },
+        )
+    }
+
+    fn capture_headless(workspace_url: str, timeout_ms: u64) -> bool {
+        std.sync.Shared.with_mutex<MockRefreshState, bool>(
+            state,
+            |mut s: MockRefreshState| -> bool {
+                s.capture_calls = s.capture_calls + 1u64
+                s.last_capture_url = workspace_url.clone()
+                s.last_capture_timeout_ms = timeout_ms
+                if s.capture_succeeds {
+                    if s.renewed_on_capture is .Some(fresh) {
+                        s.stored = .Some(fresh.clone())
+                    }
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+    }
+
+    fn now_wall_ns() -> i64 {
+        std.sync.Shared.with_mutex<MockRefreshState, i64>(
+            state,
+            |mut s: MockRefreshState| -> i64 { s.wall_ns },
+        )
+    }
+}
+
+priv layer GatedCaptureHooks(
+    move state: std.sync.Shared<std.sync.Mutex<MockRefreshState>>,
+    move entered_capture: std.sync.Shared<std.sync.WaitFlag>,
+    move release_capture: std.sync.Shared<std.sync.WaitFlag>,
+): SessionRefreshHooks {
+    defer sr_release_mock_state(move state)
+    defer sr_release_wait_flag(move entered_capture)
+    defer sr_release_wait_flag(move release_capture)
+
+    fn lookup_credentials(_profile: str) -> Option<WorkspaceCredentials> {
+        std.sync.Shared.with_mutex<MockRefreshState, Option<WorkspaceCredentials>>(
+            state,
+            |mut s: MockRefreshState| -> Option<WorkspaceCredentials> {
+                s.lookup_calls = s.lookup_calls + 1u64
+                s.stored.clone()
+            },
+        )
+    }
+
+    fn capture_headless(workspace_url: str, timeout_ms: u64) -> bool {
+        std.sync.Shared.with_mutex<MockRefreshState, ()>(
+            state,
+            |mut s: MockRefreshState| -> () {
+                s.capture_calls = s.capture_calls + 1u64
+                s.last_capture_url = workspace_url.clone()
+                s.last_capture_timeout_ms = timeout_ms
+            },
+        )
+        std.sync.Shared.with<std.sync.WaitFlag, ()>(entered_capture) { wf =>
+            wf.notify_all()
+        }
+        let _ = std.sync.Shared.with<std.sync.WaitFlag, bool>(release_capture) { wf =>
+            wf.wait_timeout(5_000_000_000u64)
+        }
+        std.sync.Shared.with_mutex<MockRefreshState, bool>(
+            state,
+            |mut s: MockRefreshState| -> bool {
+                if s.capture_succeeds {
+                    if s.renewed_on_capture is .Some(fresh) {
+                        s.stored = .Some(fresh.clone())
+                    }
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+    }
+
+    fn now_wall_ns() -> i64 {
+        std.sync.Shared.with_mutex<MockRefreshState, i64>(
+            state,
+            |mut s: MockRefreshState| -> i64 { s.wall_ns },
+        )
+    }
+}
+
+/// Wrapping `std.sys.Fs` layer that signals `ready_flag` once `target_hits` `stat`
+/// checks on the browser profile sentinel have occurred, so parallel SingleFlight
+/// waiters synchronize deterministically without real sleeping.
+priv layer NotifyOnSentinelStat(
+    target_hits: u64,
+    move ready_flag: std.sync.Shared<std.sync.WaitFlag>,
+): std.sys.Fs needs { std.sys.Fs } {
+    let hits: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    defer sr_release_u64_atomic(move hits)
+    defer sr_release_wait_flag(move ready_flag)
+
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        if path.ends_with(PROFILE_SENTINEL_NAME) {
+            let n: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(hits) { a =>
+                a.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+            }
+            if n == target_hits {
+                std.sync.Shared.with<std.sync.WaitFlag, ()>(ready_flag) { wf =>
+                    wf.notify_all()
+                }
+            }
+        }
+        st
+    }
+
+    ..
+}
+
+/// Wrapping `RefreshLockIo` that removes a pre-existing lockfile after `release_after`
+/// `.Exists` observations so contention-polling acquisition can be tested deterministically.
+priv layer ReleaseLockAfterPolls(
+    release_after: u64,
+    move exists_count: std.sync.Shared<std.sync.Atomic<u64>>,
+): RefreshLockIo needs { RefreshLockIo } {
+    defer sr_release_u64_atomic(move exists_count)
+
+    fn try_create_exclusive_0600(path: str) -> LockAcquireOutcome fails { std.sys.IoError } {
+        let outcome = RefreshLockIo.try_create_exclusive_0600(path)?
+        if outcome == .Exists {
+            let seen: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(exists_count) { a =>
+                a.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+            }
+            if seen == release_after {
+                RefreshLockIo.remove_quiet(path)
+            }
+        }
+        outcome
+    }
+
+    fn mtime_ns(path: str) -> Option<i64> {
+        RefreshLockIo.mtime_ns(path)
+    }
+
+    fn remove_quiet(path: str) {
+        RefreshLockIo.remove_quiet(path)
+    }
+}
+
+priv layer SrScriptedReplies(move replies: Vec<http.StubReply>): http.Client needs { http.Client, http.ClientStubCtrl } {
+    let idx: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    defer sr_release_u64_atomic(move idx)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let i: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(idx) { a =>
+            a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        }
+        let chosen: http.StubReply = if i < replies.len() {
+            replies[i].clone()
+        } else {
+            replies[replies.len() - 1u64].clone()
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.set_default_reply(.Some(chosen))
+        http.Client.open(req)?
+    }
+
+    ..
+}
+
+priv fn sr_ok_json_reply(body: str) -> http.StubReply fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", "application/json")?
+    http.StubReply.Ok {
+        status: 200u16,
+        headers,
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv fn sr_status_reply(status: u16, body: str) -> http.StubReply fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", "application/json")?
+    http.StubReply.Ok {
+        status,
+        headers,
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv fn sr_request_body_text(req: http.ClientRequest) -> str fails { std.Malformed } {
+    match req.body {
+        .Empty => "",
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_slice(data.view_of())?,
+    }
+}
+
+priv fn sr_setup_owned_profile(profile_dir: str) needs { std.sys.Fs } fails { BrowserError } {
+    claim_profile_dir(profile_dir)?
+}
+
+priv fn sr_create_lock_with_mtime(lock_path: str, mtime_ns: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if refresh_lock_parent_dir(lock_path) is .Some(parent) {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let fd = std.sys.Fs.open(lock_path, std.sys.OpenHow.CreateNew)?
+    std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.set_times(
+        lock_path,
+        std.sys.FileTime.Omit,
+        std.sys.FileTime.At { value: std.time.Timestamp { ns: mtime_ns } },
+    )?
+}
+
+// ============================================================================
+// 1. Env Opt-Out & Lock Path Tests
+// ============================================================================
+
+test "session_refresh: auto_refresh_enabled handles unset, empty, truthy, and opt-out values" {
+    provide { std.sys.Env.Test } {
+        // Unset -> enabled
+        assert auto_refresh_enabled()
+
+        // Empty / whitespace / enabled values -> enabled
+        std.sys.Env.Test.set(AUTO_REFRESH_ENV, "")
+        assert auto_refresh_enabled()
+
+        std.sys.Env.Test.set(AUTO_REFRESH_ENV, "   ")
+        assert auto_refresh_enabled()
+
+        std.sys.Env.Test.set(AUTO_REFRESH_ENV, "1")
+        assert auto_refresh_enabled()
+
+        std.sys.Env.Test.set(AUTO_REFRESH_ENV, "true")
+        assert auto_refresh_enabled()
+
+        std.sys.Env.Test.set(AUTO_REFRESH_ENV, "yes")
+        assert auto_refresh_enabled()
+
+        // Opt-out values (case-insensitive, trimmed) -> disabled
+        std.sys.Env.Test.set(AUTO_REFRESH_ENV, "0")
+        assert !auto_refresh_enabled()
+
+        std.sys.Env.Test.set(AUTO_REFRESH_ENV, "false")
+        assert !auto_refresh_enabled()
+
+        std.sys.Env.Test.set(AUTO_REFRESH_ENV, "OFF")
+        assert !auto_refresh_enabled()
+
+        std.sys.Env.Test.set(AUTO_REFRESH_ENV, "no")
+        assert !auto_refresh_enabled()
+
+        std.sys.Env.Test.set(AUTO_REFRESH_ENV, "  FaLsE  ")
+        assert !auto_refresh_enabled()
+
+        std.sys.Env.Test.unset(AUTO_REFRESH_ENV)
+        assert auto_refresh_enabled()
+    }
+}
+
+test "session_refresh: refresh_lock_path strips trailing slashes" {
+    assert refresh_lock_path("/cfg/browser-profile") == "/cfg/browser-profile.refresh.lock"
+    assert refresh_lock_path("/cfg/browser-profile/") == "/cfg/browser-profile.refresh.lock"
+    assert refresh_lock_path("/cfg/browser-profile///") == "/cfg/browser-profile.refresh.lock"
+}
+
+// ============================================================================
+// 2. Precondition Guard Tests
+// ============================================================================
+
+test "session_refresh: refresh_if_needed returns None on env opt-out, standard creds, unowned/missing profile, or invalid origin" {
+    let stale = sr_browser_creds("https://acme.slack.com", "xoxc-old", "xoxd-old")
+    let fresh = sr_browser_creds("https://acme.slack.com", "xoxc-new", "xoxd-new")
+
+    let state = std.sync.Shared.new_mutex<MockRefreshState>(MockRefreshState {
+        stored: .Some(stale.clone()),
+        renewed_on_capture: .Some(fresh.clone()),
+        capture_succeeds: true,
+        wall_ns: 1_000_000_000_000i64,
+        lookup_calls: 0u64,
+        capture_calls: 0u64,
+        last_capture_url: "",
+        last_capture_timeout_ms: 0u64,
+    })
+    let state_for_layer = std.sync.Shared.share<std.sync.Mutex<MockRefreshState>>(state)
+    defer sr_release_mock_state(move state)
+
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs(),
+        std.sys.Clock.Test,
+        RefreshLockIo.Mem,
+        MockSessionRefreshHooks(move state_for_layer),
+    } {
+        sr_setup_owned_profile("/cfg/owned-profile")?
+        std.sys.Fs.make_dir_all("/cfg/unowned-profile")?
+
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        // 1. Env opt-out
+        std.sys.Env.Test.set(AUTO_REFRESH_ENV, "off")
+        assert refresher.refresh_if_needed("T1", "/cfg/owned-profile", stale) is .None
+        std.sys.Env.Test.unset(AUTO_REFRESH_ENV)
+
+        // 2. Standard credentials
+        let std_creds = sr_standard_creds("xoxb-123")
+        assert refresher.refresh_if_needed("T1", "/cfg/owned-profile", std_creds) is .None
+
+        // 3. Missing profile directory
+        assert refresher.refresh_if_needed("T1", "/cfg/missing-profile", stale) is .None
+
+        // 4. Existing unowned profile directory (no sentinel)
+        assert refresher.refresh_if_needed("T1", "/cfg/unowned-profile", stale) is .None
+
+        // 5. Disallowed workspace origin (app.slack.com)
+        let bad_origin = sr_browser_creds("https://app.slack.com", "xoxc-old", "xoxd-old")
+        assert refresher.refresh_if_needed("T1", "/cfg/owned-profile", bad_origin) is .None
+
+        // None of the guarded calls should have touched hooks or created a lockfile
+        let (lookups, captures) = std.sync.Shared.with_mutex<MockRefreshState, (u64, u64)>(
+            state,
+            |mut s: MockRefreshState| -> (u64, u64) { (s.lookup_calls, s.capture_calls) },
+        )
+        assert lookups == 0u64
+        assert captures == 0u64
+        assert !std.sys.Fs.exists(refresh_lock_path("/cfg/owned-profile"))?
+    }
+}
+
+// ============================================================================
+// 3. Real 0600 Lockfile Creation & Removal under RefreshLockIo.Live
+// ============================================================================
+
+test "session_refresh: RefreshLockIo.Live creates exclusive 0600 lockfile on real TempDir and removes on release" {
+    provide { std.sys.Host, std.os.Libc, RefreshLockIo.Live, SessionRefreshHooks.Disabled } {
+        let tmp = std.r#test.TempDir.with_prefix("slack_blood_refresh_lock_")?
+        defer tmp.close_quiet()
+
+        let nested_profile = std.path.join(tmp.join("nested")?, "browser-profile")
+        let lock_path = refresh_lock_path(nested_profile)
+
+        let cfg = SessionRefreshConfig {
+            lock_wait_ms: 500u64,
+            lock_stale_ms: 180_000u64,
+            lock_poll_ms: 50u64,
+            capture_timeout_ms: 60_000u64,
+        }
+        {
+            let guard_opt = acquire_refresh_lock(lock_path, cfg)?
+            let .Some(guard) = move guard_opt else {
+                assert false
+                return
+            }
+            defer RefreshLockGuard.release(move guard)
+
+            // Verify exact 0600 permissions and exclusive contention while held
+            let st = std.sys.Fs.lstat(lock_path)?
+            assert (st.mode & 0o777u16) == 0o600u16
+            assert RefreshLockIo.try_create_exclusive_0600(lock_path)? == LockAcquireOutcome.Exists
+        }
+
+        // Guard released on block exit; verify lockfile is deleted
+        assert !std.sys.Fs.exists(lock_path)?
+    }
+}
+
+// ============================================================================
+// 4. Lockfile Contention Polling, Timeout, and Stale-Lock Recovery
+// ============================================================================
+
+test "session_refresh: acquire_refresh_lock polls and times out on fresh held lock" {
+    let state = std.sync.Shared.new_mutex<MockRefreshState>(MockRefreshState {
+        stored: .None,
+        renewed_on_capture: .None,
+        capture_succeeds: false,
+        wall_ns: 200_000_000_000i64,
+        lookup_calls: 0u64,
+        capture_calls: 0u64,
+        last_capture_url: "",
+        last_capture_timeout_ms: 0u64,
+    })
+    let state_for_layer = std.sync.Shared.share<std.sync.Mutex<MockRefreshState>>(state)
+    defer sr_release_mock_state(move state)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Clock.Test,
+        RefreshLockIo.Mem,
+        MockSessionRefreshHooks(move state_for_layer),
+    } {
+        let lock_path = "/cfg/browser-profile.refresh.lock"
+        // Age = 10s (<= 180s stale threshold) -> fresh lock
+        sr_create_lock_with_mtime(lock_path, 190_000_000_000i64)?
+
+        let cfg = SessionRefreshConfig {
+            lock_wait_ms: 600u64,
+            lock_stale_ms: 180_000u64,
+            lock_poll_ms: 250u64,
+            capture_timeout_ms: 60_000u64,
+        }
+        let guard_opt = acquire_refresh_lock(lock_path, cfg)?
+        match move guard_opt {
+            .Some(g) => {
+                RefreshLockGuard.release(move g)
+                assert false
+            }
+            .None => {}
+        }
+
+        // Total slept time equals exact lock_wait_ms (250 + 250 + 100 = 600ms)
+        assert std.sys.Clock.Test.reading() == 600_000_000u64
+        // Fresh lock held by another process must NOT have been deleted
+        assert std.sys.Fs.exists(lock_path)?
+    }
+}
+
+test "session_refresh: acquire_refresh_lock succeeds after contention clears during polling" {
+    let state = std.sync.Shared.new_mutex<MockRefreshState>(MockRefreshState {
+        stored: .None,
+        renewed_on_capture: .None,
+        capture_succeeds: false,
+        wall_ns: 200_000_000_000i64,
+        lookup_calls: 0u64,
+        capture_calls: 0u64,
+        last_capture_url: "",
+        last_capture_timeout_ms: 0u64,
+    })
+    let state_for_layer = std.sync.Shared.share<std.sync.Mutex<MockRefreshState>>(state)
+    defer sr_release_mock_state(move state)
+
+    let exists_count = std.sync.Shared.new_atomic<u64>(0u64)
+    defer sr_release_u64_atomic(move exists_count)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Clock.Test,
+        RefreshLockIo.Mem,
+        MockSessionRefreshHooks(move state_for_layer),
+    } {
+        let lock_path = "/cfg/browser-profile.refresh.lock"
+        sr_create_lock_with_mtime(lock_path, 195_000_000_000i64)?
+
+        let exists_for_layer = std.sync.Shared.share<std.sync.Atomic<u64>>(exists_count)
+        provide { ReleaseLockAfterPolls(2u64, move exists_for_layer) } {
+            let cfg = SessionRefreshConfig {
+                lock_wait_ms: 2_000u64,
+                lock_stale_ms: 180_000u64,
+                lock_poll_ms: 250u64,
+                capture_timeout_ms: 60_000u64,
+            }
+            let guard_opt = acquire_refresh_lock(lock_path, cfg)?
+            let .Some(guard) = move guard_opt else {
+                assert false
+                return
+            }
+            defer RefreshLockGuard.release(move guard)
+            assert std.sys.Fs.exists(lock_path)?
+        }
+
+        // Observed 2 Exists polls (2 * 250ms = 500ms), then acquired on 3rd attempt
+        let polls = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(exists_count) { a =>
+            a.load(std.sync.Ordering.Acquire)
+        }
+        assert polls == 2u64
+        assert std.sys.Clock.Test.reading() == 500_000_000u64
+        assert !std.sys.Fs.exists(lock_path)?
+    }
+}
+
+test "session_refresh: acquire_refresh_lock immediately recovers stale lock without sleeping" {
+    let state = std.sync.Shared.new_mutex<MockRefreshState>(MockRefreshState {
+        stored: .None,
+        renewed_on_capture: .None,
+        capture_succeeds: false,
+        wall_ns: 200_000_000_000i64,
+        lookup_calls: 0u64,
+        capture_calls: 0u64,
+        last_capture_url: "",
+        last_capture_timeout_ms: 0u64,
+    })
+    let state_for_layer = std.sync.Shared.share<std.sync.Mutex<MockRefreshState>>(state)
+    defer sr_release_mock_state(move state)
+
+    provide {
+        std.sys.MemFs(),
+        std.sys.Clock.Test,
+        RefreshLockIo.Mem,
+        MockSessionRefreshHooks(move state_for_layer),
+    } {
+        let lock_path = "/cfg/browser-profile.refresh.lock"
+        // Age = 190s > 180s stale threshold -> stale lock
+        sr_create_lock_with_mtime(lock_path, 10_000_000_000i64)?
+
+        let cfg = SessionRefreshConfig {
+            lock_wait_ms: 1_000u64,
+            lock_stale_ms: 180_000u64,
+            lock_poll_ms: 250u64,
+            capture_timeout_ms: 60_000u64,
+        }
+        {
+            let guard_opt = acquire_refresh_lock(lock_path, cfg)?
+            let .Some(guard) = move guard_opt else {
+                assert false
+                return
+            }
+            defer RefreshLockGuard.release(move guard)
+            // Stale recovery retries immediately without sleeping
+            assert std.sys.Clock.Test.reading() == 0u64
+            assert std.sys.Fs.exists(lock_path)?
+        }
+        assert !std.sys.Fs.exists(lock_path)?
+    }
+}
+
+test "session_refresh: stale-lock check handles exact boundary, clock skew, and signed/unsigned range safely" {
+    // Exact threshold (age == stale_ms) is NOT stale; 1ns over IS stale.
+    assert !is_refresh_lock_stale(180_000_000_000i64, 0i64, 180_000u64)
+    assert is_refresh_lock_stale(180_000_000_001i64, 0i64, 180_000u64)
+
+    // Clock skew (wall_now <= mtime) is never stale.
+    assert !is_refresh_lock_stale(100i64, 200i64, 0u64)
+    assert !is_refresh_lock_stale(200i64, 200i64, 0u64)
+
+    // Pre-epoch negative mtime with positive wall_now must not overflow signed subtraction.
+    assert is_refresh_lock_stale(100_000_000_000i64, -100_000_000_000i64, 180_000u64)
+}
+
+// ============================================================================
+// 5. Post-Lock Credential Reuse & Post-Capture Verification
+// ============================================================================
+
+test "session_refresh: post-lock credential reuse skips capture_headless when another process already refreshed" {
+    let stale = sr_browser_creds("https://acme.slack.com", "xoxc-stale-1", "xoxd-stale-1")
+    let already_fresh = sr_browser_creds("https://acme.slack.com", "xoxc-fresh-from-peer", "xoxd-fresh-from-peer")
+
+    let state = std.sync.Shared.new_mutex<MockRefreshState>(MockRefreshState {
+        stored: .Some(already_fresh.clone()),
+        renewed_on_capture: .None,
+        capture_succeeds: true,
+        wall_ns: 1_000_000_000_000i64,
+        lookup_calls: 0u64,
+        capture_calls: 0u64,
+        last_capture_url: "",
+        last_capture_timeout_ms: 0u64,
+    })
+    let state_for_layer = std.sync.Shared.share<std.sync.Mutex<MockRefreshState>>(state)
+    defer sr_release_mock_state(move state)
+
+    provide {
+        std.sys.Env.Empty,
+        std.sys.MemFs(),
+        std.sys.Clock.Test,
+        RefreshLockIo.Mem,
+        MockSessionRefreshHooks(move state_for_layer),
+    } {
+        sr_setup_owned_profile("/cfg/browser-profile")?
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        let res = refresher.refresh_if_needed("T1", "/cfg/browser-profile", stale)
+        assert res is .Some(_)
+        if res is .Some(creds) {
+            assert same_workspace_creds(creds, already_fresh)
+        }
+
+        let (lookups, captures) = std.sync.Shared.with_mutex<MockRefreshState, (u64, u64)>(
+            state,
+            |mut s: MockRefreshState| -> (u64, u64) { (s.lookup_calls, s.capture_calls) },
+        )
+        assert lookups == 1u64
+        assert captures == 0u64
+        assert !std.sys.Fs.exists(refresh_lock_path("/cfg/browser-profile"))?
+    }
+}
+
+test "session_refresh: post-capture verification rejects unchanged credentials and failed capture" {
+    let stale = sr_browser_creds("https://acme.slack.com", "xoxc-stale-1", "xoxd-stale-1")
+
+    // Capture returns true, but stored credentials did NOT change -> must return None.
+    let state = std.sync.Shared.new_mutex<MockRefreshState>(MockRefreshState {
+        stored: .Some(stale.clone()),
+        renewed_on_capture: .None,
+        capture_succeeds: true,
+        wall_ns: 1_000_000_000_000i64,
+        lookup_calls: 0u64,
+        capture_calls: 0u64,
+        last_capture_url: "",
+        last_capture_timeout_ms: 0u64,
+    })
+    let state_for_layer = std.sync.Shared.share<std.sync.Mutex<MockRefreshState>>(state)
+    defer sr_release_mock_state(move state)
+
+    provide {
+        std.sys.Env.Empty,
+        std.sys.MemFs(),
+        std.sys.Clock.Test,
+        RefreshLockIo.Mem,
+        MockSessionRefreshHooks(move state_for_layer),
+    } {
+        sr_setup_owned_profile("/cfg/browser-profile")?
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        let unchanged = refresher.refresh_if_needed("T1", "/cfg/browser-profile", stale)
+        assert unchanged is .None
+        assert !std.sys.Fs.exists(refresh_lock_path("/cfg/browser-profile"))?
+
+        // Capture returns false -> must return None without second lookup.
+        std.sync.Shared.with_mutex<MockRefreshState, ()>(
+            state,
+            |mut s: MockRefreshState| -> () {
+                s.capture_succeeds = false
+                s.lookup_calls = 0u64
+                s.capture_calls = 0u64
+            },
+        )
+        let failed = refresher.refresh_if_needed("T1", "/cfg/browser-profile", stale)
+        assert failed is .None
+
+        let (lookups, captures) = std.sync.Shared.with_mutex<MockRefreshState, (u64, u64)>(
+            state,
+            |mut s: MockRefreshState| -> (u64, u64) { (s.lookup_calls, s.capture_calls) },
+        )
+        assert lookups == 1u64
+        assert captures == 1u64
+        assert !std.sys.Fs.exists(refresh_lock_path("/cfg/browser-profile"))?
+    }
+}
+
+// ============================================================================
+// 6. SingleFlight In-Process Coalescing under PoolTasks
+// ============================================================================
+
+test "session_refresh: SingleFlight coalesces concurrent in-process refreshes to exactly one capture_headless call" {
+    let stale = sr_browser_creds("https://acme.slack.com", "xoxc-stale", "xoxd-stale")
+    let fresh = sr_browser_creds("https://acme.slack.com", "xoxc-coalesced-fresh", "xoxd-coalesced-fresh")
+
+    let state = std.sync.Shared.new_mutex<MockRefreshState>(MockRefreshState {
+        stored: .Some(stale.clone()),
+        renewed_on_capture: .Some(fresh.clone()),
+        capture_succeeds: true,
+        wall_ns: 1_000_000_000_000i64,
+        lookup_calls: 0u64,
+        capture_calls: 0u64,
+        last_capture_url: "",
+        last_capture_timeout_ms: 0u64,
+    })
+    let state_for_layer = std.sync.Shared.share<std.sync.Mutex<MockRefreshState>>(state)
+    defer sr_release_mock_state(move state)
+
+    let entered_capture = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let entered_for_layer = std.sync.Shared.share<std.sync.WaitFlag>(entered_capture)
+    defer sr_release_wait_flag(move entered_capture)
+
+    let release_capture = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let release_for_layer = std.sync.Shared.share<std.sync.WaitFlag>(release_capture)
+    defer sr_release_wait_flag(move release_capture)
+
+    let waiters_at_gate = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    defer sr_release_wait_flag(move waiters_at_gate)
+
+    provide {
+        std.sys.Clock.Test,
+        std.tasks.PoolTasks,
+        std.sys.MemFs(),
+        RefreshLockIo.Mem,
+        GatedCaptureHooks(move state_for_layer, move entered_for_layer, move release_for_layer),
+    } {
+        sr_setup_owned_profile("/cfg/browser-profile")?
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        let gate_for_layer = std.sync.Shared.share<std.sync.WaitFlag>(waiters_at_gate)
+        provide { NotifyOnSentinelStat(4u64, move gate_for_layer) } {
+            let (r1, r2, r3, r4): (
+                Option<WorkspaceCredentials>,
+                Option<WorkspaceCredentials>,
+                Option<WorkspaceCredentials>,
+                Option<WorkspaceCredentials>,
+            ) = scope {
+                let t1 = fork {
+                    let h1 = SessionRefresher.share(refresher)
+                    defer SessionRefresher.release(move h1)
+                    provide { std.sys.Env.Empty } {
+                        h1.refresh_if_needed("T1", "/cfg/browser-profile", stale)
+                    }
+                }
+
+                // Wait until leader task is actively executing inside capture_headless.
+                let entered = std.sync.Shared.with<std.sync.WaitFlag, bool>(entered_capture) { wf =>
+                    wf.wait_timeout(5_000_000_000u64)
+                }
+                assert entered
+
+                let t2 = fork {
+                    let h2 = SessionRefresher.share(refresher)
+                    defer SessionRefresher.release(move h2)
+                    provide { std.sys.Env.Empty } {
+                        h2.refresh_if_needed("T1", "/cfg/browser-profile", stale)
+                    }
+                }
+
+                let t3 = fork {
+                    let h3 = SessionRefresher.share(refresher)
+                    defer SessionRefresher.release(move h3)
+                    provide { std.sys.Env.Empty } {
+                        h3.refresh_if_needed("T1", "/cfg/browser-profile", stale)
+                    }
+                }
+
+                let t4 = fork {
+                    let h4 = SessionRefresher.share(refresher)
+                    defer SessionRefresher.release(move h4)
+                    provide { std.sys.Env.Empty } {
+                        h4.refresh_if_needed("T1", "/cfg/browser-profile", stale)
+                    }
+                }
+
+                // Wait until all 4 callers (leader + 3 waiters) have passed profile checks.
+                let waiters_ready = std.sync.Shared.with<std.sync.WaitFlag, bool>(waiters_at_gate) { wf =>
+                    wf.wait_timeout(5_000_000_000u64)
+                }
+                assert waiters_ready
+                std.sync.Shared.with<std.sync.WaitFlag, ()>(release_capture) { wf =>
+                    wf.notify_all()
+                }
+
+                (
+                    std.tasks.Task.join_ok(move t1),
+                    std.tasks.Task.join_ok(move t2),
+                    std.tasks.Task.join_ok(move t3),
+                    std.tasks.Task.join_ok(move t4),
+                )
+            }
+
+            assert r1 is .Some(_)
+            assert r2 is .Some(_)
+            assert r3 is .Some(_)
+            assert r4 is .Some(_)
+            if r1 is .Some(c) { assert same_workspace_creds(c, fresh) }
+            if r2 is .Some(c) { assert same_workspace_creds(c, fresh) }
+            if r3 is .Some(c) { assert same_workspace_creds(c, fresh) }
+            if r4 is .Some(c) { assert same_workspace_creds(c, fresh) }
+        }
+
+        // No lock contention sleep should have occurred under SingleFlight coalescing.
+        assert std.sys.Clock.Test.reading() == 0u64
+        let (captures, url_seen, timeout_seen) = std.sync.Shared.with_mutex<MockRefreshState, (u64, str, u64)>(
+            state,
+            |mut s: MockRefreshState| -> (u64, str, u64) {
+                (s.capture_calls, s.last_capture_url.clone(), s.last_capture_timeout_ms)
+            },
+        )
+        assert captures == 1u64
+        assert url_seen == "https://acme.slack.com"
+        assert timeout_seen == DEFAULT_REFRESH_CAPTURE_TIMEOUT_MS
+        assert !std.sys.Fs.exists(refresh_lock_path("/cfg/browser-profile"))?
+    }
+}
+
+// ============================================================================
+// 7. request_with_auto_refresh Single-Retry Tests
+// ============================================================================
+
+test "session_refresh: request_with_auto_refresh refreshes once on browser HTTP 401 and succeeds on retry" {
+    let stale = sr_browser_creds("https://acme.slack.com", "xoxc-stale-401", "xoxd-stale-401")
+    let fresh = sr_browser_creds("https://acme.slack.com", "xoxc-fresh-401", "xoxd-fresh-401")
+
+    let state = std.sync.Shared.new_mutex<MockRefreshState>(MockRefreshState {
+        stored: .Some(stale.clone()),
+        renewed_on_capture: .Some(fresh.clone()),
+        capture_succeeds: true,
+        wall_ns: 1_000_000_000_000i64,
+        lookup_calls: 0u64,
+        capture_calls: 0u64,
+        last_capture_url: "",
+        last_capture_timeout_ms: 0u64,
+    })
+    defer sr_release_mock_state(move state)
+
+    let replies: Vec<http.StubReply> = [
+        sr_status_reply(401u16, "{\"ok\":false}")?,
+        sr_ok_json_reply("{\"ok\":true,\"channel\":\"C42\"}")?,
+    ]
+    let state_for_layer = std.sync.Shared.share<std.sync.Mutex<MockRefreshState>>(state)
+    provide {
+        std.sys.Env.Empty,
+        std.sys.MemFs(),
+        std.sys.Clock.Test,
+        RefreshLockIo.Mem,
+        MockSessionRefreshHooks(move state_for_layer),
+        http.Client.Stub(http.ClientStubConfig {}),
+    } {
+        sr_setup_owned_profile("/cfg/browser-profile")?
+        provide { SrScriptedReplies(move replies) } {
+            let client = SlackClient.new(stale, "Acme")?
+            let lim = unthrottled_rate_limiter()
+            defer SlackRateLimiter.close(move lim)
+            let refresher = SessionRefresher.new()
+            defer SessionRefresher.release(move refresher)
+
+            let params: Vec<SlackParam> = [SlackParam.Text { name: "channel", value: "C42" }]
+            let (updated, val) = request_with_auto_refresh(
+                mut client,
+                lim,
+                refresher,
+                "T1",
+                "/cfg/browser-profile",
+                "conversations.info",
+                params,
+            )?
+            assert val.get_view("ok") is .Some(std.json.Value.Bool { value: true })
+            assert updated.credentials_match(fresh)
+            assert client.credentials_match(fresh)
+
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 2u64
+            assert sr_request_body_text(reqs[0u64])? == "token=xoxc-stale-401&channel=C42"
+            assert sr_request_body_text(reqs[1u64])? == "token=xoxc-fresh-401&channel=C42"
+            assert reqs[1u64].headers.get("Cookie") == .Some("d=xoxd-fresh-401")
+        }
+    }
+
+    let captures = std.sync.Shared.with_mutex<MockRefreshState, u64>(
+        state,
+        |mut s: MockRefreshState| -> u64 { s.capture_calls },
+    )
+    assert captures == 1u64
+}
+
+test "session_refresh: request_with_auto_refresh refreshes once on browser HTTP 403 and succeeds on retry" {
+    let stale = sr_browser_creds("https://acme.slack.com", "xoxc-stale-403", "xoxd-stale-403")
+    let fresh = sr_browser_creds("https://acme.slack.com", "xoxc-fresh-403", "xoxd-fresh-403")
+
+    let state = std.sync.Shared.new_mutex<MockRefreshState>(MockRefreshState {
+        stored: .Some(stale.clone()),
+        renewed_on_capture: .Some(fresh.clone()),
+        capture_succeeds: true,
+        wall_ns: 1_000_000_000_000i64,
+        lookup_calls: 0u64,
+        capture_calls: 0u64,
+        last_capture_url: "",
+        last_capture_timeout_ms: 0u64,
+    })
+    defer sr_release_mock_state(move state)
+
+    let replies: Vec<http.StubReply> = [
+        sr_status_reply(403u16, "{\"ok\":false}")?,
+        sr_ok_json_reply("{\"ok\":true,\"user\":\"U1\"}")?,
+    ]
+    let state_for_layer = std.sync.Shared.share<std.sync.Mutex<MockRefreshState>>(state)
+    provide {
+        std.sys.Env.Empty,
+        std.sys.MemFs(),
+        std.sys.Clock.Test,
+        RefreshLockIo.Mem,
+        MockSessionRefreshHooks(move state_for_layer),
+        http.Client.Stub(http.ClientStubConfig {}),
+    } {
+        sr_setup_owned_profile("/cfg/browser-profile")?
+        provide { SrScriptedReplies(move replies) } {
+            let client = SlackClient.new(stale, "Acme")?
+            let lim = unthrottled_rate_limiter()
+            defer SlackRateLimiter.close(move lim)
+            let refresher = SessionRefresher.new()
+            defer SessionRefresher.release(move refresher)
+
+            let (updated, val) = request_with_auto_refresh(
+                mut client,
+                lim,
+                refresher,
+                "T1",
+                "/cfg/browser-profile",
+                "auth.test",
+                [],
+            )?
+            assert val.get_view("ok") is .Some(std.json.Value.Bool { value: true })
+            assert updated.credentials_match(fresh)
+            assert http.ClientStubCtrl.request_count() == 2u64
+        }
+    }
+
+    let captures = std.sync.Shared.with_mutex<MockRefreshState, u64>(
+        state,
+        |mut s: MockRefreshState| -> u64 { s.capture_calls },
+    )
+    assert captures == 1u64
+}
+
+test "session_refresh: request_with_auto_refresh fails immediately on second 401 without looping" {
+    let stale = sr_browser_creds("https://acme.slack.com", "xoxc-stale-loop", "xoxd-stale-loop")
+    let fresh = sr_browser_creds("https://acme.slack.com", "xoxc-still-bad", "xoxd-still-bad")
+
+    let state = std.sync.Shared.new_mutex<MockRefreshState>(MockRefreshState {
+        stored: .Some(stale.clone()),
+        renewed_on_capture: .Some(fresh.clone()),
+        capture_succeeds: true,
+        wall_ns: 1_000_000_000_000i64,
+        lookup_calls: 0u64,
+        capture_calls: 0u64,
+        last_capture_url: "",
+        last_capture_timeout_ms: 0u64,
+    })
+    defer sr_release_mock_state(move state)
+
+    let replies: Vec<http.StubReply> = [
+        sr_status_reply(401u16, "{\"ok\":false}")?,
+        sr_status_reply(401u16, "{\"ok\":false}")?,
+        sr_ok_json_reply("{\"ok\":true}")?,
+    ]
+    let state_for_layer = std.sync.Shared.share<std.sync.Mutex<MockRefreshState>>(state)
+    provide {
+        std.sys.Env.Empty,
+        std.sys.MemFs(),
+        std.sys.Clock.Test,
+        RefreshLockIo.Mem,
+        MockSessionRefreshHooks(move state_for_layer),
+        http.Client.Stub(http.ClientStubConfig {}),
+    } {
+        sr_setup_owned_profile("/cfg/browser-profile")?
+        provide { SrScriptedReplies(move replies) } {
+            let client = SlackClient.new(stale, "Acme")?
+            let lim = unthrottled_rate_limiter()
+            defer SlackRateLimiter.close(move lim)
+            let refresher = SessionRefresher.new()
+            defer SessionRefresher.release(move refresher)
+
+            let res: Result<(SlackClient, std.json.Value), SlackError> = try {
+                request_with_auto_refresh(
+                    mut client,
+                    lim,
+                    refresher,
+                    "T1",
+                    "/cfg/browser-profile",
+                    "auth.test",
+                    [],
+                )?
+            }
+            match res {
+                .Ok(_) => assert false,
+                .Err(err) => {
+                    assert err.code == ErrorCode.AuthFailed
+                    assert err.http_status == .Some(401u16)
+                    assert err.session_rejected
+                }
+            }
+            assert http.ClientStubCtrl.request_count() == 2u64
+        }
+    }
+
+    let captures = std.sync.Shared.with_mutex<MockRefreshState, u64>(
+        state,
+        |mut s: MockRefreshState| -> u64 { s.capture_calls },
+    )
+    assert captures == 1u64
+}
+
+test "session_refresh: request_with_auto_refresh does NOT refresh on HTTP 200 ok:false invalid_auth" {
+    let stale = sr_browser_creds("https://acme.slack.com", "xoxc-200-auth", "xoxd-200-auth")
+    let fresh = sr_browser_creds("https://acme.slack.com", "xoxc-fresh", "xoxd-fresh")
+
+    let state = std.sync.Shared.new_mutex<MockRefreshState>(MockRefreshState {
+        stored: .Some(stale.clone()),
+        renewed_on_capture: .Some(fresh.clone()),
+        capture_succeeds: true,
+        wall_ns: 1_000_000_000_000i64,
+        lookup_calls: 0u64,
+        capture_calls: 0u64,
+        last_capture_url: "",
+        last_capture_timeout_ms: 0u64,
+    })
+    defer sr_release_mock_state(move state)
+
+    let replies: Vec<http.StubReply> = [
+        sr_ok_json_reply("{\"ok\":false,\"error\":\"invalid_auth\"}")?,
+        sr_ok_json_reply("{\"ok\":true}")?,
+    ]
+    let state_for_layer = std.sync.Shared.share<std.sync.Mutex<MockRefreshState>>(state)
+    provide {
+        std.sys.Env.Empty,
+        std.sys.MemFs(),
+        std.sys.Clock.Test,
+        RefreshLockIo.Mem,
+        MockSessionRefreshHooks(move state_for_layer),
+        http.Client.Stub(http.ClientStubConfig {}),
+    } {
+        sr_setup_owned_profile("/cfg/browser-profile")?
+        provide { SrScriptedReplies(move replies) } {
+            let client = SlackClient.new(stale, "Acme")?
+            let lim = unthrottled_rate_limiter()
+            defer SlackRateLimiter.close(move lim)
+            let refresher = SessionRefresher.new()
+            defer SessionRefresher.release(move refresher)
+
+            let res: Result<(SlackClient, std.json.Value), SlackError> = try {
+                request_with_auto_refresh(
+                    mut client,
+                    lim,
+                    refresher,
+                    "T1",
+                    "/cfg/browser-profile",
+                    "auth.test",
+                    [],
+                )?
+            }
+            match res {
+                .Ok(_) => assert false,
+                .Err(err) => {
+                    assert err.code == ErrorCode.AuthFailed
+                    assert err.slack_error == .Some("invalid_auth")
+                    assert err.http_status == .None
+                }
+            }
+            assert http.ClientStubCtrl.request_count() == 1u64
+        }
+    }
+
+    let (lookups, captures) = std.sync.Shared.with_mutex<MockRefreshState, (u64, u64)>(
+        state,
+        |mut s: MockRefreshState| -> (u64, u64) { (s.lookup_calls, s.capture_calls) },
+    )
+    assert lookups == 0u64
+    assert captures == 0u64
+}
+
+test "session_refresh: request_with_auto_refresh does NOT refresh on standard auth HTTP 401" {
+    let std_creds = sr_standard_creds("xoxb-standard-401")
+
+    let state = std.sync.Shared.new_mutex<MockRefreshState>(MockRefreshState {
+        stored: .Some(std_creds.clone()),
+        renewed_on_capture: .None,
+        capture_succeeds: true,
+        wall_ns: 1_000_000_000_000i64,
+        lookup_calls: 0u64,
+        capture_calls: 0u64,
+        last_capture_url: "",
+        last_capture_timeout_ms: 0u64,
+    })
+    defer sr_release_mock_state(move state)
+
+    let replies: Vec<http.StubReply> = [
+        sr_status_reply(401u16, "{\"ok\":false}")?,
+        sr_ok_json_reply("{\"ok\":true}")?,
+    ]
+    let state_for_layer = std.sync.Shared.share<std.sync.Mutex<MockRefreshState>>(state)
+    provide {
+        std.sys.Env.Empty,
+        std.sys.MemFs(),
+        std.sys.Clock.Test,
+        RefreshLockIo.Mem,
+        MockSessionRefreshHooks(move state_for_layer),
+        http.Client.Stub(http.ClientStubConfig {}),
+    } {
+        sr_setup_owned_profile("/cfg/browser-profile")?
+        provide { SrScriptedReplies(move replies) } {
+            let client = SlackClient.new(std_creds, "Acme")?
+            let lim = unthrottled_rate_limiter()
+            defer SlackRateLimiter.close(move lim)
+            let refresher = SessionRefresher.new()
+            defer SessionRefresher.release(move refresher)
+
+            let res: Result<(SlackClient, std.json.Value), SlackError> = try {
+                request_with_auto_refresh(
+                    mut client,
+                    lim,
+                    refresher,
+                    "T1",
+                    "/cfg/browser-profile",
+                    "auth.test",
+                    [],
+                )?
+            }
+            match res {
+                .Ok(_) => assert false,
+                .Err(err) => {
+                    assert err.code == ErrorCode.AuthFailed
+                    assert err.http_status == .Some(401u16)
+                    assert !err.session_rejected
+                }
+            }
+            assert http.ClientStubCtrl.request_count() == 1u64
+        }
+    }
+
+    let (lookups, captures) = std.sync.Shared.with_mutex<MockRefreshState, (u64, u64)>(
+        state,
+        |mut s: MockRefreshState| -> (u64, u64) { (s.lookup_calls, s.capture_calls) },
+    )
+    assert lookups == 0u64
+    assert captures == 0u64
+}
+
+test "session_refresh: request_with_auto_refresh re-fails original 403 when capture fails" {
+    let stale = sr_browser_creds("https://acme.slack.com", "xoxc-stale-fail", "xoxd-stale-fail")
+
+    let state = std.sync.Shared.new_mutex<MockRefreshState>(MockRefreshState {
+        stored: .Some(stale.clone()),
+        renewed_on_capture: .None,
+        capture_succeeds: false,
+        wall_ns: 1_000_000_000_000i64,
+        lookup_calls: 0u64,
+        capture_calls: 0u64,
+        last_capture_url: "",
+        last_capture_timeout_ms: 0u64,
+    })
+    defer sr_release_mock_state(move state)
+
+    let replies: Vec<http.StubReply> = [
+        sr_status_reply(403u16, "{\"ok\":false}")?,
+    ]
+    let state_for_layer = std.sync.Shared.share<std.sync.Mutex<MockRefreshState>>(state)
+    provide {
+        std.sys.Env.Empty,
+        std.sys.MemFs(),
+        std.sys.Clock.Test,
+        RefreshLockIo.Mem,
+        MockSessionRefreshHooks(move state_for_layer),
+        http.Client.Stub(http.ClientStubConfig {}),
+    } {
+        sr_setup_owned_profile("/cfg/browser-profile")?
+        provide { SrScriptedReplies(move replies) } {
+            let client = SlackClient.new(stale, "Acme")?
+            let lim = unthrottled_rate_limiter()
+            defer SlackRateLimiter.close(move lim)
+            let refresher = SessionRefresher.new()
+            defer SessionRefresher.release(move refresher)
+
+            let res: Result<(SlackClient, std.json.Value), SlackError> = try {
+                request_with_auto_refresh(
+                    mut client,
+                    lim,
+                    refresher,
+                    "T1",
+                    "/cfg/browser-profile",
+                    "auth.test",
+                    [],
+                )?
+            }
+            match res {
+                .Ok(_) => assert false,
+                .Err(err) => {
+                    assert err.code == ErrorCode.AuthFailed
+                    assert err.http_status == .Some(403u16)
+                    assert err.session_rejected
+                }
+            }
+            assert http.ClientStubCtrl.request_count() == 1u64
+        }
+    }
+}

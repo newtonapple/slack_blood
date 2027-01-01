@@ -1,0 +1,599 @@
+namespace slack_blood
+
+priv fn targets_test_standard_client() -> SlackClient fails { SlackError } {
+    let creds = WorkspaceCredentials.Standard {
+        token: std.Redacted.new<str>("xoxb-targets-test-tok"),
+        token_type: .Bot,
+    }
+    SlackClient.new(creds, "Acme", RetryConfig { max_retries: 0u64 })?
+}
+
+priv fn targets_test_browser_client(url: str) -> SlackClient fails { SlackError } {
+    let creds = WorkspaceCredentials.Browser {
+        workspace_url: url.clone(),
+        xoxc: std.Redacted.new<str>("xoxc-targets-tok"),
+        xoxd: std.Redacted.new<str>("xoxd-targets-cookie"),
+        dbd: .None,
+        dbd_scope: .None,
+        user_agent: .None,
+    }
+    SlackClient.new(creds, "Acme", RetryConfig { max_retries: 0u64 })?
+}
+
+priv fn targets_ok_json(body: str) -> http.StubReply fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", "application/json")?
+    http.StubReply.Ok {
+        status: 200u16,
+        headers,
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv layer FailingPrivateFileIo: PrivateFileIo {
+    fn ensure_private_dir(path: str) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+
+    fn write_private_file(path: str, bytes: [u8]) fails { std.sys.IoError } {
+        let _ = bytes.len()
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
+}
+
+// ============================================================================
+// 1. URL, ID & Target Reference Parsing Tests
+// ============================================================================
+
+test "clean_slack_ref trims whitespace and strips single outer angle brackets" {
+    assert clean_slack_ref("  <https://acme.slack.com/archives/C0123456789>  ")
+        == "https://acme.slack.com/archives/C0123456789"
+    assert clean_slack_ref("<<https://acme.slack.com>>") == "<https://acme.slack.com>"
+    assert clean_slack_ref("  #general  ") == "#general"
+    assert clean_slack_ref("<>") == ""
+    assert clean_slack_ref("  <  #general  > ") == "#general"
+}
+
+test "classify_slack_id identifies channels, users, files, teams, and rejects invalid/UTF-8" {
+    assert classify_slack_id("C0123456789") == .Channel
+    assert classify_slack_id("D0123456789") == .Channel
+    assert classify_slack_id("G0123456789") == .Channel
+    assert classify_slack_id("U0123456789") == .User
+    assert classify_slack_id("W0123456789") == .User
+    assert classify_slack_id("F0123456789") == .File
+    assert classify_slack_id("T0123456789") == .Team
+    assert classify_slack_id("E0123456789") == .Team
+
+    // Too short, lowercase, unknown prefix, or multibyte UTF-8
+    assert classify_slack_id("C12345") == .Unknown
+    assert classify_slack_id("c0123456789") == .Unknown
+    assert classify_slack_id("Z0123456789") == .Unknown
+    assert classify_slack_id("C012345é89") == .Unknown
+    assert classify_slack_id("general") == .Unknown
+}
+
+test "is_slack_link and parse_slack_link cover channels, messages, threads, enterprise, and files" {
+    assert is_slack_link("https://acme.slack.com/archives/C0123456789")
+    assert is_slack_link("<https://myorg.enterprise.slack.com/archives/C0123456789>")
+    assert is_slack_link("http://files.slack.com/files-pri/T01234567-F01234567/doc.pdf")
+    assert !is_slack_link("https://slack.com/archives/C0123456789")
+    assert !is_slack_link("https://evilslack.com/archives/C0123456789")
+    assert !is_slack_link("#general")
+
+    // Channel link
+    let ch_link = parse_slack_link("<https://acme.slack.com/archives/C0123456789/>")?
+    assert ch_link.channel_id == .Some("C0123456789")
+    assert ch_link.ts == .None
+    assert ch_link.thread_ts == .None
+    assert ch_link.workspace_subdomain == .Some("acme")
+    assert !ch_link.may_be_reply
+
+    // Message link without thread_ts (may_be_reply = true, ignores ?cid=)
+    let msg_link = parse_slack_link(
+        "https://acme.slack.com/archives/C0123456789/p1712345678123456?cid=C9999999999&web=1",
+    )?
+    assert msg_link.channel_id == .Some("C0123456789")
+    assert msg_link.ts == .Some("1712345678.123456")
+    assert msg_link.thread_ts == .None
+    assert msg_link.may_be_reply
+    assert msg_link.workspace_subdomain == .Some("acme")
+
+    // Message link with thread_ts (may_be_reply = false) and enterprise subdomain
+    let thread_link = parse_slack_link(
+        "https://myorg.enterprise.slack.com/archives/C0123456789/p1712345678999999?thread_ts=1712345600.000100&cid=C0123456789",
+    )?
+    assert thread_link.channel_id == .Some("C0123456789")
+    assert thread_link.ts == .Some("1712345678.999999")
+    assert thread_link.thread_ts == .Some("1712345600.000100")
+    assert !thread_link.may_be_reply
+    assert thread_link.workspace_subdomain == .Some("myorg")
+
+    // File URLs: /files/, /docs/, /files-pri/
+    let f1 = parse_slack_link("https://acme.slack.com/files/U0123456789/F0123456789/report.pdf")?
+    assert f1.file_id == .Some("F0123456789")
+    assert f1.workspace_subdomain == .Some("acme")
+
+    let f2 = parse_slack_link("https://acme.slack.com/docs/T0123456789/F0987654321")?
+    assert f2.file_id == .Some("F0987654321")
+    assert f2.workspace_subdomain == .Some("acme")
+
+    let f3 = parse_slack_link(
+        "https://files.slack.com/files-pri/T01234567-F0ABCDEF12/download/notes.txt",
+    )?
+    assert f3.file_id == .Some("F0ABCDEF12")
+    assert f3.workspace_subdomain == .None
+
+    let app_link = parse_slack_link("https://app.slack.com/archives/C0123456789")?
+    assert app_link.workspace_subdomain == .None
+
+    // Reject unrecognized or malformed URLs
+    let bad1: Result<ParsedSlackLink, SlackError> =
+        try { parse_slack_link("https://acme.slack.com/unknown/path")? }
+    assert bad1 is .Err(SlackError { code: .InvalidInput, .. })
+
+    let bad2: Result<ParsedSlackLink, SlackError> =
+        try { parse_slack_link("https://acme.slack.com/archives/C0123456789/p12345")? }
+    assert bad2 is .Err(SlackError { code: .InvalidInput, .. })
+
+    let bad3: Result<ParsedSlackLink, SlackError> =
+        try { parse_slack_link("https://acme.slack.com/archives/U0123456789")? }
+    assert bad3 is .Err(SlackError { code: .InvalidInput, .. })
+
+    let bad4: Result<ParsedSlackLink, SlackError> =
+        try { parse_slack_link("https://example.com/archives/C0123456789")? }
+    assert bad4 is .Err(SlackError { code: .InvalidInput, .. })
+}
+
+test "workspace_mismatch_warning and resolve_file_id handle matching and mismatched workspaces" {
+    assert workspace_mismatch_warning(.Some("acme"), .Some("https://ACME.slack.com")) == .None
+    assert workspace_mismatch_warning(.None, .Some("https://acme.slack.com")) == .None
+    assert workspace_mismatch_warning(.Some("acme"), .None) == .None
+    let warn = workspace_mismatch_warning(.Some("other"), .Some("https://acme.slack.com"))
+    assert warn is .Some(_)
+
+    let (fid1, w1) = resolve_file_id("F0123456789", .Some("https://acme.slack.com"))?
+    assert fid1 == "F0123456789"
+    assert w1 == .None
+
+    let (fid2, w2) = resolve_file_id(
+        "<https://other.slack.com/files/U0123456789/F0987654321/spec.md>",
+        .Some("https://acme.slack.com"),
+    )?
+    assert fid2 == "F0987654321"
+    assert w2 is .Some(_)
+
+    let (fid3, w3) = resolve_file_id(
+        "https://files.slack.com/files-pri/T01234567-F0111111111/a.png",
+        .Some("https://acme.slack.com"),
+    )?
+    assert fid3 == "F0111111111"
+    assert w3 == .None
+
+    let bad_file: Result<(str, Option<str>), SlackError> =
+        try { resolve_file_id("C0123456789", .None)? }
+    assert bad_file is .Err(SlackError { code: .InvalidInput, .. })
+}
+
+test "parse_target_ref classifies URLs, direct IDs, prefixed IDs, emails, and names" {
+    assert parse_target_ref("C0123456789", true, false)? == .ChannelId("C0123456789")
+    assert parse_target_ref("#C0123456789", true, false)? == .ChannelId("C0123456789")
+    assert parse_target_ref("@U0123456789", false, true)? == .UserId("U0123456789")
+    assert parse_target_ref("@W0123456789", true, true)? == .UserId("W0123456789")
+    assert parse_target_ref("<https://acme.slack.com/archives/G0123456789>", true, false)?
+        == .ChannelId("G0123456789")
+    assert parse_target_ref("https://acme.slack.com/team/U0123456789", false, true)?
+        == .UserId("U0123456789")
+    assert parse_target_ref("#general", true, false)? == .ChannelName("general")
+    assert parse_target_ref("@alice", false, true)? == .UserHandle("alice")
+    assert parse_target_ref("alice@example.com", false, true)? == .UserEmail("alice@example.com")
+    assert parse_target_ref("general", true, false)? == .ChannelName("general")
+    assert parse_target_ref("alice", false, true)? == .UserHandle("alice")
+
+    // Disallowed kind rejects cleanly
+    let bad_u: Result<TargetRef, SlackError> = try { parse_target_ref("@alice", true, false)? }
+    assert bad_u is .Err(SlackError { code: .InvalidInput, .. })
+    let bad_c: Result<TargetRef, SlackError> = try { parse_target_ref("#general", false, true)? }
+    assert bad_c is .Err(SlackError { code: .InvalidInput, .. })
+}
+
+// ============================================================================
+// 2. Bounded TTL Lookup Cache Tests
+// ============================================================================
+
+test "LookupCache enforces TTL expiry, round-trip persistence, corrupt recovery, and quiet write failure" {
+    provide { std.sys.MemFs(), PrivateFileIo.Mem } {
+        let path = lookup_cache_path("/cfg")
+        assert path == "/cfg/cache.json"
+
+        // Missing file -> empty cache
+        let empty = load_lookup_cache(path, 10_000i64)
+        assert empty.profiles.is_empty()
+
+        // Upsert fresh and stale entries
+        let cache = empty_lookup_cache()
+        cache_upsert_channels(
+            mut cache,
+            "T100",
+            [
+                CachedChannel { id: "C1", name: "general", updated_at: 10_000i64 },
+                CachedChannel { id: "C2", name: "stale", updated_at: 9_099i64 },
+                CachedChannel { id: "C3", name: "boundary", updated_at: 9_100i64 },
+            ],
+            10_000i64,
+        )
+        cache_upsert_users(
+            mut cache,
+            "T100",
+            [
+                CachedUser { id: "U1", name: "alice", real_name: "Alice Smith", updated_at: 10_000i64 },
+                CachedUser { id: "U2", name: "old", real_name: "Old User", updated_at: 8_000i64 },
+            ],
+            10_000i64,
+        )
+
+        // Stale dropped immediately; exact TTL boundary (now - updated_at == 900) kept
+        assert cache_find_channel_by_name(cache, "T100", "#GENERAL") == .Some("C1")
+        assert cache_find_channel_by_name(cache, "T100", "stale") == .None
+        assert cache_find_channel_by_name(cache, "T100", "boundary") == .Some("C3")
+        assert cache_find_channel_name_by_id(cache, "T100", "C1") == .Some("general")
+        assert cache_find_user_by_handle(cache, "T100", "@Alice") == .Some("U1")
+        assert cache_find_user_by_handle(cache, "T100", "Alice Smith") == .Some("U1")
+        assert cache_find_user_by_handle(cache, "T100", "old") == .None
+        assert cache_find_user_by_id(cache, "T100", "U1") is .Some(CachedUser { name: "alice", .. })
+
+        // Save and reload within TTL
+        save_lookup_cache(path, cache, 10_000i64)
+        let loaded = load_lookup_cache(path, 10_500i64)
+        assert cache_find_channel_by_name(loaded, "T100", "general") == .Some("C1")
+        // Boundary entry (9_100) is now 1400s old -> expired on reload
+        assert cache_find_channel_by_name(loaded, "T100", "boundary") == .None
+        assert cache_find_user_by_handle(loaded, "T100", "alice") == .Some("U1")
+
+        // Reload after TTL -> everything expired
+        let expired = load_lookup_cache(path, 11_000i64)
+        assert cache_find_channel_by_name(expired, "T100", "general") == .None
+
+        // Corrupt JSON recovers quietly to empty cache
+        std.sys.Fs.write(path, std.bytes.of_str("{corrupt json!!!"))?
+        let recovered = load_lookup_cache(path, 10_000i64)
+        assert recovered.profiles.is_empty()
+    }
+
+    // Write failures in PrivateFileIo are ignored quietly
+    provide { FailingPrivateFileIo } {
+        let c = empty_lookup_cache()
+        cache_upsert_channels(
+            mut c,
+            "T100",
+            [CachedChannel { id: "C1", name: "general", updated_at: 100i64 }],
+            100i64,
+        )
+        save_lookup_cache("/denied/cache.json", c, 100i64)
+    }
+}
+
+test "LookupCache evicts oldest entries when exceeding max channel and user caps" {
+    let cache = empty_lookup_cache()
+    let now: i64 = 50_000i64
+    let chs = Vec.new<CachedChannel>()
+    let users = Vec.new<CachedUser>()
+    // Insert 2010 entries with monotonically increasing updated_at so oldest 10 must be evicted
+    for i in 0u64..2_010u64 {
+        // Keep all entries within TTL (900s): map i in 0..2010 into [now-500, now]
+        let fresh_ts: i64 = now - 500i64 + (i / 5u64).to_i64()
+        chs.push(CachedChannel { id: "C${i}", name: "chan-${i}", updated_at: fresh_ts })
+        users.push(CachedUser {
+            id: "U${i}",
+            name: "user-${i}",
+            real_name: "User ${i}",
+            updated_at: fresh_ts,
+        })
+    }
+    cache_upsert_channels(mut cache, "T1", chs, now)
+    cache_upsert_users(mut cache, "T1", users, now)
+
+    let .Some(prof) = cache.profiles.get_view("T1") else {
+        assert false
+        return
+    }
+    assert prof.channels.len() == LOOKUP_CACHE_MAX_CHANNELS
+    assert prof.users.len() == LOOKUP_CACHE_MAX_USERS
+    // Newest entries survived, oldest evicted
+    assert cache_find_channel_by_name(cache, "T1", "chan-2009") == .Some("C2009")
+    assert cache_find_channel_by_name(cache, "T1", "chan-0") == .None
+    assert cache_find_user_by_handle(cache, "T1", "user-2009") == .Some("U2009")
+    assert cache_find_user_by_handle(cache, "T1", "user-0") == .None
+}
+
+// ============================================================================
+// 3. Live Target Resolution Tests (Offline http.Client.Stub)
+// ============================================================================
+
+test "resolve_channel_target uses cache hit with 0 HTTP calls and paginates on cache miss" {
+    let cache_path = "/cfg/cache.json"
+    let now: i64 = 100_000i64
+
+    // Page 1 returns cursor "cur1"; page 2 returns "general" and repeats "cur1" (cycle guard!)
+    let page1 = "{\"ok\":true,\"channels\":[{\"id\":\"C0000000001\",\"name\":\"random\"}],\"response_metadata\":{\"next_cursor\":\"cur1\"}}"
+    let page2 = "{\"ok\":true,\"channels\":[{\"id\":\"C0000000002\",\"name\":\"general\"}],\"response_metadata\":{\"next_cursor\":\"cur1\"}}"
+    let stub_cfg = http.ClientStubConfig {}
+
+    provide {
+        std.sys.Clock.Test,
+        std.sys.MemFs(),
+        PrivateFileIo.Mem,
+        http.Client.Stub(move stub_cfg),
+        ScriptedReplies([targets_ok_json(page1)?, targets_ok_json(page2)?]),
+    } {
+        let client = targets_test_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        // Direct ID and #C... ID make 0 HTTP calls
+        let r_direct = resolve_channel_target(client, lim, "T1", cache_path, now, "#C0123456789")?
+        assert r_direct.channel_id == "C0123456789"
+        assert http.ClientStubCtrl.requests().len() == 0u64
+
+        // Cache miss triggers 2 paginated conversations.list calls (stopped by cursor cycle guard)
+        let r_miss = resolve_channel_target(client, lim, "T1", cache_path, now, "#general")?
+        assert r_miss.channel_id == "C0000000002"
+        assert http.ClientStubCtrl.requests().len() == 2u64
+
+        // Second lookup hits persisted LookupCache with 0 additional HTTP calls!
+        let r_hit = resolve_channel_target(client, lim, "T1", cache_path, now + 60i64, "random")?
+        assert r_hit.channel_id == "C0000000001"
+        assert http.ClientStubCtrl.requests().len() == 2u64
+    }
+}
+
+test "resolve_channel_target opens DM for user references and flags bare-name ambiguity" {
+    let cache_path = "/cfg/cache.json"
+    let now: i64 = 100_000i64
+
+    let dm_reply = "{\"ok\":true,\"channel\":{\"id\":\"D0123456789\"}}"
+    let ch_reply = "{\"ok\":true,\"channels\":[{\"id\":\"C0111111111\",\"name\":\"alex\"}]}"
+    let users_reply = "{\"ok\":true,\"members\":[{\"id\":\"U0222222222\",\"name\":\"alex\",\"real_name\":\"Alex\",\"deleted\":false}]}"
+    let stub_cfg = http.ClientStubConfig {}
+
+    provide {
+        std.sys.Clock.Test,
+        std.sys.MemFs(),
+        PrivateFileIo.Mem,
+        http.Client.Stub(move stub_cfg),
+        ScriptedReplies([
+            targets_ok_json(dm_reply)?,
+            targets_ok_json(ch_reply)?,
+            targets_ok_json(users_reply)?,
+        ]),
+    } {
+        let client = targets_test_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        // Direct user ID with open_dm_for_user = true calls conversations.open
+        let dm = resolve_channel_target(client, lim, "T1", cache_path, now, "U0123456789", true)?
+        assert dm.channel_id == "D0123456789"
+        assert http.ClientStubCtrl.requests().len() == 1u64
+        assert http.ClientStubCtrl.requests()[0u64].url == "https://slack.com/api/conversations.open"
+
+        // Bare name matching both a channel and a user fails InvalidInput with disambiguation hint
+        let ambig: Result<ResolvedTarget, SlackError> =
+            try { resolve_channel_target(client, lim, "T1", cache_path, now, "alex", true)? }
+        match ambig {
+            .Err(err) => {
+                assert err.code == .InvalidInput
+                assert err.hint is .Some(_)
+            }
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "resolve_user_target handles direct ID, email lookup, !deleted preference, and ambiguity" {
+    let cache_path = "/cfg/cache.json"
+    let now: i64 = 100_000i64
+
+    let email_reply = "{\"ok\":true,\"user\":{\"id\":\"U0555555555\",\"name\":\"carol\",\"real_name\":\"Carol\"}}"
+    let email_missing_scope = "{\"ok\":false,\"error\":\"missing_scope\"}"
+    let email_not_found = "{\"ok\":false,\"error\":\"users_not_found\"}"
+    let users_dup_deleted = "{\"ok\":true,\"members\":[{\"id\":\"U0111111111\",\"name\":\"bob\",\"real_name\":\"Old Bob\",\"deleted\":true},{\"id\":\"U0222222222\",\"name\":\"bob\",\"real_name\":\"Active Bob\",\"deleted\":false}]}"
+    let users_ambig = "{\"ok\":true,\"members\":[{\"id\":\"U0333333333\",\"name\":\"dan\",\"real_name\":\"Dan A\",\"deleted\":false},{\"id\":\"U0444444444\",\"name\":\"dan\",\"real_name\":\"Dan B\",\"deleted\":false}]}"
+    let stub_cfg = http.ClientStubConfig {}
+
+    provide {
+        std.sys.Clock.Test,
+        std.sys.MemFs(),
+        PrivateFileIo.Mem,
+        http.Client.Stub(move stub_cfg),
+        ScriptedReplies([
+            targets_ok_json(email_reply)?,
+            targets_ok_json(users_dup_deleted)?,
+            targets_ok_json(users_ambig)?,
+            targets_ok_json(email_missing_scope)?,
+            targets_ok_json(email_not_found)?,
+        ]),
+    } {
+        let client = targets_test_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        // Direct @U... makes 0 HTTP calls
+        assert resolve_user_target(client, lim, "T1", cache_path, now, "@U0999999999")?
+            == "U0999999999"
+        assert http.ClientStubCtrl.requests().len() == 0u64
+
+        // Email uses users.lookupByEmail and caches carol
+        assert resolve_user_target(client, lim, "T1", cache_path, now, "carol@example.com")?
+            == "U0555555555"
+        assert http.ClientStubCtrl.requests().len() == 1u64
+
+        // Cached handle @carol makes 0 additional HTTP calls
+        assert resolve_user_target(client, lim, "T1", cache_path, now, "@carol")?
+            == "U0555555555"
+        assert http.ClientStubCtrl.requests().len() == 1u64
+
+        // @bob prefers !deleted user U0222222222 over deleted U0111111111
+        assert resolve_user_target(client, lim, "T1", cache_path, now, "@bob")?
+            == "U0222222222"
+        assert http.ClientStubCtrl.requests().len() == 2u64
+
+        // Ambiguous active users @dan fail InvalidInput
+        let amb: Result<str, SlackError> =
+            try { resolve_user_target(client, lim, "T2", cache_path, now, "@dan")? }
+        assert amb is .Err(SlackError { code: .InvalidInput, .. })
+
+        // missing_scope on email lookup reports PermissionDenied with users:read.email hint
+        let scope_err: Result<str, SlackError> =
+            try { resolve_user_target(client, lim, "T2", cache_path, now, "x@example.com")? }
+        match scope_err {
+            .Err(err) => {
+                assert err.code == .PermissionDenied
+                assert err.hint is .Some(h) && h.contains("users:read.email")
+            }
+            .Ok(_) => assert false,
+        }
+
+        // users_not_found on email lookup reports NotFound
+        let nf_err: Result<str, SlackError> =
+            try { resolve_user_target(client, lim, "T2", cache_path, now, "missing@example.com")? }
+        assert nf_err is .Err(SlackError { code: .NotFound, .. })
+    }
+}
+
+test "resolve_message_target and resolve_thread_target resolve URLs, parent replies, and reject conflicts" {
+    let cache_path = "/cfg/cache.json"
+    let now: i64 = 100_000i64
+
+    // Reply lookup returns parent thread_ts different from ts
+    let replies_parent = "{\"ok\":true,\"messages\":[{\"ts\":\"1712345678.222222\",\"thread_ts\":\"1712345600.111111\"}]}"
+    let replies_err = "{\"ok\":false,\"error\":\"channel_not_found\"}"
+    let stub_cfg = http.ClientStubConfig {}
+
+    provide {
+        std.sys.Clock.Test,
+        std.sys.MemFs(),
+        PrivateFileIo.Mem,
+        http.Client.Stub(move stub_cfg),
+        ScriptedReplies([
+            targets_ok_json(replies_parent)?,
+            targets_ok_json(replies_err)?,
+        ]),
+    } {
+        // Seed cache for #general
+        let cache = empty_lookup_cache()
+        cache_upsert_channels(
+            mut cache,
+            "T1",
+            [CachedChannel { id: "C0123456789", name: "general", updated_at: now }],
+            now,
+        )
+        save_lookup_cache(cache_path, cache, now)
+
+        let client = targets_test_browser_client("https://acme.slack.com")?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        // Message URL with workspace mismatch warning (0 HTTP calls)
+        let m1 = resolve_message_target(
+            client,
+            lim,
+            "T1",
+            cache_path,
+            now,
+            "https://other.slack.com/archives/C0123456789/p1712345678123456",
+            .None,
+        )?
+        assert m1.channel_id == "C0123456789"
+        assert m1.ts == .Some("1712345678.123456")
+        assert m1.warning is .Some(_)
+        assert http.ClientStubCtrl.requests().len() == 0u64
+
+        // Conflicting ts with message URL fails InvalidInput
+        let m_conflict: Result<ResolvedTarget, SlackError> = try {
+            resolve_message_target(
+                client,
+                lim,
+                "T1",
+                cache_path,
+                now,
+                "https://acme.slack.com/archives/C0123456789/p1712345678123456",
+                .Some("1712345678.999999"),
+            )?
+        }
+        assert m_conflict is .Err(SlackError { code: .InvalidInput, .. })
+
+        // Missing ts for non-URL fails InvalidInput
+        let m_missing: Result<ResolvedTarget, SlackError> = try {
+            resolve_message_target(client, lim, "T1", cache_path, now, "#general", .None)?
+        }
+        assert m_missing is .Err(SlackError { code: .InvalidInput, .. })
+
+        // #general + p-form timestamp resolves from cache (0 HTTP calls)
+        let m2 = resolve_message_target(
+            client,
+            lim,
+            "T1",
+            cache_path,
+            now,
+            "#general",
+            .Some("p1712345678123456"),
+        )?
+        assert m2.channel_id == "C0123456789"
+        assert m2.ts == .Some("1712345678.123456")
+        assert http.ClientStubCtrl.requests().len() == 0u64
+
+        // Thread URL with explicit ?thread_ts= skips conversations.replies (0 HTTP calls)
+        let t_explicit = resolve_thread_target(
+            client,
+            lim,
+            "T1",
+            cache_path,
+            now,
+            "https://acme.slack.com/archives/C0123456789/p1712345678222222?thread_ts=1712345600.111111",
+            .None,
+        )?
+        assert t_explicit.thread_ts == .Some("1712345600.111111")
+        assert t_explicit.warning == .None
+        assert http.ClientStubCtrl.requests().len() == 0u64
+
+        // Reply URL without ?thread_ts= calls conversations.replies(limit=1) and discovers parent
+        let t_reply = resolve_thread_target(
+            client,
+            lim,
+            "T1",
+            cache_path,
+            now,
+            "https://acme.slack.com/archives/C0123456789/p1712345678222222",
+            .None,
+        )?
+        assert t_reply.ts == .Some("1712345678.222222")
+        assert t_reply.thread_ts == .Some("1712345600.111111")
+        assert http.ClientStubCtrl.requests().len() == 1u64
+
+        // Best-effort fallback when conversations.replies fails keeps original ts
+        let t_fallback = resolve_thread_target(
+            client,
+            lim,
+            "T1",
+            cache_path,
+            now,
+            "https://acme.slack.com/archives/C0123456789/p1712345678333333",
+            .None,
+        )?
+        assert t_fallback.thread_ts == .Some("1712345678.333333")
+        assert http.ClientStubCtrl.requests().len() == 2u64
+
+        // Non-URL #general + thread_ts resolves via cache
+        let t_non_url = resolve_thread_target(
+            client,
+            lim,
+            "T1",
+            cache_path,
+            now,
+            "#general",
+            .Some("1712345600.000001"),
+        )?
+        assert t_non_url.channel_id == "C0123456789"
+        assert t_non_url.thread_ts == .Some("1712345600.000001")
+    }
+}

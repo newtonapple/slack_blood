@@ -1,0 +1,1717 @@
+namespace slack_blood
+
+// ============================================================================
+// Constants
+// ============================================================================
+
+pub const LOOKUP_CACHE_TTL_SECS: i64 = 900i64
+pub const LOOKUP_CACHE_MAX_CHANNELS: u64 = 2_000u64
+pub const LOOKUP_CACHE_MAX_USERS: u64 = 2_000u64
+
+priv const MAX_LOOKUP_PAGES: u64 = 100u64
+
+// ============================================================================
+// 1. Slack URL & ID Parsing
+// ============================================================================
+
+priv fn is_ascii_upper_or_digit(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_all_ascii_alnum(s: view str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        if !is_ascii_alnum(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_control_or_space(s: view str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Trims surrounding whitespace and strips a single outer `<...>` Slack
+/// angle-bracket wrapper if present.
+pub fn clean_slack_ref(input: str) -> str {
+    let trimmed = input.trim()
+    let n = trimmed.len()
+    // 60 = '<', 62 = '>' (single-byte ASCII, guaranteed UTF-8 boundaries)
+    if n >= 2u64 && trimmed.byte(0u64) == 60u8 && trimmed.byte(n - 1u64) == 62u8 {
+        let inner: view str = trimmed[1u64..n - 1u64]
+        return inner.trim()
+    }
+    trimmed
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SlackIdKind {
+    Channel,
+    User,
+    File,
+    Team,
+    Unknown,
+}
+
+/// Classifies a Slack object ID matching `[CDGUWFTE][A-Z0-9]{6,}`.
+pub fn classify_slack_id(raw: str) -> SlackIdKind {
+    let n = raw.len()
+    if n < 7u64 {
+        return .Unknown
+    }
+    for i in 1u64..n {
+        if !is_ascii_upper_or_digit(raw.byte(i)) {
+            return .Unknown
+        }
+    }
+    match raw.byte(0u64) {
+        67u8 | 68u8 | 71u8 => .Channel,
+        85u8 | 87u8 => .User,
+        70u8 => .File,
+        84u8 | 69u8 => .Team,
+        _ => .Unknown,
+    }
+}
+
+priv fn is_id_like(raw: str) -> bool {
+    let n = raw.len()
+    if n < 7u64 {
+        return false
+    }
+    let b0 = raw.byte(0u64)
+    if b0 < 65u8 || b0 > 90u8 {
+        return false
+    }
+    for i in 1u64..n {
+        if !is_ascii_upper_or_digit(raw.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_email_ref(s: str) -> bool {
+    let n = s.len()
+    if n < 5u64 {
+        return false
+    }
+    let at_idx: Option<u64> = .None
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+        if b == 64u8 {
+            if at_idx is .Some(_) {
+                return false
+            }
+            at_idx = .Some(i)
+        }
+    }
+    let .Some(at) = at_idx else {
+        return false
+    }
+    if at == 0u64 || at + 3u64 >= n {
+        return false
+    }
+    // Domain part after '@' must contain a '.' not at start or end of domain.
+    let dot_found = false
+    for i in (at + 1u64)..n {
+        if s.byte(i) == 46u8 {
+            if i == at + 1u64 || i + 1u64 == n {
+                return false
+            }
+            dot_found = true
+        }
+    }
+    dot_found
+}
+
+priv fn subdomain_from_slack_host(host_lower: str) -> Option<str> {
+    if host_lower == "files.slack.com" || host_lower == "app.slack.com" {
+        return .None
+    }
+    if !host_lower.ends_with(".slack.com") || host_lower.len() <= 10u64 {
+        return .None
+    }
+    let prefix_len = host_lower.len() - 10u64
+    if !host_lower.is_char_boundary(prefix_len) {
+        return .None
+    }
+    let prefix: view str = host_lower[0u64..prefix_len]
+    if prefix.is_empty() || prefix.byte(0u64) == 46u8 {
+        return .None
+    }
+    let first_dot: Option<u64> = try {
+        .Some(prefix.find(".")?)
+    } catch {
+        NotFound => .None,
+    }
+    match first_dot {
+        .Some(dot) => {
+            if dot == 0u64 || !prefix.is_char_boundary(dot) {
+                .None
+            } else {
+                .Some(prefix[0u64..dot].clone())
+            }
+        }
+        .None => .Some(prefix.to_owned()),
+    }
+}
+
+priv fn parse_slack_url_raw(cleaned: str) -> Option<std.url.Url> {
+    if cleaned.is_empty() || has_control_or_space(cleaned) {
+        return .None
+    }
+    let parsed = try {
+        std.url.parse(cleaned)?
+    } catch {
+        std.Malformed { .. } => { return .None }
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        return .None
+    }
+    let host = std.text.ascii_lower_str(parsed.host)
+    if !host.ends_with(".slack.com") || host.len() <= 10u64 || host.byte(0u64) == 46u8 {
+        return .None
+    }
+    .Some(parsed)
+}
+
+/// Returns true for `http(s)://<subdomains>.slack.com(/...)` links (with optional `<...>` wrapper).
+pub fn is_slack_link(raw: str) -> bool {
+    let cleaned = clean_slack_ref(raw)
+    parse_slack_url_raw(cleaned) is .Some(_)
+}
+
+@derive(std.Eq, std.Show)
+pub struct ParsedSlackLink {
+    pub channel_id: Option<str> = .None,
+    pub ts: Option<str> = .None,
+    pub thread_ts: Option<str> = .None,
+    pub file_id: Option<str> = .None,
+    pub workspace_subdomain: Option<str> = .None,
+    pub may_be_reply: bool = false,
+}
+
+priv fn split_path_segments(path: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = path.len()
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        if path.byte(i) == 47u8 {
+            if i > start && path.is_char_boundary(start) && path.is_char_boundary(i) {
+                out.push(path[start..i].clone())
+            }
+            start = i + 1u64
+        }
+    }
+    if start < n && path.is_char_boundary(start) {
+        out.push(path[start..n].clone())
+    }
+    out
+}
+
+priv fn parse_files_pri_file_id(segment: str) -> Option<str> {
+    let dash_idx: Option<u64> = try {
+        .Some(segment.find("-")?)
+    } catch {
+        NotFound => .None,
+    }
+    let .Some(dash) = dash_idx else {
+        return .None
+    }
+    let n = segment.len()
+    if dash == 0u64 || dash + 2u64 > n {
+        return .None
+    }
+    if !segment.is_char_boundary(dash) || !segment.is_char_boundary(dash + 1u64) {
+        return .None
+    }
+    let left: view str = segment[0u64..dash]
+    let right: view str = segment[dash + 1u64..n]
+    if !is_all_ascii_alnum(left) || !is_all_ascii_alnum(right) {
+        return .None
+    }
+    let first = right.byte(0u64)
+    if first != 70u8 && first != 102u8 {
+        return .None
+    }
+    .Some(std.text.ascii_upper_str(right.to_owned()))
+}
+
+/// Parses a Slack channel, message, or file URL.
+pub fn parse_slack_link(raw: str) -> ParsedSlackLink fails { SlackError } {
+    let cleaned = clean_slack_ref(raw)
+    let .Some(parsed) = parse_slack_url_raw(cleaned) else {
+        fail SlackError.invalid_input("Not a valid Slack URL: '${cleaned}'.")
+    }
+    let host = std.text.ascii_lower_str(parsed.host)
+    let workspace_subdomain = subdomain_from_slack_host(host)
+    let segments = split_path_segments(parsed.path)
+    if segments.is_empty() {
+        fail SlackError.invalid_input("Unrecognized Slack URL path: '${parsed.path}'.")
+    }
+
+    let head = segments[0u64]
+    if head == "archives" {
+        if segments.len() < 2u64 || segments.len() > 3u64 {
+            fail SlackError.invalid_input("Unrecognized Slack archive URL: '${cleaned}'.")
+        }
+        let chan = segments[1u64].clone()
+        let chan_kind = classify_slack_id(chan)
+        if !(chan_kind is .Channel | .Unknown) {
+            fail SlackError.invalid_input("Expected a Slack channel ID in archive URL, got '${chan}'.")
+        }
+        if segments.len() == 2u64 {
+            return ParsedSlackLink {
+                channel_id: .Some(chan),
+                workspace_subdomain,
+            }
+        }
+        let p_seg = segments[2u64].clone()
+        if p_seg.is_empty() || (p_seg.byte(0u64) != 112u8 && p_seg.byte(0u64) != 80u8) {
+            fail SlackError.invalid_input("Invalid Slack message timestamp segment '${p_seg}' in URL.")
+        }
+        let .Some(ts) = normalize_slack_ts(p_seg) else {
+            fail SlackError.invalid_input("Invalid Slack message timestamp segment '${p_seg}' in URL.")
+        }
+        let thread_ts: Option<str> = .None
+        if parsed.query is .Some(q) && !q.is_empty() {
+            let qp = try {
+                std.url.QueryParams.parse(q)?
+            } catch {
+                std.Malformed { .. } => {
+                    fail SlackError.invalid_input("Malformed query string in Slack URL.")
+                }
+            }
+            if qp.get("thread_ts") is .Some(raw_tts) {
+                let trimmed_tts = raw_tts.to_owned().trim()
+                if !trimmed_tts.is_empty() {
+                    let .Some(norm_tts) = normalize_slack_ts(trimmed_tts) else {
+                        fail SlackError.invalid_input("Invalid thread_ts '${trimmed_tts}' in Slack URL.")
+                    }
+                    thread_ts = .Some(norm_tts)
+                }
+            }
+        }
+        let may_be_reply = thread_ts is .None
+        return ParsedSlackLink {
+            channel_id: .Some(chan),
+            ts: .Some(ts),
+            thread_ts,
+            workspace_subdomain,
+            may_be_reply,
+        }
+    }
+
+    if head == "files" || head == "docs" {
+        if segments.len() < 3u64 {
+            fail SlackError.invalid_input("Unrecognized Slack file URL: '${cleaned}'.")
+        }
+        let fid = segments[2u64].clone()
+        let fid_kind = classify_slack_id(fid)
+        if !(fid_kind is .File | .Unknown) {
+            fail SlackError.invalid_input("Expected a Slack file ID in URL, got '${fid}'.")
+        }
+        return ParsedSlackLink {
+            file_id: .Some(fid),
+            workspace_subdomain,
+        }
+    }
+
+    if head == "files-pri" {
+        if segments.len() < 2u64 {
+            fail SlackError.invalid_input("Unrecognized Slack files-pri URL: '${cleaned}'.")
+        }
+        let .Some(fid) = parse_files_pri_file_id(segments[1u64]) else {
+            fail SlackError.invalid_input("Could not extract file ID from Slack URL: '${cleaned}'.")
+        }
+        return ParsedSlackLink {
+            file_id: .Some(fid),
+            workspace_subdomain,
+        }
+    }
+
+    fail SlackError.invalid_input("Unrecognized Slack URL path: '${parsed.path}'.")
+}
+
+priv fn parse_team_user_url(cleaned: str) -> Option<(str, Option<str>)> fails { SlackError } {
+    let .Some(parsed) = parse_slack_url_raw(cleaned) else {
+        return .None
+    }
+    let segments = split_path_segments(parsed.path)
+    if segments.len() == 2u64 && segments[0u64] == "team" {
+        let uid = segments[1u64].clone()
+        let kind = classify_slack_id(uid)
+        if !(kind is .User | .Unknown) {
+            fail SlackError.invalid_input("Expected a Slack user ID in /team/ URL, got '${uid}'.")
+        }
+        let host = std.text.ascii_lower_str(parsed.host)
+        return .Some((uid, subdomain_from_slack_host(host)))
+    }
+    .None
+}
+
+priv fn subdomain_from_origin_or_host(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let parsed = try {
+            std.url.parse(trimmed)?
+        } catch {
+            std.Malformed { .. } => { return .None }
+        }
+        return subdomain_from_slack_host(std.text.ascii_lower_str(parsed.host))
+    }
+    if lower.ends_with(".slack.com") {
+        return subdomain_from_slack_host(lower)
+    }
+    if lower == "slack.com" {
+        return .None
+    }
+    .Some(lower)
+}
+
+/// Returns a non-fatal warning string if both the link workspace subdomain and
+/// active client origin identify workspaces and differ case-insensitively.
+pub fn workspace_mismatch_warning(
+    link_subdomain: Option<str>,
+    client_origin: Option<str>,
+) -> Option<str> {
+    let .Some(link_sub_raw) = link_subdomain else {
+        return .None
+    }
+    let link_sub = link_sub_raw.trim()
+    if link_sub.is_empty() {
+        return .None
+    }
+    let .Some(origin_raw) = client_origin else {
+        return .None
+    }
+    let .Some(client_sub) = subdomain_from_origin_or_host(origin_raw) else {
+        return .None
+    }
+    if std.text.eq_ignore_ascii_case(link_sub, client_sub) {
+        return .None
+    }
+    .Some(
+        "Warning: Slack link refers to workspace '${link_sub}', but the active workspace is '${client_sub}'.",
+    )
+}
+
+@derive(std.Eq, std.Show)
+pub enum TargetRef {
+    ChannelId(str),
+    UserId(str),
+    ChannelName(str),
+    UserHandle(str),
+    UserEmail(str),
+}
+
+/// Parses a user-supplied target reference (URL, ID, `#C...`, `@U...`, email, `#channel`, `@user`, or bare name).
+pub fn parse_target_ref(
+    raw: str,
+    allow_channel: bool,
+    allow_user: bool,
+) -> TargetRef fails { SlackError } {
+    let cleaned = clean_slack_ref(raw)
+    if cleaned.is_empty() {
+        fail SlackError.invalid_input("Target reference must not be empty.")
+    }
+    if !allow_channel && !allow_user {
+        fail SlackError.invalid_input("Target reference cannot be parsed when no target kind is allowed.")
+    }
+
+    if is_slack_link(cleaned) {
+        if parse_team_user_url(cleaned)? is .Some((uid, _)) {
+            if allow_user {
+                return TargetRef.UserId(uid)
+            }
+            fail SlackError.invalid_input("Expected a channel target, got user URL '${cleaned}'.")
+        }
+        let link = parse_slack_link(cleaned)?
+        if link.channel_id is .Some(cid) {
+            if allow_channel {
+                return TargetRef.ChannelId(cid)
+            }
+            fail SlackError.invalid_input("Expected a user target, got channel URL '${cleaned}'.")
+        }
+        fail SlackError.invalid_input("Slack URL '${cleaned}' does not identify a channel or user.")
+    }
+
+    // 35 = '#'
+    if cleaned.byte(0u64) == 35u8 {
+        if !allow_channel {
+            fail SlackError.invalid_input("Channel reference '${cleaned}' is not valid here.")
+        }
+        let rest_view: view str = cleaned[1u64..cleaned.len()]
+        let rest = rest_view.trim()
+        if rest.is_empty() {
+            fail SlackError.invalid_input("Channel reference '${cleaned}' must not be empty.")
+        }
+        match classify_slack_id(rest) {
+            .Channel => { return TargetRef.ChannelId(rest) }
+            .User | .File | .Team => {
+                fail SlackError.invalid_input("Expected a channel ID after '#', got '${rest}'.")
+            }
+            .Unknown => {
+                if is_id_like(rest) {
+                    return TargetRef.ChannelId(rest)
+                }
+                return TargetRef.ChannelName(rest)
+            }
+        }
+    }
+
+    // 64 = '@'
+    if cleaned.byte(0u64) == 64u8 {
+        if !allow_user {
+            fail SlackError.invalid_input("User reference '${cleaned}' is not valid here.")
+        }
+        let rest_view: view str = cleaned[1u64..cleaned.len()]
+        let rest = rest_view.trim()
+        if rest.is_empty() {
+            fail SlackError.invalid_input("User reference '${cleaned}' must not be empty.")
+        }
+        match classify_slack_id(rest) {
+            .User => { return TargetRef.UserId(rest) }
+            .Channel | .File | .Team => {
+                fail SlackError.invalid_input("Expected a user ID after '@', got '${rest}'.")
+            }
+            .Unknown => {
+                if is_id_like(rest) {
+                    return TargetRef.UserId(rest)
+                }
+                return TargetRef.UserHandle(rest)
+            }
+        }
+    }
+
+    match classify_slack_id(cleaned) {
+        .Channel => {
+            if allow_channel {
+                return TargetRef.ChannelId(cleaned)
+            }
+            fail SlackError.invalid_input("Expected a user target, got channel ID '${cleaned}'.")
+        }
+        .User => {
+            if allow_user {
+                return TargetRef.UserId(cleaned)
+            }
+            fail SlackError.invalid_input("Expected a channel target, got user ID '${cleaned}'.")
+        }
+        .File | .Team => {
+            fail SlackError.invalid_input("Unsupported Slack target ID '${cleaned}'.")
+        }
+        .Unknown => {}
+    }
+
+    if is_email_ref(cleaned) {
+        if allow_user {
+            return TargetRef.UserEmail(cleaned)
+        }
+        fail SlackError.invalid_input("Email reference '${cleaned}' requires a user target.")
+    }
+
+    if allow_channel {
+        return TargetRef.ChannelName(cleaned)
+    }
+    TargetRef.UserHandle(cleaned)
+}
+
+// ============================================================================
+// 2. Bounded TTL Local Lookup Cache
+// ============================================================================
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct CachedChannel {
+    pub id: str,
+    pub name: str,
+    pub updated_at: i64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct CachedUser {
+    pub id: str,
+    pub name: str,
+    pub real_name: str,
+    pub updated_at: i64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileLookupCache {
+    pub channels: Vec<CachedChannel> = [],
+    pub users: Vec<CachedUser> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct LookupCacheFile {
+    pub profiles: Map<str, ProfileLookupCache> = Map.new<str, ProfileLookupCache>(),
+}
+
+pub fn empty_lookup_cache() -> LookupCacheFile {
+    LookupCacheFile {
+        profiles: Map.new<str, ProfileLookupCache>(),
+    }
+}
+
+pub fn lookup_cache_path(cfg_dir: str) -> str {
+    std.path.join(cfg_dir, "cache.json")
+}
+
+priv fn is_cache_entry_expired(updated_at: i64, now_secs: i64) -> bool {
+    if now_secs <= updated_at {
+        return false
+    }
+    std.i64.saturating_sub(now_secs, updated_at) > LOOKUP_CACHE_TTL_SECS
+}
+
+priv fn prune_and_cap_channels(
+    channels: Vec<CachedChannel>,
+    now_secs: i64,
+) -> Vec<CachedChannel> {
+    let live = Vec.new<CachedChannel>()
+    for i in 0u64..channels.len() {
+        let ch = channels[i]
+        if !ch.id.is_empty() && !is_cache_entry_expired(ch.updated_at, now_secs) {
+            live.push(ch.clone())
+        }
+    }
+    if live.len() <= LOOKUP_CACHE_MAX_CHANNELS {
+        return live
+    }
+    std.sort.sort_by_key<CachedChannel, i64>(mut live.view_of_mut(), |c: CachedChannel| -> i64 {
+        c.updated_at
+    })
+    let keep = Vec.new<CachedChannel>()
+    let start = live.len() - LOOKUP_CACHE_MAX_CHANNELS
+    for i in start..live.len() {
+        keep.push(live[i].clone())
+    }
+    keep
+}
+
+priv fn prune_and_cap_users(
+    users: Vec<CachedUser>,
+    now_secs: i64,
+) -> Vec<CachedUser> {
+    let live = Vec.new<CachedUser>()
+    for i in 0u64..users.len() {
+        let u = users[i]
+        if !u.id.is_empty() && !is_cache_entry_expired(u.updated_at, now_secs) {
+            live.push(u.clone())
+        }
+    }
+    if live.len() <= LOOKUP_CACHE_MAX_USERS {
+        return live
+    }
+    std.sort.sort_by_key<CachedUser, i64>(mut live.view_of_mut(), |u: CachedUser| -> i64 {
+        u.updated_at
+    })
+    let keep = Vec.new<CachedUser>()
+    let start = live.len() - LOOKUP_CACHE_MAX_USERS
+    for i in start..live.len() {
+        keep.push(live[i].clone())
+    }
+    keep
+}
+
+priv fn prune_lookup_cache(cache: LookupCacheFile, now_secs: i64) -> LookupCacheFile {
+    let out = empty_lookup_cache()
+    let keys = Vec.new<str>()
+    for k in cache.profiles.keys_view() {
+        keys.push(k.clone())
+    }
+    for i in 0u64..keys.len() {
+        let k = keys[i].clone()
+        if cache.profiles.get_view(k) is .Some(prof) {
+            let channels = prune_and_cap_channels(prof.channels.clone(), now_secs)
+            let users = prune_and_cap_users(prof.users.clone(), now_secs)
+            if !channels.is_empty() || !users.is_empty() {
+                out.profiles.insert(k, ProfileLookupCache { channels, users })
+            }
+        }
+    }
+    out
+}
+
+/// Loads the lookup cache from `path`, recovering silently to an empty cache if
+/// missing or corrupt, and dropping entries older than `LOOKUP_CACHE_TTL_SECS`.
+pub fn load_lookup_cache(path: str, now_secs: i64) -> LookupCacheFile needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => { return empty_lookup_cache() }
+        std.Malformed { .. } => { return empty_lookup_cache() }
+    }
+    if text.trim().is_empty() {
+        return empty_lookup_cache()
+    }
+    let decoded = try {
+        std.json.decode<LookupCacheFile>(text)?
+    } catch {
+        std.json.Bad { .. } => { return empty_lookup_cache() }
+    }
+    prune_lookup_cache(decoded, now_secs)
+}
+
+priv fn write_lookup_cache_best_effort(
+    path: str,
+    bytes: [u8],
+) -> bool needs { PrivateFileIo } {
+    if std.path.parent_view(path) is .Some(parent) {
+        if !parent.is_empty() && parent != "." && parent != "/" {
+            let dir_ok = try {
+                PrivateFileIo.ensure_private_dir(parent.to_owned())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !dir_ok {
+                return false
+            }
+        }
+    }
+    try {
+        PrivateFileIo.write_private_file(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Prunes expired entries, enforces per-profile channel/user caps, and writes
+/// `cache.json` privately via `PrivateFileIo`, ignoring I/O errors quietly.
+pub fn save_lookup_cache(
+    path: str,
+    cache: LookupCacheFile,
+    now_secs: i64,
+) needs { PrivateFileIo } {
+    let pruned = prune_lookup_cache(cache, now_secs)
+    let encoded = std.json.encode<LookupCacheFile>(pruned)
+    let bytes = std.bytes.of_str(encoded)
+    let _ = write_lookup_cache_best_effort(path, bytes.view_of())
+}
+
+priv fn strip_leading_byte(raw: str, prefix_byte: u8) -> str {
+    let trimmed = raw.trim()
+    if !trimmed.is_empty() && trimmed.byte(0u64) == prefix_byte {
+        let rest: view str = trimmed[1u64..trimmed.len()]
+        return rest.trim()
+    }
+    trimmed
+}
+
+/// Finds a unique cached channel ID by channel name (case-insensitive).
+pub fn cache_find_channel_by_name(
+    cache: LookupCacheFile,
+    profile: str,
+    name: str,
+) -> Option<str> {
+    let target = strip_leading_byte(name, 35u8)
+    if target.is_empty() {
+        return .None
+    }
+    let .Some(prof) = cache.profiles.get_view(profile) else {
+        return .None
+    }
+    let found: Option<str> = .None
+    for i in 0u64..prof.channels.len() {
+        let ch = prof.channels[i]
+        if std.text.eq_ignore_ascii_case(ch.name, target) {
+            if found is .Some(_) {
+                return .None
+            }
+            found = .Some(ch.id.clone())
+        }
+    }
+    found
+}
+
+/// Finds a cached channel name by channel ID.
+pub fn cache_find_channel_name_by_id(
+    cache: LookupCacheFile,
+    profile: str,
+    id: str,
+) -> Option<str> {
+    let .Some(prof) = cache.profiles.get_view(profile) else {
+        return .None
+    }
+    for i in 0u64..prof.channels.len() {
+        let ch = prof.channels[i]
+        if ch.id == id {
+            return .Some(ch.name.clone())
+        }
+    }
+    .None
+}
+
+/// Finds a unique cached user ID by handle (`name`) or fallback `real_name` (case-insensitive).
+pub fn cache_find_user_by_handle(
+    cache: LookupCacheFile,
+    profile: str,
+    handle: str,
+) -> Option<str> {
+    let target = strip_leading_byte(handle, 64u8)
+    if target.is_empty() {
+        return .None
+    }
+    let .Some(prof) = cache.profiles.get_view(profile) else {
+        return .None
+    }
+    let by_name: Option<str> = .None
+    let name_hits: u64 = 0u64
+    for i in 0u64..prof.users.len() {
+        let u = prof.users[i]
+        if std.text.eq_ignore_ascii_case(u.name, target) {
+            name_hits += 1u64
+            by_name = .Some(u.id.clone())
+        }
+    }
+    if name_hits == 1u64 {
+        return by_name
+    }
+    if name_hits > 1u64 {
+        return .None
+    }
+    let by_real: Option<str> = .None
+    let real_hits: u64 = 0u64
+    for i in 0u64..prof.users.len() {
+        let u = prof.users[i]
+        if !u.real_name.is_empty() && std.text.eq_ignore_ascii_case(u.real_name, target) {
+            real_hits += 1u64
+            by_real = .Some(u.id.clone())
+        }
+    }
+    if real_hits == 1u64 {
+        return by_real
+    }
+    .None
+}
+
+/// Finds a cached user record by user ID.
+pub fn cache_find_user_by_id(
+    cache: LookupCacheFile,
+    profile: str,
+    id: str,
+) -> Option<CachedUser> {
+    let .Some(prof) = cache.profiles.get_view(profile) else {
+        return .None
+    }
+    for i in 0u64..prof.users.len() {
+        let u = prof.users[i]
+        if u.id == id {
+            return .Some(u.clone())
+        }
+    }
+    .None
+}
+
+/// Upserts channels into `profile`'s cache, pruning expired items and enforcing `LOOKUP_CACHE_MAX_CHANNELS`.
+pub fn cache_upsert_channels(
+    mut cache: LookupCacheFile,
+    profile: str,
+    items: Vec<CachedChannel>,
+    now_secs: i64,
+) {
+    let existing = match cache.profiles.get_view(profile) {
+        .Some(p) => p.to_owned(),
+        .None => ProfileLookupCache {},
+    }
+    let by_id = Map.new<str, CachedChannel>()
+    for i in 0u64..existing.channels.len() {
+        let ch = existing.channels[i]
+        if !ch.id.is_empty() {
+            by_id.insert(ch.id.clone(), ch.clone())
+        }
+    }
+    for i in 0u64..items.len() {
+        let ch = items[i]
+        if !ch.id.is_empty() {
+            by_id.insert(ch.id.clone(), ch.clone())
+        }
+    }
+    let merged = Vec.new<CachedChannel>()
+    for k in by_id.keys_view() {
+        if by_id.get_view(k) is .Some(v) {
+            merged.push(v.to_owned())
+        }
+    }
+    let capped = prune_and_cap_channels(merged, now_secs)
+    let updated = ProfileLookupCache {
+        channels: capped,
+        users: prune_and_cap_users(existing.users, now_secs),
+    }
+    cache.profiles.insert(profile.clone(), updated)
+}
+
+/// Upserts users into `profile`'s cache, pruning expired items and enforcing `LOOKUP_CACHE_MAX_USERS`.
+pub fn cache_upsert_users(
+    mut cache: LookupCacheFile,
+    profile: str,
+    items: Vec<CachedUser>,
+    now_secs: i64,
+) {
+    let existing = match cache.profiles.get_view(profile) {
+        .Some(p) => p.to_owned(),
+        .None => ProfileLookupCache {},
+    }
+    let by_id = Map.new<str, CachedUser>()
+    for i in 0u64..existing.users.len() {
+        let u = existing.users[i]
+        if !u.id.is_empty() {
+            by_id.insert(u.id.clone(), u.clone())
+        }
+    }
+    for i in 0u64..items.len() {
+        let u = items[i]
+        if !u.id.is_empty() {
+            by_id.insert(u.id.clone(), u.clone())
+        }
+    }
+    let merged = Vec.new<CachedUser>()
+    for k in by_id.keys_view() {
+        if by_id.get_view(k) is .Some(v) {
+            merged.push(v.to_owned())
+        }
+    }
+    let capped = prune_and_cap_users(merged, now_secs)
+    let updated = ProfileLookupCache {
+        channels: prune_and_cap_channels(existing.channels, now_secs),
+        users: capped,
+    }
+    cache.profiles.insert(profile.clone(), updated)
+}
+
+// ============================================================================
+// 3. Live Target Resolution Helpers
+// ============================================================================
+
+@derive(std.Eq, std.Show)
+pub struct ResolvedTarget {
+    pub channel_id: str,
+    pub ts: Option<str> = .None,
+    pub thread_ts: Option<str> = .None,
+    pub warning: Option<str> = .None,
+}
+
+priv fn response_next_cursor(resp: view std.json.Value) -> Option<str> {
+    let .Some(meta) = resp.get_view("response_metadata") else {
+        return .None
+    }
+    let .Some(cur_val) = meta.get_view("next_cursor") else {
+        return .None
+    }
+    match cur_val.as_str() {
+        .Some(cur) => {
+            let trimmed = cur.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn cursor_seen(seen: Vec<str>, cursor: str) -> bool {
+    for i in 0u64..seen.len() {
+        if seen[i] == cursor {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fetch_all_channels_live(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    now_secs: i64,
+) -> Vec<CachedChannel> needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let all = Vec.new<CachedChannel>()
+    let seen_cursors = Vec.new<str>()
+    let cursor: Option<str> = .None
+    let page: u64 = 0u64
+    while page < MAX_LOOKUP_PAGES {
+        page += 1u64
+        let resp = client.conversations_list(
+            lim,
+            "public_channel,private_channel",
+            1000u64,
+            true,
+            cursor,
+        )?
+        if resp.get_view("channels") is .Some(arr) {
+            let n = arr.len()
+            for i in 0u64..n {
+                if arr.at_view(i) is .Some(ch) {
+                    let id = match ch.get_view("id") {
+                        .Some(v) => v.as_str() ?? "",
+                        .None => "",
+                    }
+                    let name = match ch.get_view("name") {
+                        .Some(v) => v.as_str() ?? "",
+                        .None => "",
+                    }
+                    if !id.is_empty() && !name.is_empty() {
+                        all.push(CachedChannel { id, name, updated_at: now_secs })
+                    }
+                }
+            }
+        }
+        let .Some(next) = response_next_cursor(resp) else {
+            break
+        }
+        if cursor_seen(seen_cursors, next) {
+            break
+        }
+        seen_cursors.push(next.clone())
+        cursor = .Some(next)
+    }
+    all
+}
+
+priv struct LiveUserRecord {
+    id: str,
+    name: str,
+    real_name: str,
+    display_name: str,
+    display_name_normalized: str,
+    deleted: bool,
+}
+
+priv fn fetch_all_users_live(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+) -> Vec<LiveUserRecord> needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let all = Vec.new<LiveUserRecord>()
+    let seen_cursors = Vec.new<str>()
+    let cursor: Option<str> = .None
+    let page: u64 = 0u64
+    while page < MAX_LOOKUP_PAGES {
+        page += 1u64
+        let params: Vec<SlackParam> = [
+            SlackParam.Text { name: "limit", value: "1000" },
+        ]
+        if cursor is .Some(cur) && !cur.is_empty() {
+            params.push(SlackParam.Text { name: "cursor", value: cur.clone() })
+        }
+        let resp = client.request_with_limiter(lim, "users.list", params)?
+        if resp.get_view("members") is .Some(arr) {
+            let n = arr.len()
+            for i in 0u64..n {
+                if arr.at_view(i) is .Some(m) {
+                    let id = match m.get_view("id") {
+                        .Some(v) => v.as_str() ?? "",
+                        .None => "",
+                    }
+                    if id.is_empty() {
+                        continue
+                    }
+                    let name = match m.get_view("name") {
+                        .Some(v) => v.as_str() ?? "",
+                        .None => "",
+                    }
+                    let top_real = match m.get_view("real_name") {
+                        .Some(v) => v.as_str() ?? "",
+                        .None => "",
+                    }
+                    let prof_real = match m.get_view("profile") {
+                        .Some(p) => match p.get_view("real_name") {
+                            .Some(v) => v.as_str() ?? "",
+                            .None => "",
+                        },
+                        .None => "",
+                    }
+                    let real_name = if !top_real.is_empty() { top_real } else { prof_real }
+                    let display_name = match m.get_view("profile") {
+                        .Some(p) => match p.get_view("display_name") {
+                            .Some(v) => v.as_str() ?? "",
+                            .None => "",
+                        },
+                        .None => "",
+                    }
+                    let display_name_normalized = match m.get_view("profile") {
+                        .Some(p) => match p.get_view("display_name_normalized") {
+                            .Some(v) => v.as_str() ?? "",
+                            .None => "",
+                        },
+                        .None => "",
+                    }
+                    let deleted = match m.get_view("deleted") {
+                        .Some(v) => v.as_bool() ?? false,
+                        .None => false,
+                    }
+                    all.push(LiveUserRecord {
+                        id,
+                        name,
+                        real_name,
+                        display_name,
+                        display_name_normalized,
+                        deleted,
+                    })
+                }
+            }
+        }
+        let .Some(next) = response_next_cursor(resp) else {
+            break
+        }
+        if cursor_seen(seen_cursors, next) {
+            break
+        }
+        seen_cursors.push(next.clone())
+        cursor = .Some(next)
+    }
+    all
+}
+
+priv fn live_users_to_cached(users: Vec<LiveUserRecord>, now_secs: i64) -> Vec<CachedUser> {
+    let out = Vec.new<CachedUser>()
+    for i in 0u64..users.len() {
+        let u = users[i]
+        if !u.deleted {
+            out.push(CachedUser {
+                id: u.id.clone(),
+                name: u.name.clone(),
+                real_name: u.real_name.clone(),
+                updated_at: now_secs,
+            })
+        }
+    }
+    out
+}
+
+priv fn match_channels_by_name(channels: Vec<CachedChannel>, name: str) -> Vec<CachedChannel> {
+    let matches = Vec.new<CachedChannel>()
+    for i in 0u64..channels.len() {
+        let ch = channels[i]
+        if std.text.eq_ignore_ascii_case(ch.name, name) {
+            matches.push(ch.clone())
+        }
+    }
+    matches
+}
+
+priv fn live_user_matches_handle(u: LiveUserRecord, handle: str) -> bool {
+    if !u.name.is_empty() && std.text.eq_ignore_ascii_case(u.name, handle) {
+        return true
+    }
+    if !u.display_name.is_empty() && std.text.eq_ignore_ascii_case(u.display_name, handle) {
+        return true
+    }
+    if !u.display_name_normalized.is_empty()
+        && std.text.eq_ignore_ascii_case(u.display_name_normalized, handle)
+    {
+        return true
+    }
+    if !u.real_name.is_empty() && std.text.eq_ignore_ascii_case(u.real_name, handle) {
+        return true
+    }
+    false
+}
+
+priv fn match_users_by_handle(users: Vec<LiveUserRecord>, handle: str) -> Vec<LiveUserRecord> {
+    let all_matches = Vec.new<LiveUserRecord>()
+    let active_matches = Vec.new<LiveUserRecord>()
+    for i in 0u64..users.len() {
+        let u = users[i]
+        if live_user_matches_handle(u, handle) {
+            all_matches.push(u.clone())
+            if !u.deleted {
+                active_matches.push(u.clone())
+            }
+        }
+    }
+    if !active_matches.is_empty() {
+        return active_matches
+    }
+    all_matches
+}
+
+priv fn format_channel_candidates(matches: Vec<CachedChannel>) -> str {
+    let parts = Vec.new<str>()
+    for i in 0u64..matches.len() {
+        let ch = matches[i]
+        parts.push("${ch.id} (#${ch.name})")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn format_user_candidates(matches: Vec<LiveUserRecord>) -> str {
+    let parts = Vec.new<str>()
+    for i in 0u64..matches.len() {
+        let u = matches[i]
+        let label = if !u.name.is_empty() { u.name.clone() } else { u.real_name.clone() }
+        parts.push("${u.id} (@${label})")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn open_dm_channel(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    user_id: str,
+) -> str needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "users", value: user_id.clone() },
+    ]
+    let resp = client.request_with_limiter(lim, "conversations.open", params)?
+    let dm_id = match resp.get_view("channel") {
+        .Some(ch) => match ch.get_view("id") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        },
+        .None => "",
+    }
+    if dm_id.is_empty() {
+        fail SlackError {
+            code: .Unknown,
+            message: "Slack conversations.open did not return a channel ID for user '${user_id}'.",
+        }
+    }
+    dm_id
+}
+
+priv fn lookup_user_by_email_live(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    profile: str,
+    cache_path: str,
+    now_secs: i64,
+    email: str,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, PrivateFileIo } fails { SlackError } {
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "email", value: email.clone() },
+    ]
+    let outcome = try client.request_with_limiter(lim, "users.lookupByEmail", params)
+    let resp = match outcome {
+        .Ok(r) => r,
+        .Err(err) => {
+            if err.slack_error == .Some("missing_scope") {
+                fail SlackError {
+                    code: .PermissionDenied,
+                    message: err.message,
+                    hint: .Some("Email lookup requires the 'users:read.email' OAuth scope."),
+                    retryable: false,
+                    slack_error: err.slack_error,
+                }
+            }
+            fail err
+        }
+    }
+    let .Some(u) = resp.get_view("user") else {
+        fail SlackError.not_found("User with email '${email}' not found.")
+    }
+    let id = match u.get_view("id") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if id.is_empty() {
+        fail SlackError.not_found("User with email '${email}' not found.")
+    }
+    let name = match u.get_view("name") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let real_name = match u.get_view("real_name") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if !name.is_empty() {
+        let cache = load_lookup_cache(cache_path, now_secs)
+        cache_upsert_users(
+            mut cache,
+            profile,
+            [CachedUser { id: id.clone(), name, real_name, updated_at: now_secs }],
+            now_secs,
+        )
+        save_lookup_cache(cache_path, cache, now_secs)
+    }
+    id
+}
+
+priv fn resolve_channel_name_cached_or_live(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    profile: str,
+    cache_path: str,
+    now_secs: i64,
+    name: str,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, PrivateFileIo } fails { SlackError } {
+    let cache = load_lookup_cache(cache_path, now_secs)
+    if cache_find_channel_by_name(cache, profile, name) is .Some(cid) {
+        return cid
+    }
+    let live_channels = fetch_all_channels_live(client, lim, now_secs)?
+    cache_upsert_channels(mut cache, profile, live_channels, now_secs)
+    save_lookup_cache(cache_path, cache, now_secs)
+
+    let matches = match_channels_by_name(live_channels, name)
+    if matches.is_empty() {
+        fail SlackError.not_found("Channel '#${name}' not found.")
+    }
+    if matches.len() > 1u64 {
+        let list = format_channel_candidates(matches)
+        fail SlackError.invalid_input("Channel '#${name}' is ambiguous: ${list}.")
+    }
+    matches[0u64].id.clone()
+}
+
+priv fn resolve_user_handle_cached_or_live(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    profile: str,
+    cache_path: str,
+    now_secs: i64,
+    handle: str,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, PrivateFileIo } fails { SlackError } {
+    let cache = load_lookup_cache(cache_path, now_secs)
+    if cache_find_user_by_handle(cache, profile, handle) is .Some(uid) {
+        return uid
+    }
+    let live_users = fetch_all_users_live(client, lim)?
+    cache_upsert_users(mut cache, profile, live_users_to_cached(live_users, now_secs), now_secs)
+    save_lookup_cache(cache_path, cache, now_secs)
+
+    let matches = match_users_by_handle(live_users, handle)
+    if matches.is_empty() {
+        fail SlackError.not_found("User '@${handle}' not found.")
+    }
+    if matches.len() > 1u64 {
+        let list = format_user_candidates(matches)
+        fail SlackError.invalid_input("User '@${handle}' is ambiguous: ${list}.")
+    }
+    matches[0u64].id.clone()
+}
+
+/// Resolves a channel target from an ID, `#channel`/bare name, Slack URL, or
+/// (when `open_dm_for_user` is true) a user reference (`@user`, `U...`, email).
+pub fn resolve_channel_target(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    profile: str,
+    cache_path: str,
+    now_secs: i64,
+    raw: str,
+    open_dm_for_user: bool = false,
+) -> ResolvedTarget needs { http.Client, std.sys.Clock, std.sys.Fs, PrivateFileIo } fails { SlackError } {
+    let cleaned = clean_slack_ref(raw)
+    if cleaned.is_empty() {
+        fail SlackError.invalid_input("Channel target must not be empty.")
+    }
+
+    if is_slack_link(cleaned) {
+        if parse_team_user_url(cleaned)? is .Some((uid, sub)) {
+            if !open_dm_for_user {
+                fail SlackError.invalid_input("Expected a channel target, got user URL '${cleaned}'.")
+            }
+            let warning = workspace_mismatch_warning(sub, client.origin())
+            let dm_id = open_dm_channel(client, lim, uid)?
+            return ResolvedTarget { channel_id: dm_id, warning }
+        }
+        let link = parse_slack_link(cleaned)?
+        let warning = workspace_mismatch_warning(link.workspace_subdomain, client.origin())
+        let .Some(cid) = link.channel_id else {
+            fail SlackError.invalid_input("Slack URL '${cleaned}' does not identify a channel.")
+        }
+        return ResolvedTarget {
+            channel_id: cid,
+            ts: link.ts,
+            thread_ts: link.thread_ts,
+            warning,
+        }
+    }
+
+    let explicit_channel = cleaned.byte(0u64) == 35u8
+    let parsed_ref = parse_target_ref(cleaned, true, open_dm_for_user)?
+    match parsed_ref {
+        .ChannelId(cid) => ResolvedTarget { channel_id: cid },
+        .UserId(uid) => {
+            let dm_id = open_dm_channel(client, lim, uid)?
+            ResolvedTarget { channel_id: dm_id }
+        }
+        .UserEmail(email) => {
+            let uid = lookup_user_by_email_live(client, lim, profile, cache_path, now_secs, email)?
+            let dm_id = open_dm_channel(client, lim, uid)?
+            ResolvedTarget { channel_id: dm_id }
+        }
+        .UserHandle(handle) => {
+            let uid = resolve_user_handle_cached_or_live(
+                client,
+                lim,
+                profile,
+                cache_path,
+                now_secs,
+                handle,
+            )?
+            let dm_id = open_dm_channel(client, lim, uid)?
+            ResolvedTarget { channel_id: dm_id }
+        }
+        .ChannelName(name) => {
+            if !open_dm_for_user || explicit_channel {
+                let cid = resolve_channel_name_cached_or_live(
+                    client,
+                    lim,
+                    profile,
+                    cache_path,
+                    now_secs,
+                    name,
+                )?
+                return ResolvedTarget { channel_id: cid }
+            }
+            // Bare name when DM opening is enabled: check both channels and users.
+            let cache = load_lookup_cache(cache_path, now_secs)
+            let cached_ch = cache_find_channel_by_name(cache, profile, name)
+            let cached_u = cache_find_user_by_handle(cache, profile, name)
+            match (cached_ch, cached_u) {
+                (.Some(cid), .Some(uid)) => {
+                    fail SlackError {
+                        code: .InvalidInput,
+                        message: redact_text(
+                            "Target '${name}' is ambiguous between channel ${cid} (#${name}) and user ${uid} (@${name}).",
+                        ),
+                        hint: .Some(
+                            "Write \"#${name}\" for the channel or \"@${name}\" for the user.",
+                        ),
+                    }
+                }
+                (.Some(cid), .None) => { return ResolvedTarget { channel_id: cid } }
+                (.None, .Some(uid)) => {
+                    let dm_id = open_dm_channel(client, lim, uid)?
+                    return ResolvedTarget { channel_id: dm_id }
+                }
+                (.None, .None) => {}
+            }
+
+            let live_channels = fetch_all_channels_live(client, lim, now_secs)?
+            let live_users = fetch_all_users_live(client, lim)?
+            cache_upsert_channels(mut cache, profile, live_channels, now_secs)
+            cache_upsert_users(
+                mut cache,
+                profile,
+                live_users_to_cached(live_users, now_secs),
+                now_secs,
+            )
+            save_lookup_cache(cache_path, cache, now_secs)
+
+            let ch_matches = match_channels_by_name(live_channels, name)
+            let u_matches = match_users_by_handle(live_users, name)
+            if !ch_matches.is_empty() && !u_matches.is_empty() {
+                let c_list = format_channel_candidates(ch_matches)
+                let u_list = format_user_candidates(u_matches)
+                fail SlackError {
+                    code: .InvalidInput,
+                    message: redact_text(
+                        "Target '${name}' matches both channel(s) [${c_list}] and user(s) [${u_list}].",
+                    ),
+                    hint: .Some(
+                        "Write \"#${name}\" for the channel or \"@${name}\" for the user.",
+                    ),
+                }
+            }
+            if !ch_matches.is_empty() {
+                if ch_matches.len() > 1u64 {
+                    let c_list = format_channel_candidates(ch_matches)
+                    fail SlackError.invalid_input("Channel '${name}' is ambiguous: ${c_list}.")
+                }
+                return ResolvedTarget { channel_id: ch_matches[0u64].id.clone() }
+            }
+            if !u_matches.is_empty() {
+                if u_matches.len() > 1u64 {
+                    let u_list = format_user_candidates(u_matches)
+                    fail SlackError.invalid_input("User '${name}' is ambiguous: ${u_list}.")
+                }
+                let dm_id = open_dm_channel(client, lim, u_matches[0u64].id.clone())?
+                return ResolvedTarget { channel_id: dm_id }
+            }
+            fail SlackError.not_found("Channel or user '${name}' not found.")
+        }
+    }
+}
+
+/// Resolves a Slack user target (`U`/`W` ID, `@U...`, email, `@handle`, or bare name).
+pub fn resolve_user_target(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    profile: str,
+    cache_path: str,
+    now_secs: i64,
+    raw: str,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, PrivateFileIo } fails { SlackError } {
+    let parsed_ref = parse_target_ref(raw, false, true)?
+    match parsed_ref {
+        .UserId(uid) => uid,
+        .UserEmail(email) => {
+            lookup_user_by_email_live(client, lim, profile, cache_path, now_secs, email)?
+        }
+        .UserHandle(handle) => {
+            resolve_user_handle_cached_or_live(client, lim, profile, cache_path, now_secs, handle)?
+        }
+        .ChannelId(_) | .ChannelName(_) => {
+            fail SlackError.invalid_input("Expected a user target, got '${raw}'.")
+        }
+    }
+}
+
+priv fn non_empty_trimmed_opt(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(raw) => {
+            let t = raw.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn parse_required_ts(raw: str, label: str) -> str fails { SlackError } {
+    if is_slack_link(raw) {
+        fail SlackError.invalid_input("Expected a Slack ${label}, got a URL '${raw}'.")
+    }
+    let .Some(norm) = normalize_slack_ts(raw) else {
+        fail SlackError.invalid_input("Invalid Slack ${label}: '${raw}'.")
+    }
+    norm
+}
+
+/// Resolves a message target from either a Slack message URL alone or a channel reference + timestamp.
+pub fn resolve_message_target(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    profile: str,
+    cache_path: str,
+    now_secs: i64,
+    channel_or_url: str,
+    ts_opt: Option<str>,
+) -> ResolvedTarget needs { http.Client, std.sys.Clock, std.sys.Fs, PrivateFileIo } fails { SlackError } {
+    let cleaned = clean_slack_ref(channel_or_url)
+    if cleaned.is_empty() {
+        fail SlackError.invalid_input("Channel or message URL must not be empty.")
+    }
+    let clean_ts_opt = non_empty_trimmed_opt(ts_opt)
+
+    if is_slack_link(cleaned) {
+        let link = parse_slack_link(cleaned)?
+        let warning = workspace_mismatch_warning(link.workspace_subdomain, client.origin())
+        let .Some(cid) = link.channel_id else {
+            fail SlackError.invalid_input("Slack URL '${cleaned}' does not identify a message or channel.")
+        }
+        match link.ts {
+            .Some(link_ts) => {
+                if clean_ts_opt is .Some(raw_ts) {
+                    let norm_ts = parse_required_ts(raw_ts, "timestamp")?
+                    if norm_ts != link_ts {
+                        fail SlackError.invalid_input(
+                            "Conflicting timestamp '${norm_ts}' does not match URL timestamp '${link_ts}'.",
+                        )
+                    }
+                }
+                return ResolvedTarget {
+                    channel_id: cid,
+                    ts: .Some(link_ts),
+                    thread_ts: link.thread_ts,
+                    warning,
+                }
+            }
+            .None => {
+                let .Some(raw_ts) = clean_ts_opt else {
+                    fail SlackError.invalid_input(
+                        "Message timestamp is required for channel URL '${cleaned}'.",
+                    )
+                }
+                let norm_ts = parse_required_ts(raw_ts, "timestamp")?
+                return ResolvedTarget {
+                    channel_id: cid,
+                    ts: .Some(norm_ts),
+                    thread_ts: .None,
+                    warning,
+                }
+            }
+        }
+    }
+
+    let .Some(raw_ts) = clean_ts_opt else {
+        fail SlackError.invalid_input(
+            "Message timestamp is required when target '${cleaned}' is not a message URL.",
+        )
+    }
+    let norm_ts = parse_required_ts(raw_ts, "timestamp")?
+    let resolved_ch = resolve_channel_target(
+        client,
+        lim,
+        profile,
+        cache_path,
+        now_secs,
+        cleaned,
+        false,
+    )?
+    ResolvedTarget {
+        channel_id: resolved_ch.channel_id,
+        ts: .Some(norm_ts),
+        thread_ts: .None,
+        warning: resolved_ch.warning,
+    }
+}
+
+priv fn resolve_reply_parent_best_effort(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    channel_id: str,
+    ts: str,
+) -> str needs { http.Client, std.sys.Clock } {
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "channel", value: channel_id.clone() },
+        SlackParam.Text { name: "ts", value: ts.clone() },
+        SlackParam.Text { name: "limit", value: "1" },
+    ]
+    let outcome = try client.request_with_limiter(lim, "conversations.replies", params)
+    let .Ok(resp) = outcome else {
+        return ts.clone()
+    }
+    let .Some(msgs) = resp.get_view("messages") else {
+        return ts.clone()
+    }
+    let .Some(first) = msgs.at_view(0u64) else {
+        return ts.clone()
+    }
+    let msg_ts = match first.get_view("ts") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let parent_ts = match first.get_view("thread_ts") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if msg_ts == ts && !parent_ts.is_empty() && parent_ts != ts {
+        return parent_ts
+    }
+    ts.clone()
+}
+
+/// Resolves a thread target. When given a message URL without `?thread_ts=`
+/// (`may_be_reply == true`), performs best-effort `conversations.replies(limit=1)`
+/// to discover the parent `thread_ts`.
+pub fn resolve_thread_target(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    profile: str,
+    cache_path: str,
+    now_secs: i64,
+    channel_or_url: str,
+    thread_ts_opt: Option<str>,
+) -> ResolvedTarget needs { http.Client, std.sys.Clock, std.sys.Fs, PrivateFileIo } fails { SlackError } {
+    let cleaned = clean_slack_ref(channel_or_url)
+    if cleaned.is_empty() {
+        fail SlackError.invalid_input("Channel or thread URL must not be empty.")
+    }
+    let clean_tts_opt = non_empty_trimmed_opt(thread_ts_opt)
+
+    if is_slack_link(cleaned) {
+        let link = parse_slack_link(cleaned)?
+        let warning = workspace_mismatch_warning(link.workspace_subdomain, client.origin())
+        let .Some(cid) = link.channel_id else {
+            fail SlackError.invalid_input("Slack URL '${cleaned}' does not identify a channel or thread.")
+        }
+        match link.ts {
+            .Some(link_ts) => {
+                let base_tts = link.thread_ts.clone() ?? link_ts.clone()
+                if clean_tts_opt is .Some(raw_tts) {
+                    let norm_tts = parse_required_ts(raw_tts, "thread_ts")?
+                    if norm_tts != base_tts {
+                        fail SlackError.invalid_input(
+                            "Conflicting thread_ts '${norm_tts}' does not match URL thread '${base_tts}'.",
+                        )
+                    }
+                }
+                let final_tts = if link.may_be_reply {
+                    resolve_reply_parent_best_effort(client, lim, cid, link_ts)
+                } else {
+                    base_tts
+                }
+                return ResolvedTarget {
+                    channel_id: cid,
+                    ts: .Some(link_ts),
+                    thread_ts: .Some(final_tts),
+                    warning,
+                }
+            }
+            .None => {
+                let .Some(raw_tts) = clean_tts_opt else {
+                    fail SlackError.invalid_input(
+                        "Thread timestamp is required for channel URL '${cleaned}'.",
+                    )
+                }
+                let norm_tts = parse_required_ts(raw_tts, "thread_ts")?
+                return ResolvedTarget {
+                    channel_id: cid,
+                    ts: .Some(norm_tts.clone()),
+                    thread_ts: .Some(norm_tts),
+                    warning,
+                }
+            }
+        }
+    }
+
+    let .Some(raw_tts) = clean_tts_opt else {
+        fail SlackError.invalid_input(
+            "Thread timestamp is required when target '${cleaned}' is not a thread URL.",
+        )
+    }
+    let norm_tts = parse_required_ts(raw_tts, "thread_ts")?
+    let resolved_ch = resolve_channel_target(
+        client,
+        lim,
+        profile,
+        cache_path,
+        now_secs,
+        cleaned,
+        false,
+    )?
+    ResolvedTarget {
+        channel_id: resolved_ch.channel_id,
+        ts: .Some(norm_tts.clone()),
+        thread_ts: .Some(norm_tts),
+        warning: resolved_ch.warning,
+    }
+}
+
+/// Resolves a Slack file ID (`F...`) or Slack file URL (`/files/...`, `/docs/...`, `/files-pri/...`),
+/// returning `(file_id, optional_workspace_mismatch_warning)`.
+pub fn resolve_file_id(
+    raw: str,
+    client_origin: Option<str>,
+) -> (str, Option<str>) fails { SlackError } {
+    let cleaned = clean_slack_ref(raw)
+    if cleaned.is_empty() {
+        fail SlackError.invalid_input("File ID or Slack file URL must not be empty.")
+    }
+    if is_slack_link(cleaned) {
+        let link = parse_slack_link(cleaned)?
+        let .Some(fid) = link.file_id else {
+            fail SlackError.invalid_input("Slack URL '${cleaned}' is not a file URL.")
+        }
+        let warning = workspace_mismatch_warning(link.workspace_subdomain, client_origin)
+        return (fid, warning)
+    }
+    match classify_slack_id(cleaned) {
+        .File => (cleaned, .None),
+        .Channel | .User | .Team | .Unknown => {
+            fail SlackError.invalid_input("Expected a Slack file ID (F...) or file URL, got '${cleaned}'.")
+        }
+    }
+}

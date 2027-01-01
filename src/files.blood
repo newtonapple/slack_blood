@@ -1,0 +1,757 @@
+namespace slack_blood
+
+// ============================================================================
+// 1. Constants & URL Security
+// ============================================================================
+
+pub const MAX_FILE_REDIRECTS: u64 = 5u64
+pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 52_428_800u64
+pub const DEFAULT_MAX_TEXT_DOWNLOAD_BYTES: u64 = 10_485_760u64
+
+priv const FILES_AUTH_SNIFF_LIMIT: u64 = 8_192u64
+
+/// Returns true iff `host` (case-insensitive) is a subdomain of `slack.com`
+/// (ends with `".slack.com"` with a non-empty label before the dot).
+/// Rejects bare `slack.com`, leading dot `.slack.com`, and look-alikes like
+/// `files.slack.com.evil.com`.
+pub fn is_slack_file_host(host: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(host)
+    if lower.len() <= 10u64 {
+        return false
+    }
+    if lower.byte(0u64) == 46u8 {
+        return false
+    }
+    lower.ends_with(".slack.com")
+}
+
+/// Validates that `url` is a syntactically valid `https://` URL hosted on `*.slack.com`.
+pub fn assert_slack_file_url(url: str) -> std.url.Url fails { SlackError } {
+    if url.is_empty() {
+        fail SlackError.invalid_input("Download failed: invalid Slack file URL.")
+    }
+    let n: u64 = url.len()
+    for i in 0u64..n {
+        let b: u8 = url.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            fail SlackError.invalid_input("Download failed: invalid Slack file URL.")
+        }
+    }
+    let parsed: std.url.Url = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { .. } => {
+            fail SlackError.invalid_input("Download failed: invalid Slack file URL.")
+        }
+    }
+    if parsed.scheme != "https" {
+        fail SlackError.invalid_input("Download failed: Slack file URL must use https.")
+    }
+    if !is_slack_file_host(parsed.host) {
+        fail SlackError.invalid_input("Download failed: URL is not hosted by Slack.")
+    }
+    parsed
+}
+
+priv fn files_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn files_is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+priv fn files_bytes_match_at(buf: [u8], pos: u64, needle: [u8]) -> bool {
+    let nlen: u64 = needle.len()
+    if pos + nlen > buf.len() {
+        return false
+    }
+    for i in 0u64..nlen {
+        if buf[pos + i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn files_bytes_contains_range(buf: [u8], start: u64, end: u64, needle: [u8]) -> bool {
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 {
+        return true
+    }
+    if end < start || end - start < nlen {
+        return false
+    }
+    let last: u64 = end - nlen
+    for i in start..=last {
+        if files_bytes_match_at(buf, i, needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// Detects Slack HTML sign-in redirect pages (`<form[^>]*signin`, `data-qa="signin`,
+/// or `<title>[^<]*Sign\s*in`) case-insensitively on the first 8 KiB of `bytes`.
+/// Safe on arbitrary binary payloads (does not require valid UTF-8).
+pub fn is_auth_page_html(bytes: [u8]) -> bool {
+    let sniff_len: u64 = std.num.min<u64>(bytes.len(), FILES_AUTH_SNIFF_LIMIT)
+    if sniff_len == 0u64 {
+        return false
+    }
+    let lower_buf = std.bytes.Bytes.with_capacity(sniff_len)
+    for i in 0u64..sniff_len {
+        lower_buf.push_byte(files_ascii_lower_byte(bytes[i]))
+    }
+    let lower: [u8] = lower_buf.view_of()
+
+    // 1. data-qa="signin
+    let pat_data_qa: Vec<u8> = std.bytes.of_str("data-qa=\"signin")
+    if files_bytes_contains_range(lower, 0u64, sniff_len, pat_data_qa.view_of()) {
+        return true
+    }
+
+    // 2. <form[^>]*signin
+    let pat_form: Vec<u8> = std.bytes.of_str("<form")
+    let pat_signin: Vec<u8> = std.bytes.of_str("signin")
+    let flen: u64 = pat_form.len()
+    if sniff_len >= flen {
+        let last_f: u64 = sniff_len - flen
+        for i in 0u64..=last_f {
+            if files_bytes_match_at(lower, i, pat_form.view_of()) {
+                let start: u64 = i + flen
+                let end: u64 = start
+                while end < sniff_len && lower[end] != 62u8 {
+                    end += 1u64
+                }
+                if files_bytes_contains_range(lower, start, end, pat_signin.view_of()) {
+                    return true
+                }
+            }
+        }
+    }
+
+    // 3. <title>[^<]*sign\s*in
+    let pat_title: Vec<u8> = std.bytes.of_str("<title>")
+    let pat_sign: Vec<u8> = std.bytes.of_str("sign")
+    let pat_in: Vec<u8> = std.bytes.of_str("in")
+    let tlen: u64 = pat_title.len()
+    if sniff_len >= tlen {
+        let last_t: u64 = sniff_len - tlen
+        for i in 0u64..=last_t {
+            if files_bytes_match_at(lower, i, pat_title.view_of()) {
+                let start: u64 = i + tlen
+                let end: u64 = start
+                while end < sniff_len && lower[end] != 60u8 {
+                    end += 1u64
+                }
+                let p: u64 = start
+                while p + 4u64 <= end {
+                    if files_bytes_match_at(lower, p, pat_sign.view_of()) {
+                        let q: u64 = p + 4u64
+                        while q < end && files_is_ascii_ws(lower[q]) {
+                            q += 1u64
+                        }
+                        if q + 2u64 <= end && files_bytes_match_at(lower, q, pat_in.view_of()) {
+                            return true
+                        }
+                    }
+                    p += 1u64
+                }
+            }
+        }
+    }
+
+    false
+}
+
+// ============================================================================
+// Internal HTTP & Filesystem Helpers
+// ============================================================================
+
+priv fn files_with_header(
+    move req: http.ClientRequest,
+    name: str,
+    value: str,
+) -> http.ClientRequest fails { SlackError } {
+    try {
+        req.with_header(name, value)?
+    } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => {
+            fail SlackError.invalid_input("Invalid HTTP header for Slack file request.")
+        }
+    }
+}
+
+priv fn files_execute_http(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { SlackError } {
+    try {
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { method, url, kind } => {
+            fail classify_client_error(http.ClientError.Request { method, url, kind })
+        }
+        http.ClientError.Response { method, url, status, headers, body, kind } => {
+            fail classify_client_error(http.ClientError.Response {
+                method,
+                url,
+                status,
+                headers,
+                body,
+                kind,
+            })
+        }
+    }
+}
+
+priv fn files_is_redirect_status(status: u16) -> bool {
+    status == 301u16
+        || status == 302u16
+        || status == 303u16
+        || status == 307u16
+        || status == 308u16
+}
+
+priv fn files_body_starts_with_lt(bytes: [u8]) -> bool {
+    let n: u64 = std.num.min<u64>(bytes.len(), 64u64)
+    for i in 0u64..n {
+        let b: u8 = bytes[i]
+        if files_is_ascii_ws(b) {
+            continue
+        }
+        return b == 60u8
+    }
+    false
+}
+
+priv fn files_is_signin_path(path: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(path)
+    lower == "/signin"
+        || lower.starts_with("/signin/")
+        || lower == "/ssb/signin"
+        || lower.starts_with("/ssb/signin/")
+}
+
+priv fn files_auth_failed_error(client: SlackClient, status: u16, msg: str) -> SlackError {
+    let auth_type = client.auth_type()
+    let cmd = relogin_command(auth_type, client.origin(), client.workspace_name)
+    SlackError {
+        code: .AuthFailed,
+        message: redact_text(msg),
+        hint: .Some(redact_text("Re-authenticate with: ${cmd}")),
+        retryable: false,
+        http_status: .Some(status),
+        session_rejected: auth_type is .Browser,
+        network_error: false,
+    }
+}
+
+priv fn files_json_nonempty_str(obj: view std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => if s.is_empty() { .None } else { .Some(s) },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn files_map_io_error(context: str, err_path: str, kind: std.sys.IoKind) -> SlackError {
+    let code: ErrorCode = match kind {
+        .NotFound => .NotFound,
+        .Denied | .NotPermitted => .PermissionDenied,
+        .Invalid | .IsDir | .NotDir => .InvalidInput,
+        .Exists | .NotEmpty | .TimedOut | .BrokenPipe | .UnexpectedEof | .WouldBlock | .Other { .. } => .Unknown,
+    }
+    SlackError {
+        code,
+        message: redact_text("${context} ${err_path}: ${io_kind_label(kind)}"),
+    }
+}
+
+// ============================================================================
+// 2. Authenticated File Download (`files_info`, `files_list`, `download_*`)
+// ============================================================================
+
+/// Fetches Slack file metadata via `files.info` and returns the `file` JSON object.
+pub fn files_info(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    file_id: str,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let trimmed: str = file_id.trim()
+    if trimmed.is_empty() {
+        fail SlackError.invalid_input("File ID must not be empty.")
+    }
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "file", value: trimmed },
+    ]
+    let resp = client.request_with_limiter(lim, "files.info", params)?
+    match resp.get_view("file") {
+        .Some(f) if f.is_object() => f.to_owned(),
+        _ => fail SlackError.not_found("File not found."),
+    }
+}
+
+/// Lists Slack files via `files.list`.
+pub fn files_list(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    channel: Option<str>,
+    count: u64 = 20u64,
+    page: u64 = 1u64,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { SlackError } {
+    if count == 0u64 {
+        fail SlackError.invalid_input("File list count must be greater than 0.")
+    }
+    if page == 0u64 {
+        fail SlackError.invalid_input("File list page must be greater than 0.")
+    }
+    let params: Vec<SlackParam> = [
+        SlackParam.Text { name: "count", value: "${count}" },
+        SlackParam.Text { name: "page", value: "${page}" },
+    ]
+    if channel is .Some(ch) {
+        let trimmed: str = ch.trim()
+        if !trimmed.is_empty() {
+            params.push(SlackParam.Text { name: "channel", value: trimmed })
+        }
+    }
+    client.request_with_limiter(lim, "files.list", params)?
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct DownloadedFile {
+    pub file_id: str,
+    pub name: str,
+    pub mimetype: str,
+    pub bytes_written: u64,
+    pub output_path: str,
+}
+
+/// Downloads a Slack-hosted file with strict `https://*.slack.com` initial validation,
+/// manual redirect handling (up to `MAX_FILE_REDIRECTS`), per-hop credential stripping
+/// on off-Slack hosts, `dbd_download_scope` enforcement, HTTPS downgrade refusal, and
+/// HTML sign-in page rejection.
+pub fn download_file_bytes(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    url: str,
+    max_bytes: u64 = DEFAULT_MAX_DOWNLOAD_BYTES,
+) -> (Vec<u8>, Option<str>) needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let current_url: std.url.Url = assert_slack_file_url(url)?
+
+    for hop in 0u64..=MAX_FILE_REDIRECTS {
+        let req = http.ClientRequest.get(current_url.href()).with_max_response_bytes(max_bytes)
+        if is_slack_file_host(current_url.host) {
+            let auth_headers: Vec<(str, str)> = client.file_auth_headers(current_url.origin())
+            for i in 0u64..auth_headers.len() {
+                let (k, v) = auth_headers[i]
+                req = files_with_header(move req, k, v)?
+            }
+        }
+
+        let resp: http.ClientResponse = SlackRateLimiter.run<http.ClientResponse>(lim) {
+            files_execute_http(req)?
+        }
+        let status: u16 = resp.status
+
+        if files_is_redirect_status(status) {
+            if hop == MAX_FILE_REDIRECTS {
+                fail SlackError {
+                    code: .Unknown,
+                    message: "Download failed: too many redirects (max ${MAX_FILE_REDIRECTS}).",
+                    http_status: .Some(status),
+                }
+            }
+            let .Some(loc_raw) = resp.header("location") else {
+                fail SlackError {
+                    code: .Unknown,
+                    message: "Download failed: redirect had no destination.",
+                    http_status: .Some(status),
+                }
+            }
+            let loc: str = loc_raw.trim()
+            if loc.is_empty() {
+                fail SlackError {
+                    code: .Unknown,
+                    message: "Download failed: redirect had no destination.",
+                    http_status: .Some(status),
+                }
+            }
+            let next_url: std.url.Url = try {
+                current_url.resolve(loc)?
+            } catch {
+                std.Malformed { .. } => {
+                    fail SlackError {
+                        code: .InvalidInput,
+                        message: "Download failed: redirect destination is invalid.",
+                        http_status: .Some(status),
+                    }
+                }
+            }
+            if next_url.scheme != "https" {
+                fail SlackError {
+                    code: .InvalidInput,
+                    message: "Download failed: redirect destination is not secure (non-https).",
+                    http_status: .Some(status),
+                }
+            }
+            current_url = next_url
+            continue
+        }
+
+        if status == 401u16 || status == 403u16 {
+            fail files_auth_failed_error(
+                client,
+                status,
+                "Download failed: authentication rejected (HTTP ${status}).",
+            )
+        }
+
+        if status < 200u16 || status >= 300u16 {
+            let code: ErrorCode = if status == 404u16 {
+                .NotFound
+            } else if status == 429u16 {
+                .RateLimited
+            } else if status >= 500u16 {
+                .Network
+            } else {
+                .Unknown
+            }
+            fail SlackError {
+                code,
+                message: "Download failed: HTTP ${status}.",
+                retryable: code.is_retryable(),
+                http_status: .Some(status),
+            }
+        }
+
+        // 2xx response: reject HTML sign-in redirect pages rather than saving login HTML.
+        let content_type: Option<str> = resp.header("content-type")
+        let is_html_ct: bool = match content_type {
+            .Some(ct) => std.text.ascii_lower_str(ct).contains("text/html"),
+            .None => false,
+        }
+        let body_bytes: [u8] = resp.bytes()
+        if files_is_signin_path(current_url.path)
+            || ((is_html_ct || files_body_starts_with_lt(body_bytes)) && is_auth_page_html(body_bytes))
+        {
+            fail files_auth_failed_error(
+                client,
+                status,
+                "Download failed: Slack returned a sign-in page instead of file content.",
+            )
+        }
+        let http.ClientResponse { body, .. } = move resp
+        return (move body, content_type)
+    }
+
+    fail SlackError {
+        code: .Unknown,
+        message: "Download failed: too many redirects (max ${MAX_FILE_REDIRECTS}).",
+    }
+}
+
+/// Fetches file metadata via `files.info`, downloads bytes securely, and saves them
+/// atomically with `0600` permissions via `PrivateFileIo.write_private_file`.
+pub fn download_slack_file(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    file_id: str,
+    output_path: str,
+    max_bytes: u64 = DEFAULT_MAX_DOWNLOAD_BYTES,
+) -> DownloadedFile needs { http.Client, std.sys.Clock, PrivateFileIo } fails { SlackError } {
+    let trimmed_out: str = output_path.trim()
+    if trimmed_out.is_empty() {
+        fail SlackError.invalid_input("Output path must not be empty.")
+    }
+    let file_obj = files_info(client, lim, file_id)?
+    let download_url_opt: Option<str> = match files_json_nonempty_str(file_obj, "url_private_download") {
+        .Some(u) => .Some(u),
+        .None => files_json_nonempty_str(file_obj, "url_private"),
+    }
+    let .Some(download_url) = download_url_opt else {
+        fail SlackError.not_found("File metadata does not contain a private download URL.")
+    }
+    let resolved_id: str = files_json_nonempty_str(file_obj, "id") ?? file_id.trim()
+    let name: str = match files_json_nonempty_str(file_obj, "name") {
+        .Some(n) => n,
+        .None => files_json_nonempty_str(file_obj, "title") ?? resolved_id.clone(),
+    }
+    let meta_mime: str = files_json_nonempty_str(file_obj, "mimetype") ?? ""
+
+    let (bytes, ct) = download_file_bytes(client, lim, download_url, max_bytes)?
+    let mimetype: str = if !meta_mime.is_empty() {
+        meta_mime
+    } else {
+        ct ?? ""
+    }
+    let written: u64 = bytes.len()
+    try {
+        PrivateFileIo.write_private_file(trimmed_out, bytes.view_of())?
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            fail files_map_io_error("Failed to write downloaded file", err_path, kind)
+        }
+    }
+    DownloadedFile {
+        file_id: resolved_id,
+        name,
+        mimetype,
+        bytes_written: written,
+        output_path: trimmed_out,
+    }
+}
+
+// ============================================================================
+// 3. 3-Step External File Upload (`upload_files_external`)
+// ============================================================================
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct UploadedFileRef {
+    pub id: str,
+    pub title: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct UploadFilesResult {
+    @std.Json(omit_empty)
+    pub channel_id: Option<str> = .None,
+    pub files: Vec<UploadedFileRef>,
+}
+
+priv struct FilesUploadCandidate {
+    path: str,
+    filename: str,
+    length: u64,
+}
+
+priv fn files_validate_upload_path(path: str) -> FilesUploadCandidate needs { std.sys.Fs } fails { SlackError } {
+    if path.trim().is_empty() {
+        fail SlackError.invalid_input("Upload file path must not be empty.")
+    }
+    let st0: std.sys.Stat = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, path: p } => {
+            fail SlackError.invalid_input("File not found: ${p}")
+        }
+        std.sys.IoError { kind, path: p } => {
+            fail SlackError.invalid_input("Cannot stat upload file ${p}: ${io_kind_label(kind)}")
+        }
+    }
+    let st: std.sys.Stat = if st0.kind == .Symlink {
+        let resolved: str = try {
+            std.sys.Fs.resolve(path)?
+        } catch {
+            std.sys.IoError { kind: .NotFound, path: p } => {
+                fail SlackError.invalid_input("File not found: ${p}")
+            }
+            std.sys.IoError { kind, path: p } => {
+                fail SlackError.invalid_input("Cannot resolve upload file ${p}: ${io_kind_label(kind)}")
+            }
+        }
+        try {
+            std.sys.Fs.lstat(resolved)?
+        } catch {
+            std.sys.IoError { kind: .NotFound, path: p } => {
+                fail SlackError.invalid_input("File not found: ${p}")
+            }
+            std.sys.IoError { kind, path: p } => {
+                fail SlackError.invalid_input("Cannot stat upload file ${p}: ${io_kind_label(kind)}")
+            }
+        }
+    } else {
+        st0
+    }
+    if st.kind != .File {
+        fail SlackError.invalid_input("Cannot upload non-file path: ${path}")
+    }
+    if st.len == 0u64 {
+        fail SlackError.invalid_input("Cannot upload empty file: ${path}")
+    }
+    let .Some(name_view) = std.path.file_name_view(path) else {
+        fail SlackError.invalid_input("Cannot determine filename for path: ${path}")
+    }
+    let filename: str = name_view.to_owned()
+    if filename.is_empty() {
+        fail SlackError.invalid_input("Cannot determine filename for path: ${path}")
+    }
+    FilesUploadCandidate {
+        path: path.clone(),
+        filename,
+        length: st.len,
+    }
+}
+
+/// Executes Slack's 3-step external file upload flow:
+/// 0. Validates all local file paths (exists, regular file, non-empty) BEFORE any API call.
+/// 1. Calls `files.getUploadURLExternal` per file.
+/// 2. Uploads raw bytes via `POST` (`Content-Type: application/octet-stream`, NO Slack auth headers)
+///    to each validated `https://` `upload_url`.
+/// 3. Completes all uploaded files in a single `files.completeUploadExternal` call (aborts before
+///    Step 3 if any earlier step fails).
+pub fn upload_files_external(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    file_paths: [str],
+    channel_id: Option<str>,
+    initial_comment: Option<str>,
+    thread_ts: Option<str>,
+) -> UploadFilesResult needs { http.Client, std.sys.Clock, std.sys.Fs } fails { SlackError } {
+    if file_paths.len() == 0u64 {
+        fail SlackError.invalid_input("No files to upload.")
+    }
+
+    // Step 0: Validate every file locally before making any HTTP call.
+    let candidates: Vec<FilesUploadCandidate> = []
+    for i in 0u64..file_paths.len() {
+        candidates.push(files_validate_upload_path(file_paths[i])?)
+    }
+
+    // Step 1 & Step 2: Acquire upload URL and POST raw bytes sequentially per file.
+    let uploaded: Vec<UploadedFileRef> = []
+    for i in 0u64..candidates.len() {
+        let cand: FilesUploadCandidate = candidates[i]
+        let step1_params: Vec<SlackParam> = [
+            SlackParam.Text { name: "filename", value: cand.filename.clone() },
+            SlackParam.Text { name: "length", value: "${cand.length}" },
+        ]
+        let step1_resp = client.request_with_limiter(
+            lim,
+            "files.getUploadURLExternal",
+            step1_params,
+        )?
+        let .Some(upload_url_raw) = files_json_nonempty_str(step1_resp, "upload_url") else {
+            fail SlackError {
+                code: .Unknown,
+                message: "Slack API error: missing upload_url for ${cand.filename}.",
+            }
+        }
+        let .Some(file_id) = files_json_nonempty_str(step1_resp, "file_id") else {
+            fail SlackError {
+                code: .Unknown,
+                message: "Slack API error: missing file_id for ${cand.filename}.",
+            }
+        }
+        let parsed_upload: std.url.Url = try {
+            std.url.parse(upload_url_raw)?
+        } catch {
+            std.Malformed { .. } => {
+                fail SlackError.invalid_input(
+                    "Invalid upload_url returned for ${cand.filename}.",
+                )
+            }
+        }
+        if parsed_upload.scheme != "https" {
+            fail SlackError.invalid_input(
+                "Upload URL for ${cand.filename} must use https.",
+            )
+        }
+
+        let file_bytes: Vec<u8> = try {
+            std.sys.Fs.read(cand.path)?
+        } catch {
+            std.sys.IoError { kind, path: err_path } => {
+                fail SlackError.invalid_input(
+                    "Failed to read upload file ${err_path}: ${io_kind_label(kind)}",
+                )
+            }
+        }
+        if file_bytes.is_empty() {
+            fail SlackError.invalid_input("Cannot upload empty file: ${cand.path}")
+        }
+
+        let upload_req = files_with_header(
+            http.ClientRequest.post(parsed_upload.href()),
+            "Content-Type",
+            "application/octet-stream",
+        )?
+            .with_bytes_body(move file_bytes)
+
+        let upload_resp: http.ClientResponse = SlackRateLimiter.run<http.ClientResponse>(lim) {
+            files_execute_http(upload_req)?
+        }
+        if upload_resp.status < 200u16 || upload_resp.status >= 300u16 {
+            let st: u16 = upload_resp.status
+            let code: ErrorCode = if st == 401u16 || st == 403u16 {
+                .AuthFailed
+            } else if st == 429u16 {
+                .RateLimited
+            } else if st >= 500u16 {
+                .Network
+            } else {
+                .Unknown
+            }
+            fail SlackError {
+                code,
+                message: "File upload failed for ${cand.filename}: HTTP ${st}.",
+                retryable: code.is_retryable(),
+                http_status: .Some(st),
+            }
+        }
+        uploaded.push(UploadedFileRef {
+            id: file_id,
+            title: cand.filename.clone(),
+        })
+    }
+
+    // Step 3: Complete all uploaded files in one API call.
+    let files_json: str = std.json.encode<Vec<UploadedFileRef>>(uploaded)
+    let complete_params: Vec<SlackParam> = [
+        SlackParam.Text { name: "files", value: files_json },
+    ]
+    let norm_channel_id: Option<str> = match channel_id {
+        .Some(ch) => {
+            let trimmed: str = ch.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None,
+    }
+    if norm_channel_id is .Some(ch) {
+        complete_params.push(SlackParam.Text { name: "channel_id", value: ch.clone() })
+    }
+    if initial_comment is .Some(comment) && !comment.is_empty() {
+        complete_params.push(SlackParam.Text { name: "initial_comment", value: comment.clone() })
+    }
+    if thread_ts is .Some(ts) {
+        let trimmed: str = ts.trim()
+        if !trimmed.is_empty() {
+            complete_params.push(SlackParam.Text { name: "thread_ts", value: trimmed })
+        }
+    }
+    let complete_resp = client.request_with_limiter(
+        lim,
+        "files.completeUploadExternal",
+        complete_params,
+    )?
+
+    let result_files: Vec<UploadedFileRef> = []
+    if complete_resp.get_view("files") is .Some(farr) && farr.is_array() {
+        let n: u64 = farr.len()
+        for i in 0u64..n {
+            if farr.at_view(i) is .Some(fobj) {
+                if files_json_nonempty_str(fobj, "id") is .Some(fid) {
+                    let fallback_title: str = if i < uploaded.len() {
+                        uploaded[i].title.clone()
+                    } else {
+                        fid.clone()
+                    }
+                    let title: str = files_json_nonempty_str(fobj, "title") ?? fallback_title
+                    result_files.push(UploadedFileRef { id: fid, title })
+                }
+            }
+        }
+    }
+    if result_files.is_empty() {
+        result_files = uploaded
+    }
+
+    UploadFilesResult {
+        channel_id: norm_channel_id,
+        files: result_files,
+    }
+}

@@ -1,0 +1,263 @@
+namespace slack_blood
+
+priv fn parse_json_or_fail(raw: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(raw)?
+}
+
+// ============================================================================
+// 1. Mrkdwn -> `rich_text` Block Kit Tests
+// ============================================================================
+
+test "mrkdwn_to_rich_text_blocks handles empty input and preserves multiline text" {
+    let empty_json = mrkdwn_to_rich_text_blocks("")
+    let v = parse_json_or_fail(empty_json)?
+    assert v.len() == 1u64
+    let .Some(blk) = v.at_view(0u64) else {
+        assert false
+        return
+    }
+    assert blk.get_view("type") is .Some(std.json.Value.Str { value: "rich_text" })
+    let .Some(secs) = blk.get_view("elements") else {
+        assert false
+        return
+    }
+    assert secs.len() == 1u64
+    let .Some(sec) = secs.at_view(0u64) else {
+        assert false
+        return
+    }
+    assert sec.get_view("type") is .Some(std.json.Value.Str { value: "rich_text_section" })
+    let .Some(elems) = sec.get_view("elements") else {
+        assert false
+        return
+    }
+    assert elems.len() == 1u64
+    let .Some(e0) = elems.at_view(0u64) else {
+        assert false
+        return
+    }
+    assert e0.get_view("type") is .Some(std.json.Value.Str { value: "text" })
+    assert e0.get_view("text") is .Some(std.json.Value.Str { value: "" })
+    assert e0.get_view("style") is .None
+
+    // Multiline text stays inside one rich_text_section
+    let multi = parse_json_or_fail(mrkdwn_to_rich_text_blocks("line 1\nline 2"))?
+    assert render_rich_text_blocks(multi, false) == "line 1\nline 2"
+}
+
+test "mrkdwn_to_rich_text_blocks parses angle tokens before inline styles and respects word boundaries" {
+    let input = "Hi <@U01234567|alice> <!subteam^S0123|@eng> <#C01234567|general> <!here> <https://example.com/foo_bar_baz|Docs> <mailto:a@b.com>"
+    let encoded = mrkdwn_to_rich_text_blocks(input)
+    let parsed = parse_json_or_fail(encoded)?
+
+    let .Some(blk) = parsed.at_view(0u64) else {
+        assert false
+        return
+    }
+    let .Some(secs) = blk.get_view("elements") else {
+        assert false
+        return
+    }
+    let .Some(sec) = secs.at_view(0u64) else {
+        assert false
+        return
+    }
+    let .Some(elems) = sec.get_view("elements") else {
+        assert false
+        return
+    }
+    // Check key element types: text, user, text, usergroup, text, channel, text, broadcast, text, link, text, link
+    assert elems.len() == 12u64
+    assert elems.at_view(1u64) is .Some(u) && u.get_view("type") is .Some(std.json.Value.Str { value: "user" })
+        && u.get_view("user_id") is .Some(std.json.Value.Str { value: "U01234567" })
+    assert elems.at_view(3u64) is .Some(ug)
+        && ug.get_view("type") is .Some(std.json.Value.Str { value: "usergroup" })
+        && ug.get_view("usergroup_id") is .Some(std.json.Value.Str { value: "S0123" })
+    assert elems.at_view(5u64) is .Some(ch)
+        && ch.get_view("type") is .Some(std.json.Value.Str { value: "channel" })
+        && ch.get_view("channel_id") is .Some(std.json.Value.Str { value: "C01234567" })
+    assert elems.at_view(7u64) is .Some(bc)
+        && bc.get_view("type") is .Some(std.json.Value.Str { value: "broadcast" })
+        && bc.get_view("range") is .Some(std.json.Value.Str { value: "here" })
+    assert elems.at_view(9u64) is .Some(lnk)
+        && lnk.get_view("type") is .Some(std.json.Value.Str { value: "link" })
+        && lnk.get_view("url") is .Some(std.json.Value.Str { value: "https://example.com/foo_bar_baz" })
+        && lnk.get_view("text") is .Some(std.json.Value.Str { value: "Docs" })
+    assert elems.at_view(11u64) is .Some(ml)
+        && ml.get_view("url") is .Some(std.json.Value.Str { value: "mailto:a@b.com" })
+        && ml.get_view("text") is .None
+
+    // snake_case and Unicode word boundaries around `_` are NOT italicized
+    let snake = parse_json_or_fail(mrkdwn_to_rich_text_blocks("foo_bar_baz and café_bar_1"))?
+    let .Some(s_blk) = snake.at_view(0u64) else {
+        assert false
+        return
+    }
+    let .Some(s_secs) = s_blk.get_view("elements") else {
+        assert false
+        return
+    }
+    let .Some(s_sec) = s_secs.at_view(0u64) else {
+        assert false
+        return
+    }
+    let .Some(s_elems) = s_sec.get_view("elements") else {
+        assert false
+        return
+    }
+    assert s_elems.len() == 1u64
+    assert s_elems.at_view(0u64) is .Some(e)
+        && e.get_view("text") is .Some(std.json.Value.Str { value: "foo_bar_baz and café_bar_1" })
+        && e.get_view("style") is .None
+}
+
+test "mrkdwn_to_rich_text_blocks handles inline styles, nesting, code spans, and literal triple backticks" {
+    let styled = parse_json_or_fail(
+        mrkdwn_to_rich_text_blocks("*bold* _italic_ ~strike~ `code` *_both_* ```fenced```"),
+    )?
+    let .Some(blk) = styled.at_view(0u64) else {
+        assert false
+        return
+    }
+    let .Some(secs) = blk.get_view("elements") else {
+        assert false
+        return
+    }
+    let .Some(sec) = secs.at_view(0u64) else {
+        assert false
+        return
+    }
+    let .Some(elems) = sec.get_view("elements") else {
+        assert false
+        return
+    }
+    // Check bold, italic, strike, code, nested bold+italic, and literal ```fenced```
+    assert elems.at_view(0u64) is .Some(b)
+        && b.get_view("text") is .Some(std.json.Value.Str { value: "bold" })
+        && b.get_view("style") is .Some(bs)
+        && bs.get_view("bold") is .Some(std.json.Value.Bool { value: true })
+
+    assert elems.at_view(2u64) is .Some(it)
+        && it.get_view("text") is .Some(std.json.Value.Str { value: "italic" })
+        && it.get_view("style") is .Some(its)
+        && its.get_view("italic") is .Some(std.json.Value.Bool { value: true })
+
+    assert elems.at_view(4u64) is .Some(st)
+        && st.get_view("text") is .Some(std.json.Value.Str { value: "strike" })
+        && st.get_view("style") is .Some(sts)
+        && sts.get_view("strike") is .Some(std.json.Value.Bool { value: true })
+
+    assert elems.at_view(6u64) is .Some(cd)
+        && cd.get_view("text") is .Some(std.json.Value.Str { value: "code" })
+        && cd.get_view("style") is .Some(cds)
+        && cds.get_view("code") is .Some(std.json.Value.Bool { value: true })
+
+    assert elems.at_view(8u64) is .Some(bi)
+        && bi.get_view("text") is .Some(std.json.Value.Str { value: "both" })
+        && bi.get_view("style") is .Some(bis)
+        && bis.get_view("bold") is .Some(std.json.Value.Bool { value: true })
+        && bis.get_view("italic") is .Some(std.json.Value.Bool { value: true })
+
+    assert elems.at_view(9u64) is .Some(lit)
+        && lit.get_view("text") is .Some(std.json.Value.Str { value: " ```fenced```" })
+        && lit.get_view("style") is .None
+
+    // Code spans with newline or space-padded markers stay literal
+    let lit_code = parse_json_or_fail(mrkdwn_to_rich_text_blocks("`a\nb` * padded *"))?
+    assert render_rich_text_blocks(lit_code, true) == "`a\nb` * padded *"
+
+    // Styling applies across nested mentions inside bold
+    let styled_mention = parse_json_or_fail(mrkdwn_to_rich_text_blocks("*ping <@U01234567>*"))?
+    let .Some(sm_blk) = styled_mention.at_view(0u64) else {
+        assert false
+        return
+    }
+    let .Some(sm_secs) = sm_blk.get_view("elements") else {
+        assert false
+        return
+    }
+    let .Some(sm_sec) = sm_secs.at_view(0u64) else {
+        assert false
+        return
+    }
+    let .Some(sm_elems) = sm_sec.get_view("elements") else {
+        assert false
+        return
+    }
+    assert sm_elems.len() == 2u64
+    assert sm_elems.at_view(1u64) is .Some(mu)
+        && mu.get_view("type") is .Some(std.json.Value.Str { value: "user" })
+        && mu.get_view("style") is .Some(mus)
+        && mus.get_view("bold") is .Some(std.json.Value.Bool { value: true })
+}
+
+// ============================================================================
+// 2. `rich_text` Rendering, Tables & Legacy Attachments Tests
+// ============================================================================
+
+test "render_rich_text_blocks renders sections, lists, quotes, preformatted, and leaf elements" {
+    let blocks_json = "[{\"type\":\"rich_text\",\"elements\":[{\"type\":\"rich_text_section\",\"elements\":[{\"type\":\"text\",\"text\":\"Hello \"},{\"type\":\"text\",\"text\":\"world\",\"style\":{\"bold\":true,\"italic\":true}},{\"type\":\"text\",\"text\":\" \"},{\"type\":\"text\",\"text\":\"fn()\",\"style\":{\"code\":true}},{\"type\":\"text\",\"text\":\" \"},{\"type\":\"emoji\",\"name\":\"wave\"},{\"type\":\"text\",\"text\":\" \"},{\"type\":\"link\",\"url\":\"https://slack.com\",\"text\":\"Slack\"},{\"type\":\"text\",\"text\":\" \"},{\"type\":\"user\",\"user_id\":\"U1\"},{\"type\":\"text\",\"text\":\" \"},{\"type\":\"channel\",\"channel_id\":\"C1\"},{\"type\":\"text\",\"text\":\" \"},{\"type\":\"usergroup\",\"usergroup_id\":\"S1\"},{\"type\":\"text\",\"text\":\" \"},{\"type\":\"broadcast\",\"range\":\"here\"},{\"type\":\"text\",\"text\":\" \"},{\"type\":\"date\",\"fallback\":\"2026-01-01\"}]},{\"type\":\"rich_text_list\",\"style\":\"bullet\",\"elements\":[{\"type\":\"rich_text_section\",\"elements\":[{\"type\":\"text\",\"text\":\"one\"}]},{\"type\":\"rich_text_section\",\"elements\":[{\"type\":\"text\",\"text\":\"two\"}]}]},{\"type\":\"rich_text_list\",\"style\":\"ordered\",\"offset\":2,\"elements\":[{\"type\":\"rich_text_section\",\"elements\":[{\"type\":\"text\",\"text\":\"third\"}]},{\"type\":\"rich_text_section\",\"elements\":[{\"type\":\"text\",\"text\":\"fourth\"}]}]},{\"type\":\"rich_text_quote\",\"elements\":[{\"type\":\"text\",\"text\":\"q1\\nq2\"}]},{\"type\":\"rich_text_preformatted\",\"elements\":[{\"type\":\"text\",\"text\":\"let x = 1\"}]}]}]"
+    let blocks = parse_json_or_fail(blocks_json)?
+
+    let msg_rendered = render_rich_text_blocks(blocks, false)
+    let expected_msg = "Hello _*world*_ `fn()` :wave: <https://slack.com|Slack> <@U1> <#C1> <!subteam^S1> <!here> 2026-01-01\n• one\n• two\n3. third\n4. fourth\n> q1\n> q2\n```\nlet x = 1\n```"
+    assert msg_rendered == expected_msg
+
+    let plain_rendered = render_rich_text_blocks(blocks, true)
+    let expected_plain = "Hello world fn() :wave: Slack <@U1> <#C1> <!subteam^S1> <!here> 2026-01-01\none\ntwo\nthird\nfourth\nq1\nq2\nlet x = 1"
+    assert plain_rendered == expected_plain
+}
+
+test "render_message_extras formats table blocks and legacy attachments" {
+    let msg_json = "{\"text\":\"Summary\",\"blocks\":[{\"type\":\"table\",\"rows\":[[{\"type\":\"raw_text\",\"text\":\"Name\"},{\"type\":\"raw_text\",\"text\":\"Role\"}],[{\"type\":\"rich_text\",\"elements\":[{\"type\":\"rich_text_section\",\"elements\":[{\"type\":\"text\",\"text\":\"Alice\\nSmith\"}]}]},{\"type\":\"raw_text\",\"text\":\"Eng\"}]]}],\"attachments\":[{\"pretext\":\"Alert\",\"title\":\"Deploy\",\"title_link\":\"https://ci.example.com/1\",\"text\":\"Succeeded\",\"fields\":[{\"title\":\"Env\",\"value\":\"prod\"}],\"footer\":\"CI Bot\"},{\"fallback\":\"Fallback only\"},{\"fallback\":\"Summary\"},{\"blocks\":[{\"type\":\"table\",\"rows\":[[{\"type\":\"raw_text\",\"text\":\"K\"},{\"type\":\"raw_text\",\"text\":\"V\"}]]}]}]}"
+    let msg = parse_json_or_fail(msg_json)?
+
+    let extras = render_message_extras(msg)
+    let expected = "Name        | Role\nAlice Smith | Eng\n| Alert\n| Deploy (https://ci.example.com/1)\n| Succeeded\n| Env: prod\n| CI Bot\n| Fallback only\nK | V"
+    assert extras == expected
+}
+
+// ============================================================================
+// 3. Mention Extraction, Resolution & Message Body Formatting Tests
+// ============================================================================
+
+test "extract_mentioned_user_ids returns unique U/W IDs in first-seen order" {
+    let text = "Hey <@U01234567> and <@W09876543|bob>, cc <@U01234567|alice> in <#C01234567> <!here>"
+    let ids = extract_mentioned_user_ids(text)
+    assert ids.len() == 2u64
+    assert ids[0u64] == "U01234567"
+    assert ids[1u64] == "W09876543"
+}
+
+test "resolve_mentions_in_text replaces users, channels, broadcasts, subteams, and links" {
+    let users = Map.new<str, str>()
+    users.insert("U111", "alice")
+    let channels = Map.new<str, str>()
+    channels.insert("C111", "general")
+
+    let input = "Hi <@U111> <@U222|bob> <@U333> in <#C111> <#C222|eng> <#C333> <!here> <!channel> <!everyone> <!subteam^S1|@devs> <!subteam^S2> <https://a.com|Site> <https://b.com> <not a token>"
+    let resolved = resolve_mentions_in_text(input, users, channels)
+    assert resolved
+        == "Hi @alice @bob @U333 in #general #eng #C333 @here @channel @everyone @devs @S2 Site (https://a.com) https://b.com <not a token>"
+}
+
+test "format_message_body prefers rich_text blocks, falls back to text, resolves mentions, and appends extras" {
+    let users = Map.new<str, str>()
+    users.insert("U123", "alice")
+    let channels = Map.new<str, str>()
+    channels.insert("C123", "ops")
+
+    // Prefers rich_text blocks over fallback msg.text and appends attachment with resolved mentions
+    let msg_with_blocks = parse_json_or_fail(
+        "{\"text\":\"stale fallback\",\"blocks\":[{\"type\":\"rich_text\",\"elements\":[{\"type\":\"rich_text_section\",\"elements\":[{\"type\":\"text\",\"text\":\"Ping \"},{\"type\":\"user\",\"user_id\":\"U123\"},{\"type\":\"text\",\"text\":\" in \"},{\"type\":\"channel\",\"channel_id\":\"C123\"}]}]}],\"attachments\":[{\"title\":\"Incident\",\"text\":\"Owner: <@U123>\"}]}",
+    )?
+    let formatted1 = format_message_body(msg_with_blocks, users, channels)
+    assert formatted1 == "Ping @alice in #ops\n| Incident\n| Owner: @alice"
+
+    // Falls back to msg.text when blocks absent
+    let msg_text_only = parse_json_or_fail(
+        "{\"text\":\"Hello <@U123> see <https://docs.example.com|Runbook>\"}",
+    )?
+    let formatted2 = format_message_body(msg_text_only, users, channels)
+    assert formatted2 == "Hello @alice see Runbook (https://docs.example.com)"
+}

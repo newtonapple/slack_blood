@@ -1,0 +1,1210 @@
+namespace slack_blood
+
+// ============================================================================
+// 1. Mrkdwn -> Slack `rich_text` Block Kit
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Show)
+priv struct RichTextStyle {
+    bold: bool = false,
+    italic: bool = false,
+    strike: bool = false,
+    code: bool = false,
+}
+
+priv fn RichTextStyle.is_empty(s: RichTextStyle) -> bool {
+    !s.bold && !s.italic && !s.strike && !s.code
+}
+
+priv fn RichTextStyle.with_bold(s: RichTextStyle) -> RichTextStyle {
+    RichTextStyle { bold: true, italic: s.italic, strike: s.strike, code: s.code }
+}
+
+priv fn RichTextStyle.with_italic(s: RichTextStyle) -> RichTextStyle {
+    RichTextStyle { bold: s.bold, italic: true, strike: s.strike, code: s.code }
+}
+
+priv fn RichTextStyle.with_strike(s: RichTextStyle) -> RichTextStyle {
+    RichTextStyle { bold: s.bold, italic: s.italic, strike: true, code: s.code }
+}
+
+@derive(Copy, std.Json)
+priv struct RichTextStyleJson {
+    @std.Json(omit_empty)
+    bold: Option<bool> = .None,
+    @std.Json(omit_empty)
+    italic: Option<bool> = .None,
+    @std.Json(omit_empty)
+    strike: Option<bool> = .None,
+    @std.Json(omit_empty)
+    code: Option<bool> = .None,
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum RichTextElemJson {
+    Text {
+        text: str,
+        @std.Json(omit_empty)
+        style: Option<RichTextStyleJson> = .None,
+    },
+    User {
+        user_id: str,
+        @std.Json(omit_empty)
+        style: Option<RichTextStyleJson> = .None,
+    },
+    Usergroup {
+        usergroup_id: str,
+        @std.Json(omit_empty)
+        style: Option<RichTextStyleJson> = .None,
+    },
+    Channel {
+        channel_id: str,
+        @std.Json(omit_empty)
+        style: Option<RichTextStyleJson> = .None,
+    },
+    Broadcast {
+        range: str,
+        @std.Json(omit_empty)
+        style: Option<RichTextStyleJson> = .None,
+    },
+    Link {
+        url: str,
+        @std.Json(omit_empty)
+        text: Option<str> = .None,
+        @std.Json(omit_empty)
+        style: Option<RichTextStyleJson> = .None,
+    },
+}
+
+@derive(std.Json)
+priv struct RichTextSectionJson {
+    @std.Json(rename: "type")
+    kind: str,
+    elements: Vec<RichTextElemJson>,
+}
+
+@derive(std.Json)
+priv struct RichTextBlockJson {
+    @std.Json(rename: "type")
+    kind: str,
+    elements: Vec<RichTextSectionJson>,
+}
+
+priv fn RichTextStyle.to_json_opt(s: RichTextStyle) -> Option<RichTextStyleJson> {
+    if s.is_empty() {
+        return .None
+    }
+    .Some(RichTextStyleJson {
+        bold: if s.bold { .Some(true) } else { .None },
+        italic: if s.italic { .Some(true) } else { .None },
+        strike: if s.strike { .Some(true) } else { .None },
+        code: if s.code { .Some(true) } else { .None },
+    })
+}
+
+priv enum RichTextElem {
+    Text { text: str, style: RichTextStyle },
+    User { user_id: str, style: RichTextStyle },
+    Usergroup { usergroup_id: str, style: RichTextStyle },
+    Channel { channel_id: str, style: RichTextStyle },
+    Broadcast { range: str, style: RichTextStyle },
+    Link { url: str, text: Option<str>, style: RichTextStyle },
+}
+
+priv fn apply_style_flag(elem: RichTextElem, marker: u8) -> RichTextElem {
+    match elem {
+        .Text { text, style } => {
+            let next = match marker {
+                42u8 => style.with_bold(),
+                95u8 => style.with_italic(),
+                126u8 => style.with_strike(),
+                _ => style,
+            }
+            RichTextElem.Text { text: text.clone(), style: next }
+        }
+        .User { user_id, style } => {
+            let next = match marker {
+                42u8 => style.with_bold(),
+                95u8 => style.with_italic(),
+                126u8 => style.with_strike(),
+                _ => style,
+            }
+            RichTextElem.User { user_id: user_id.clone(), style: next }
+        }
+        .Usergroup { usergroup_id, style } => {
+            let next = match marker {
+                42u8 => style.with_bold(),
+                95u8 => style.with_italic(),
+                126u8 => style.with_strike(),
+                _ => style,
+            }
+            RichTextElem.Usergroup { usergroup_id: usergroup_id.clone(), style: next }
+        }
+        .Channel { channel_id, style } => {
+            let next = match marker {
+                42u8 => style.with_bold(),
+                95u8 => style.with_italic(),
+                126u8 => style.with_strike(),
+                _ => style,
+            }
+            RichTextElem.Channel { channel_id: channel_id.clone(), style: next }
+        }
+        .Broadcast { range, style } => {
+            let next = match marker {
+                42u8 => style.with_bold(),
+                95u8 => style.with_italic(),
+                126u8 => style.with_strike(),
+                _ => style,
+            }
+            RichTextElem.Broadcast { range: range.clone(), style: next }
+        }
+        .Link { url, text, style } => {
+            let next = match marker {
+                42u8 => style.with_bold(),
+                95u8 => style.with_italic(),
+                126u8 => style.with_strike(),
+                _ => style,
+            }
+            RichTextElem.Link { url: url.clone(), text: text.clone(), style: next }
+        }
+    }
+}
+
+priv fn RichTextElem.to_json(elem: RichTextElem) -> RichTextElemJson {
+    match elem {
+        .Text { text, style } => RichTextElemJson.Text {
+            text: text.clone(),
+            style: style.to_json_opt(),
+        },
+        .User { user_id, style } => RichTextElemJson.User {
+            user_id: user_id.clone(),
+            style: style.to_json_opt(),
+        },
+        .Usergroup { usergroup_id, style } => RichTextElemJson.Usergroup {
+            usergroup_id: usergroup_id.clone(),
+            style: style.to_json_opt(),
+        },
+        .Channel { channel_id, style } => RichTextElemJson.Channel {
+            channel_id: channel_id.clone(),
+            style: style.to_json_opt(),
+        },
+        .Broadcast { range, style } => RichTextElemJson.Broadcast {
+            range: range.clone(),
+            style: style.to_json_opt(),
+        },
+        .Link { url, text, style } => {
+            let link_text: Option<str> = match text {
+                .Some(lbl) => if lbl.is_empty() { .None } else { .Some(lbl.clone()) },
+                .None => .None,
+            }
+            RichTextElemJson.Link {
+                url: url.clone(),
+                text: link_text,
+                style: style.to_json_opt(),
+            }
+        }
+    }
+}
+
+priv fn is_upper_alnum_ascii(s: view str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if !((b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_unicode_word_char(c: std.text.Char) -> bool {
+    std.text.is_alphanumeric(c) || (std.text.mark_kind(c) is .Some(_))
+}
+
+priv fn split_token_label(inner: view str) -> (str, Option<str>) {
+    let pipe_idx: Option<u64> = try {
+        .Some(inner.find("|")?)
+    } catch {
+        NotFound => .None,
+    }
+    match pipe_idx {
+        .Some(idx) => {
+            if inner.is_char_boundary(idx) && inner.is_char_boundary(idx + 1u64) {
+                let body = inner[0u64..idx].clone()
+                let label = inner[idx + 1u64..inner.len()].clone()
+                (body, .Some(label))
+            } else {
+                (inner.to_owned(), .None)
+            }
+        }
+        .None => (inner.to_owned(), .None),
+    }
+}
+
+priv fn has_whitespace_or_pipe_or_gt(s: view str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 || b == 124u8 || b == 62u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Attempts to parse the inner text of a `<...>` Slack angle-bracket token.
+priv fn try_parse_angle_token(inner: view str) -> Option<RichTextElem> {
+    if inner.is_empty() {
+        return .None
+    }
+    let (body, label_opt) = split_token_label(inner)
+    if body.is_empty() {
+        return .None
+    }
+    let b0 = body.byte(0u64)
+    // <@U123|label?> or <@W123|label?>
+    if b0 == 64u8 && body.len() >= 3u64 {
+        let id: view str = body[1u64..body.len()]
+        let id0 = id.byte(0u64)
+        if (id0 == 85u8 || id0 == 87u8) && is_upper_alnum_ascii(id[1u64..id.len()]) {
+            return .Some(RichTextElem.User {
+                user_id: id.to_owned(),
+                style: RichTextStyle {},
+            })
+        }
+        return .None
+    }
+    // <#C123|label?> or <#G123|label?>
+    if b0 == 35u8 && body.len() >= 3u64 {
+        let id: view str = body[1u64..body.len()]
+        let id0 = id.byte(0u64)
+        if (id0 == 67u8 || id0 == 71u8) && is_upper_alnum_ascii(id[1u64..id.len()]) {
+            return .Some(RichTextElem.Channel {
+                channel_id: id.to_owned(),
+                style: RichTextStyle {},
+            })
+        }
+        return .None
+    }
+    // <!subteam^S123|label?> or <!here|channel|everyone>
+    if b0 == 33u8 {
+        if body.starts_with("!subteam^") && body.len() > 9u64 {
+            let gid: view str = body[9u64..body.len()]
+            if is_upper_alnum_ascii(gid) {
+                return .Some(RichTextElem.Usergroup {
+                    usergroup_id: gid.to_owned(),
+                    style: RichTextStyle {},
+                })
+            }
+            return .None
+        }
+        if body == "!here" {
+            return .Some(RichTextElem.Broadcast { range: "here", style: RichTextStyle {} })
+        }
+        if body == "!channel" {
+            return .Some(RichTextElem.Broadcast { range: "channel", style: RichTextStyle {} })
+        }
+        if body == "!everyone" {
+            return .Some(RichTextElem.Broadcast { range: "everyone", style: RichTextStyle {} })
+        }
+        return .None
+    }
+    // <https?://...|label?> or <mailto:...|label?>
+    let valid_scheme = (body.starts_with("https://") && body.len() > 8u64)
+        || (body.starts_with("http://") && body.len() > 7u64)
+        || (body.starts_with("mailto:") && body.len() > 7u64)
+    if valid_scheme && !has_whitespace_or_pipe_or_gt(body) {
+        let link_text: Option<str> = match label_opt {
+            .Some(lbl) => if lbl.is_empty() { .None } else { .Some(lbl) },
+            .None => .None,
+        }
+        return .Some(RichTextElem.Link {
+            url: body,
+            text: link_text,
+            style: RichTextStyle {},
+        })
+    }
+    .None
+}
+
+/// Finds the closing `>` for a `<` at `open_pos` without crossing another `<` or `\n`.
+priv fn find_angle_close(text: str, open_pos: u64) -> Option<u64> {
+    let n = text.len()
+    let i = open_pos + 1u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 62u8 {
+            return .Some(i)
+        }
+        if b == 60u8 || b == 10u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds a valid closing single backtick for an opening backtick at `open_pos`.
+priv fn find_code_close(text: str, open_pos: u64) -> Option<u64> {
+    let n = text.len()
+    if open_pos + 1u64 >= n {
+        return .None
+    }
+    // Inner text cannot start with space.
+    if text.byte(open_pos + 1u64) == 32u8 {
+        return .None
+    }
+    let j = open_pos + 1u64
+    while j < n {
+        let b = text.byte(j)
+        if b == 10u8 {
+            return .None
+        }
+        if b == 96u8 {
+            // Cannot close against a doubled backtick.
+            if j + 1u64 < n && text.byte(j + 1u64) == 96u8 {
+                return .None
+            }
+            // Inner cannot be empty or end with space.
+            if j > open_pos + 1u64 && text.byte(j - 1u64) != 32u8 {
+                return .Some(j)
+            }
+            return .None
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn has_word_char_before(text: str, pos: u64) -> bool {
+    if pos == 0u64 || !text.is_char_boundary(pos) {
+        return false
+    }
+    let prev_start = std.text.char_start_before(text, pos)
+    let dec = std.text.decode_char(text, prev_start)
+    is_unicode_word_char(dec.c)
+}
+
+priv fn has_word_char_after(text: str, pos_after: u64) -> bool {
+    if pos_after >= text.len() || !text.is_char_boundary(pos_after) {
+        return false
+    }
+    let dec = std.text.decode_char(text, pos_after)
+    is_unicode_word_char(dec.c)
+}
+
+/// Finds a valid closing marker (`*`, `_`, or `~`) for an opening marker at `open_pos`.
+priv fn find_style_close(text: str, open_pos: u64, marker: u8) -> Option<u64> {
+    let n = text.len()
+    if open_pos + 1u64 >= n {
+        return .None
+    }
+    // Inner text cannot start with space or be immediately the marker.
+    if text.byte(open_pos + 1u64) == 32u8 {
+        return .None
+    }
+    let j = open_pos + 1u64
+    while j < n {
+        let b = text.byte(j)
+        // Skip over valid angle-bracket tokens so markers inside URLs don't close styles early.
+        if b == 60u8 {
+            if find_angle_close(text, j) is .Some(close_angle) {
+                let inner: view str = text[j + 1u64..close_angle]
+                if try_parse_angle_token(inner) is .Some(_) {
+                    j = close_angle + 1u64
+                    continue
+                }
+            }
+        }
+        if b == marker {
+            if j > open_pos + 1u64 && text.byte(j - 1u64) != 32u8 {
+                if marker == 95u8 {
+                    // `_` requires no word char immediately after closing `_`.
+                    if !has_word_char_after(text, j + 1u64) {
+                        return .Some(j)
+                    }
+                } else {
+                    return .Some(j)
+                }
+            }
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn flush_plain_buf(mut buf: str, mut out: Vec<RichTextElem>) {
+    if !buf.is_empty() {
+        out.push(RichTextElem.Text { text: buf.clone(), style: RichTextStyle {} })
+        buf.clear()
+    }
+}
+
+priv fn push_coalesced(mut out: Vec<RichTextElem>, elem: RichTextElem) {
+    match elem {
+        .Text { text, style } => {
+            if text.is_empty() {
+                return
+            }
+            if !out.is_empty() {
+                let last_idx = out.len() - 1u64
+                if out[last_idx] is .Text { text: prev_text, style: prev_style } {
+                    if prev_style == style {
+                        let combined = "${prev_text}${text}"
+                        out[last_idx] = RichTextElem.Text { text: combined, style }
+                        return
+                    }
+                }
+            }
+            out.push(RichTextElem.Text { text: text.clone(), style })
+        }
+        other => out.push(other.clone()),
+    }
+}
+
+priv fn parse_inline_mrkdwn(text: str) -> Vec<RichTextElem> {
+    let raw_out = Vec.new<RichTextElem>()
+    let plain = ""
+    let n = text.len()
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let b = text.byte(pos)
+
+        // 1. Angle-bracket tokens checked before inline style markers.
+        if b == 60u8 {
+            if find_angle_close(text, pos) is .Some(close_pos) {
+                let inner: view str = text[pos + 1u64..close_pos]
+                if try_parse_angle_token(inner) is .Some(tok_elem) {
+                    flush_plain_buf(mut plain, mut raw_out)
+                    raw_out.push(tok_elem)
+                    pos = close_pos + 1u64
+                    continue
+                }
+            }
+            plain.push("<")
+            pos += 1u64
+            continue
+        }
+
+        // 2. Backtick code spans (`code`). Runs of >=2 backticks stay literal.
+        if b == 96u8 {
+            let run_end = pos + 1u64
+            while run_end < n && text.byte(run_end) == 96u8 {
+                run_end += 1u64
+            }
+            let run_len = run_end - pos
+            if run_len >= 2u64 {
+                plain.push(text[pos..run_end])
+                pos = run_end
+                continue
+            }
+            if find_code_close(text, pos) is .Some(close_pos) {
+                flush_plain_buf(mut plain, mut raw_out)
+                let code_text = text[pos + 1u64..close_pos].clone()
+                raw_out.push(RichTextElem.Text {
+                    text: code_text,
+                    style: RichTextStyle { code: true },
+                })
+                pos = close_pos + 1u64
+                continue
+            }
+            plain.push("`")
+            pos += 1u64
+            continue
+        }
+
+        // 3. Inline style markers: *bold*, _italic_, ~strike~
+        if b == 42u8 || b == 95u8 || b == 126u8 {
+            let boundary_ok = if b == 95u8 {
+                !has_word_char_before(text, pos)
+            } else {
+                true
+            }
+            if boundary_ok {
+                if find_style_close(text, pos, b) is .Some(close_pos) {
+                    flush_plain_buf(mut plain, mut raw_out)
+                    let inner = text[pos + 1u64..close_pos].clone()
+                    let children = parse_inline_mrkdwn(inner)
+                    for i in 0u64..children.len() {
+                        raw_out.push(apply_style_flag(children[i].clone(), b))
+                    }
+                    pos = close_pos + 1u64
+                    continue
+                }
+            }
+            plain.push(text[pos..pos + 1u64])
+            pos += 1u64
+            continue
+        }
+
+        // 4. Regular UTF-8 character.
+        let dec = std.text.decode_char(text, pos)
+        plain.push(text[pos..pos + dec.len])
+        pos += dec.len
+    }
+
+    flush_plain_buf(mut plain, mut raw_out)
+
+    let coalesced = Vec.new<RichTextElem>()
+    for i in 0u64..raw_out.len() {
+        push_coalesced(mut coalesced, raw_out[i].clone())
+    }
+    coalesced
+}
+
+/// Converts Slack mrkdwn text into a JSON string containing a single `rich_text`
+/// Block Kit array: `[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[...]}]}]`.
+pub fn mrkdwn_to_rich_text_blocks(text: str) -> str {
+    let elems = parse_inline_mrkdwn(text)
+    let json_elems = Vec.new<RichTextElemJson>()
+    if elems.is_empty() {
+        json_elems.push(RichTextElem.Text { text: "", style: RichTextStyle {} }.to_json())
+    } else {
+        for i in 0u64..elems.len() {
+            json_elems.push(elems[i].to_json())
+        }
+    }
+
+    let blocks: Vec<RichTextBlockJson> = [
+        RichTextBlockJson {
+            kind: "rich_text",
+            elements: [
+                RichTextSectionJson {
+                    kind: "rich_text_section",
+                    elements: json_elems,
+                },
+            ],
+        },
+    ]
+    std.json.encode<Vec<RichTextBlockJson>>(blocks)
+}
+
+// ============================================================================
+// 2. `rich_text` Block Kit -> Readable Text + Table/Attachment Extras
+// ============================================================================
+
+priv fn json_str_field(obj: view std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn json_bool_field(obj: view std.json.Value, key: str) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn render_styled_text_leaf(raw: str, style_opt: Option<view std.json.Value>, plain_mode: bool) -> str {
+    if plain_mode || raw.is_empty() {
+        return raw.clone()
+    }
+    let .Some(style) = style_opt else {
+        return raw.clone()
+    }
+    if json_bool_field(style, "code") {
+        return "`${raw}`"
+    }
+    let out = raw.clone()
+    if json_bool_field(style, "bold") {
+        out = "*${out}*"
+    }
+    if json_bool_field(style, "italic") {
+        out = "_${out}_"
+    }
+    if json_bool_field(style, "strike") {
+        out = "~${out}~"
+    }
+    out
+}
+
+priv fn render_rich_text_leaf(el: view std.json.Value, plain_mode: bool) -> str {
+    let kind = json_str_field(el, "type")
+    match kind {
+        "text" => {
+            let raw = json_str_field(el, "text")
+            render_styled_text_leaf(raw, el.get_view("style"), plain_mode)
+        }
+        "emoji" => {
+            let name = json_str_field(el, "name")
+            if name.is_empty() { "" } else { ":${name}:" }
+        }
+        "link" => {
+            let url = json_str_field(el, "url")
+            let text = json_str_field(el, "text")
+            if plain_mode {
+                if !text.is_empty() { text } else { url }
+            } else {
+                if !url.is_empty() {
+                    if !text.is_empty() && text != url {
+                        "<${url}|${text}>"
+                    } else {
+                        "<${url}>"
+                    }
+                } else {
+                    text
+                }
+            }
+        }
+        "channel" => {
+            let cid = json_str_field(el, "channel_id")
+            if cid.is_empty() { "" } else { "<#${cid}>" }
+        }
+        "user" => {
+            let uid = json_str_field(el, "user_id")
+            if uid.is_empty() { "" } else { "<@${uid}>" }
+        }
+        "usergroup" => {
+            let gid = json_str_field(el, "usergroup_id")
+            if gid.is_empty() { "" } else { "<!subteam^${gid}>" }
+        }
+        "broadcast" => {
+            let range = json_str_field(el, "range")
+            if range.is_empty() { "" } else { "<!${range}>" }
+        }
+        "date" => json_str_field(el, "fallback"),
+        _ => json_str_field(el, "text"),
+    }
+}
+
+priv fn render_leaf_list(elems: view std.json.Value, plain_mode: bool) -> str {
+    let out = ""
+    let n = elems.len()
+    for i in 0u64..n {
+        if elems.at_view(i) is .Some(el) {
+            out.push(render_rich_text_leaf(el, plain_mode))
+        }
+    }
+    out
+}
+
+priv fn prefix_every_line(text: str, prefix: str) -> str {
+    let lines = Vec.new<str>()
+    let n = text.len()
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        if text.byte(i) == 10u8 {
+            lines.push("${prefix}${text[start..i]}")
+            start = i + 1u64
+        }
+    }
+    lines.push("${prefix}${text[start..n]}")
+    std.text.join(lines, "\n")
+}
+
+priv fn render_rich_text_subblock(sub: view std.json.Value, plain_mode: bool) -> (str, bool) {
+    let kind = json_str_field(sub, "type")
+    match kind {
+        "rich_text_section" => {
+            let rendered = match sub.get_view("elements") {
+                .Some(elems) => render_leaf_list(elems, plain_mode),
+                .None => "",
+            }
+            (rendered, false)
+        }
+        "rich_text_preformatted" => {
+            let inner = match sub.get_view("elements") {
+                .Some(elems) => render_leaf_list(elems, true),
+                .None => "",
+            }
+            if plain_mode {
+                (inner, true)
+            } else {
+                let body = if inner.ends_with("\n") {
+                    inner[0u64..inner.len() - 1u64].clone()
+                } else {
+                    inner
+                }
+                ("```\n${body}\n```", true)
+            }
+        }
+        "rich_text_list" => {
+            let style = json_str_field(sub, "style")
+            let is_ordered = style == "ordered"
+            let offset: u64 = match sub.get_view("offset") {
+                .Some(v) => v.as_u64() ?? 0u64,
+                .None => 0u64,
+            }
+            let rendered_items = Vec.new<str>()
+            if sub.get_view("elements") is .Some(items) {
+                let n = items.len()
+                let item_idx: u64 = 0u64
+                for i in 0u64..n {
+                    if items.at_view(i) is .Some(item) {
+                        let (item_text, _) = render_rich_text_subblock(item, plain_mode)
+                        if !item_text.is_empty() {
+                            if plain_mode {
+                                rendered_items.push(item_text)
+                            } else if is_ordered {
+                                let num = offset + item_idx + 1u64
+                                rendered_items.push("${num}. ${item_text}")
+                            } else {
+                                rendered_items.push("• ${item_text}")
+                            }
+                            item_idx += 1u64
+                        }
+                    }
+                }
+            }
+            (std.text.join(rendered_items, "\n"), true)
+        }
+        "rich_text_quote" => {
+            let inner = match sub.get_view("elements") {
+                .Some(elems) => render_leaf_list(elems, plain_mode),
+                .None => "",
+            }
+            if inner.is_empty() || plain_mode {
+                (inner, true)
+            } else {
+                (prefix_every_line(inner, "> "), true)
+            }
+        }
+        _ => {
+            match sub.get_view("elements") {
+                .Some(elems) => (render_leaf_list(elems, plain_mode), false),
+                .None => (json_str_field(sub, "text"), false),
+            }
+        }
+    }
+}
+
+priv fn render_single_rich_text_block(block: view std.json.Value, plain_mode: bool) -> str {
+    let .Some(elems) = block.get_view("elements") else {
+        return ""
+    }
+    let out = ""
+    let prev_standalone = false
+    let n = elems.len()
+    for i in 0u64..n {
+        if elems.at_view(i) is .Some(sub) {
+            let (piece, is_standalone) = render_rich_text_subblock(sub, plain_mode)
+            if piece.is_empty() {
+                continue
+            }
+            if !out.is_empty()
+                && (is_standalone || prev_standalone)
+                && !out.ends_with("\n")
+                && !piece.starts_with("\n")
+            {
+                out.push("\n")
+            }
+            out.push(piece)
+            prev_standalone = is_standalone
+        }
+    }
+    out
+}
+
+/// Renders an array of Slack Block Kit blocks (extracting `rich_text` blocks)
+/// into readable text. When `plain_mode` is true, strips inline formatting and
+/// list/quote/code wrappers; when false, emits readable mrkdwn.
+pub fn render_rich_text_blocks(blocks: std.json.Value, plain_mode: bool) -> str {
+    if !blocks.is_array() {
+        return ""
+    }
+    let parts = Vec.new<str>()
+    let n = blocks.len()
+    for i in 0u64..n {
+        if blocks.at_view(i) is .Some(blk) {
+            if json_str_field(blk, "type") == "rich_text" {
+                let text = render_single_rich_text_block(blk, plain_mode)
+                if !text.is_empty() {
+                    parts.push(text)
+                }
+            }
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn collapse_newlines_to_spaces(raw: str) -> str {
+    let out = ""
+    let n = raw.len()
+    let pos: u64 = 0u64
+    let prev_was_space = false
+    while pos < n {
+        let b = raw.byte(pos)
+        if b == 13u8 || b == 10u8 {
+            if !prev_was_space && !out.is_empty() {
+                out.push(" ")
+                prev_was_space = true
+            }
+            pos += 1u64
+        } else {
+            let dec = std.text.decode_char(raw, pos)
+            out.push(raw[pos..pos + dec.len])
+            prev_was_space = b == 32u8
+            pos += dec.len
+        }
+    }
+    out.trim()
+}
+
+priv fn render_table_block(block: view std.json.Value) -> str {
+    let .Some(rows_val) = block.get_view("rows") else {
+        return ""
+    }
+    if !rows_val.is_array() {
+        return ""
+    }
+    let grid: Vec<Vec<str>> = []
+    let col_widths: Vec<u64> = []
+    let num_rows = rows_val.len()
+    for r in 0u64..num_rows {
+        if rows_val.at_view(r) is .Some(row_val) && row_val.is_array() {
+            let row_cells = Vec.new<str>()
+            let num_cols = row_val.len()
+            for c in 0u64..num_cols {
+                let cell_text = match row_val.at_view(c) {
+                    .Some(cell) => {
+                        let cell_type = json_str_field(cell, "type")
+                        let raw_cell = if cell_type == "rich_text" {
+                            render_single_rich_text_block(cell, true)
+                        } else {
+                            json_str_field(cell, "text")
+                        }
+                        collapse_newlines_to_spaces(raw_cell)
+                    }
+                    .None => "",
+                }
+                let w = std.text.char_count(cell_text)
+                if c >= col_widths.len() {
+                    col_widths.push(w)
+                } else if w > col_widths[c] {
+                    col_widths[c] = w
+                }
+                row_cells.push(cell_text)
+            }
+            if !row_cells.is_empty() {
+                grid.push(row_cells)
+            }
+        }
+    }
+    let lines = Vec.new<str>()
+    for r in 0u64..grid.len() {
+        let row = grid[r]
+        let rendered_row = ""
+        for c in 0u64..row.len() {
+            if c > 0u64 {
+                rendered_row.push(" | ")
+            }
+            let cell = row[c]
+            rendered_row.push(cell)
+            // Pad all columns except the last so columns align cleanly without trailing spaces.
+            if c + 1u64 < row.len() && c < col_widths.len() {
+                let cw = std.text.char_count(cell)
+                let target_w = col_widths[c]
+                if target_w > cw {
+                    for _ in 0u64..(target_w - cw) {
+                        rendered_row.push(" ")
+                    }
+                }
+            }
+        }
+        lines.push(rendered_row)
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn collect_tables_from_blocks(blocks: view std.json.Value, mut out: Vec<str>) {
+    if !blocks.is_array() {
+        return
+    }
+    for i in 0u64..blocks.len() {
+        if blocks.at_view(i) is .Some(blk) {
+            if json_str_field(blk, "type") == "table" {
+                let rendered = render_table_block(blk)
+                if !rendered.is_empty() {
+                    out.push(rendered)
+                }
+            }
+        }
+    }
+}
+
+priv fn render_legacy_attachment(att: view std.json.Value, msg_text: str) -> str {
+    let lines = Vec.new<str>()
+    let pretext = json_str_field(att, "pretext")
+    if !pretext.is_empty() {
+        lines.push(prefix_every_line(pretext, "| "))
+    }
+    let title = json_str_field(att, "title")
+    let title_link = json_str_field(att, "title_link")
+    if !title.is_empty() {
+        if !title_link.is_empty() {
+            lines.push("| ${title} (${title_link})")
+        } else {
+            lines.push("| ${title}")
+        }
+    }
+    let text = json_str_field(att, "text")
+    if !text.is_empty() {
+        lines.push(prefix_every_line(text, "| "))
+    }
+    let has_nested_blocks = match att.get_view("blocks") {
+        .Some(b) => b.is_array() && b.len() > 0u64,
+        .None => false,
+    }
+    if title.is_empty() && text.is_empty() && !has_nested_blocks {
+        let fallback = json_str_field(att, "fallback")
+        if !fallback.is_empty() && fallback != msg_text {
+            lines.push(prefix_every_line(fallback, "| "))
+        }
+    }
+    if att.get_view("fields") is .Some(fields) && fields.is_array() {
+        for i in 0u64..fields.len() {
+            if fields.at_view(i) is .Some(f) {
+                let ft = json_str_field(f, "title")
+                let fv = json_str_field(f, "value")
+                if !ft.is_empty() && !fv.is_empty() {
+                    lines.push("| ${ft}: ${fv}")
+                } else if !ft.is_empty() {
+                    lines.push("| ${ft}")
+                } else if !fv.is_empty() {
+                    lines.push("| ${fv}")
+                }
+            }
+        }
+    }
+    let footer = json_str_field(att, "footer")
+    if !footer.is_empty() {
+        lines.push("| ${footer}")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Renders `table` blocks (from `msg.blocks` and `msg.attachments[].blocks`)
+/// and legacy `msg.attachments` (`| title / text / fields / footer`).
+pub fn render_message_extras(msg: std.json.Value) -> str {
+    let sections = Vec.new<str>()
+    let msg_text = json_str_field(msg, "text")
+
+    if msg.get_view("blocks") is .Some(blks) {
+        collect_tables_from_blocks(blks, mut sections)
+    }
+
+    if msg.get_view("attachments") is .Some(atts) && atts.is_array() {
+        for i in 0u64..atts.len() {
+            if atts.at_view(i) is .Some(att) {
+                let rendered_att = render_legacy_attachment(att, msg_text)
+                if !rendered_att.is_empty() {
+                    sections.push(rendered_att)
+                }
+                if att.get_view("blocks") is .Some(att_blks) {
+                    collect_tables_from_blocks(att_blks, mut sections)
+                }
+            }
+        }
+    }
+
+    std.text.join(sections, "\n")
+}
+
+// ============================================================================
+// 3. Inline Mention Resolution & Compact Message Rendering
+// ============================================================================
+
+priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts unique `U...`/`W...` user IDs referenced via `<@U...>` tokens in `text`.
+pub fn extract_mentioned_user_ids(text: str) -> Vec<str> {
+    let ids = Vec.new<str>()
+    let n = text.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        if text.byte(pos) == 60u8 {
+            if find_angle_close(text, pos) is .Some(close_pos) {
+                let inner: view str = text[pos + 1u64..close_pos]
+                let (body, _) = split_token_label(inner)
+                if body.len() >= 3u64 && body.byte(0u64) == 64u8 {
+                    let id: view str = body[1u64..body.len()]
+                    let id0 = id.byte(0u64)
+                    if (id0 == 85u8 || id0 == 87u8) && is_upper_alnum_ascii(id[1u64..id.len()]) {
+                        let owned = id.to_owned()
+                        if !vec_contains_str(ids, owned) {
+                            ids.push(owned)
+                        }
+                        pos = close_pos + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        pos += 1u64
+    }
+    ids
+}
+
+priv fn format_at_label(label: str) -> str {
+    if label.starts_with("@") {
+        label
+    } else {
+        "@${label}"
+    }
+}
+
+priv fn format_hash_label(label: str) -> str {
+    if label.starts_with("#") {
+        label
+    } else {
+        "#${label}"
+    }
+}
+
+priv fn try_resolve_angle_token(
+    inner: view str,
+    users: Map<str, str>,
+    channels: Map<str, str>,
+) -> Option<str> {
+    if inner.is_empty() {
+        return .None
+    }
+    let (body, label_opt) = split_token_label(inner)
+    if body.is_empty() {
+        return .None
+    }
+    let b0 = body.byte(0u64)
+
+    // <@U123> / <@U123|lbl>
+    if b0 == 64u8 && body.len() >= 3u64 {
+        let id: view str = body[1u64..body.len()]
+        let id0 = id.byte(0u64)
+        if (id0 == 85u8 || id0 == 87u8) && is_upper_alnum_ascii(id[1u64..id.len()]) {
+            let id_owned = id.to_owned()
+            if users.get_view(id_owned) is .Some(resolved) && !resolved.is_empty() {
+                return .Some(format_at_label(resolved.to_owned()))
+            }
+            if label_opt is .Some(lbl) && !lbl.is_empty() {
+                return .Some(format_at_label(lbl))
+            }
+            return .Some("@${id_owned}")
+        }
+        return .None
+    }
+
+    // <#C123|chan> / <#C123>
+    if b0 == 35u8 && body.len() >= 3u64 {
+        let id: view str = body[1u64..body.len()]
+        let id0 = id.byte(0u64)
+        if (id0 == 67u8 || id0 == 71u8 || id0 == 68u8) && is_upper_alnum_ascii(id[1u64..id.len()]) {
+            let id_owned = id.to_owned()
+            if channels.get_view(id_owned) is .Some(resolved) && !resolved.is_empty() {
+                return .Some(format_hash_label(resolved.to_owned()))
+            }
+            if label_opt is .Some(lbl) && !lbl.is_empty() {
+                return .Some(format_hash_label(lbl))
+            }
+            return .Some("#${id_owned}")
+        }
+        return .None
+    }
+
+    // <!here>, <!channel>, <!everyone>, <!subteam^S123|@eng>
+    if b0 == 33u8 {
+        if body == "!here" {
+            return .Some("@here")
+        }
+        if body == "!channel" {
+            return .Some("@channel")
+        }
+        if body == "!everyone" {
+            return .Some("@everyone")
+        }
+        if body.starts_with("!subteam^") && body.len() > 9u64 {
+            let gid: view str = body[9u64..body.len()]
+            if is_upper_alnum_ascii(gid) {
+                if label_opt is .Some(lbl) && !lbl.is_empty() {
+                    return .Some(format_at_label(lbl))
+                }
+                return .Some("@${gid}")
+            }
+        }
+        return .None
+    }
+
+    // <https://url|label> / <https://url> / <mailto:...|label>
+    let valid_scheme = (body.starts_with("https://") && body.len() > 8u64)
+        || (body.starts_with("http://") && body.len() > 7u64)
+        || (body.starts_with("mailto:") && body.len() > 7u64)
+    if valid_scheme && !has_whitespace_or_pipe_or_gt(body) {
+        if label_opt is .Some(lbl) && !lbl.is_empty() && lbl != body {
+            return .Some("${lbl} (${body})")
+        }
+        return .Some(body)
+    }
+
+    .None
+}
+
+/// Resolves inline Slack tokens (`<@U...>`, `<#C...>`, `<!here|channel|everyone>`,
+/// `<!subteam^S...|label>`, `<url|label>`, `<url>`) into readable text.
+pub fn resolve_mentions_in_text(
+    text: str,
+    users: Map<str, str>,
+    channels: Map<str, str>,
+) -> str {
+    let out = ""
+    let n = text.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        if text.byte(pos) == 60u8 {
+            if find_angle_close(text, pos) is .Some(close_pos) {
+                let inner: view str = text[pos + 1u64..close_pos]
+                if try_resolve_angle_token(inner, users, channels) is .Some(replacement) {
+                    out.push(replacement)
+                    pos = close_pos + 1u64
+                    continue
+                }
+            }
+            out.push("<")
+            pos += 1u64
+            continue
+        }
+        let dec = std.text.decode_char(text, pos)
+        out.push(text[pos..pos + dec.len])
+        pos += dec.len
+    }
+    out
+}
+
+/// Formats a Slack message body: prefers `render_rich_text_blocks(msg.blocks, false)`
+/// when non-empty else `msg.text`, resolves inline mentions, and appends any
+/// rendered table/attachment extras.
+pub fn format_message_body(
+    msg: std.json.Value,
+    users: Map<str, str>,
+    channels: Map<str, str>,
+) -> str {
+    let from_blocks = match msg.get_view("blocks") {
+        .Some(blks) => render_rich_text_blocks(blks.to_owned(), false),
+        .None => "",
+    }
+    let raw_body = if !from_blocks.is_empty() {
+        from_blocks
+    } else {
+        json_str_field(msg, "text")
+    }
+    let body = resolve_mentions_in_text(raw_body, users, channels)
+    let extras_raw = render_message_extras(msg)
+    if extras_raw.is_empty() {
+        return body
+    }
+    let extras = resolve_mentions_in_text(extras_raw, users, channels)
+    if body.is_empty() {
+        return extras
+    }
+    "${body}\n${extras}"
+}
