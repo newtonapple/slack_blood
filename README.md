@@ -1,4 +1,4 @@
-# slack-blood
+# slack 🩸
 
 A native [Blood](https://blood-lang.org) CLI and 30-tool MCP stdio server for Slack, ported from [`shaharia-lab/slackcli`](https://github.com/shaharia-lab/slackcli).
 
