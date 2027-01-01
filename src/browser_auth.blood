@@ -806,6 +806,29 @@ priv fn capture_on_session(
     }
 }
 
+/// Captures Slack browser session credentials on an already-open `CdpSession`,
+/// allowing callers (such as `auth login-auto`) to perform stale-session retries
+/// and send `request_browser_close(session)` before tearing down the socket.
+pub fn capture_slack_tokens_in_session(
+    session: CdpSession,
+    start_url: str,
+    timeout_ms: u64,
+    rejected_xoxc: [str],
+    poll_interval_ms: u64 = 500u64,
+    settle_budget_ms: u64 = 3_000u64,
+) -> CapturedBrowserAuth
+    needs { CdpSocket, std.sys.Clock }
+    fails { BrowserError } {
+    capture_on_session(
+        session,
+        start_url,
+        timeout_ms,
+        rejected_xoxc,
+        poll_interval_ms,
+        settle_budget_ms,
+    )?
+}
+
 /// Captures Slack browser session credentials (`xoxc`, `xoxd`, optional `dbd`, `user_agent`)
 /// over the ambient `CdpSocket` using only the 7 approved CDP methods + `Network.requestWillBeSent`.
 pub fn capture_slack_tokens_over_cdp(

@@ -1,0 +1,2755 @@
+namespace slack_blood
+
+pub const CLI_NAME: str = "slack-blood"
+pub const CLI_VERSION: str = "0.1.0"
+
+priv const NS_PER_MS_CLI: u64 = 1_000_000u64
+
+// ============================================================================
+// 1. CLI Parser Tree (@derive(cli.Command))
+// ============================================================================
+
+@derive(cli.Command)
+@cli.Command(
+    name: "slack-blood",
+    version: "0.1.0",
+    about: "Slack CLI for agents and humans supporting standard tokens and browser session auth.",
+    after_help: "Examples:\n  slack-blood auth login --token xoxb-... --workspace-name Acme\n  slack-blood auth login-auto --workspace-url https://acme.slack.com\n  slack-blood auth whoami --json\n  slack-blood conversations list --json\n  slack-blood conversations history C01234567 --limit 20 --json\n  slack-blood messages send C01234567 -m \"Hello from slack-blood\" --json\n  slack-blood search messages \"deploy\" --in engineering --json",
+)
+pub enum Cli {
+    /// Authenticate and manage stored Slack workspace profiles.
+    Auth(AuthCommand),
+    /// List channels/DMs and read conversation history or threads.
+    Conversations(ConversationsCommand),
+    /// Fetch, send, reply, edit, delete, and react to Slack messages.
+    Messages(MessagesCommand),
+    /// Search Slack messages across channels and users.
+    Search(SearchCommand),
+}
+
+@derive(cli.Command)
+@cli.Command(
+    about: "Manage Slack authentication and stored workspace profiles.",
+    after_help: "Examples:\n  slack-blood auth login --token xoxb-... --workspace-name Acme --json\n  slack-blood auth login-auto --timeout 180 --json\n  slack-blood auth whoami --json\n  slack-blood auth list --check --json\n  slack-blood auth use Acme\n  slack-blood auth logout",
+)
+pub enum AuthCommand {
+    /// Authenticate using a standard Slack bot (xoxb-) or user (xoxp-) token.
+    Login(AuthLoginArgs),
+    /// Capture browser session credentials automatically via Chromium DevTools (CDP).
+    LoginAuto(AuthLoginAutoArgs),
+    /// Verify and display the active Slack workspace identity.
+    Whoami(AuthWhoamiArgs),
+    /// List all stored workspace profiles and optionally check each with auth.test.
+    List(AuthListArgs),
+    /// Set the default stored workspace profile (alias: set-default).
+    @cli.Command(alias: "set-default")
+    Use(AuthUseArgs),
+    /// Remove all stored workspace profiles, credentials, and owned browser session.
+    Logout(AuthLogoutArgs),
+}
+
+@derive(cli.Command)
+pub struct AuthLoginArgs {
+    /// Slack bot (xoxb-...) or user (xoxp-...) token.
+    pub token: str,
+    /// Display name for the workspace (defaults to Slack team name from auth.test).
+    pub workspace_name: Option<str> = .None,
+    /// Explicit profile name to store under.
+    pub profile: Option<str> = .None,
+    /// Secret storage backend: 'file' or 'keychain' (macOS only).
+    @cli.Command(default: "file")
+    pub secret_backend: str,
+    /// Output machine-readable JSON to stdout (and structured JSON errors to stderr).
+    pub json: bool = false,
+}
+
+@derive(cli.Command)
+pub struct AuthLoginAutoArgs {
+    /// Specific Slack workspace URL to open (https://<workspace>.slack.com).
+    pub workspace_url: Option<str> = .None,
+    /// Run Chromium headlessly using the existing owned browser profile.
+    pub headless: bool = false,
+    /// Maximum seconds to wait for Slack sign-in capture.
+    @cli.Command(default: "300")
+    pub timeout: u64,
+    /// Secret storage backend: 'file' or 'keychain' (macOS only).
+    @cli.Command(default: "file")
+    pub secret_backend: str,
+    /// Output machine-readable JSON to stdout (and structured JSON errors to stderr).
+    pub json: bool = false,
+}
+
+@derive(cli.Command)
+pub struct AuthWhoamiArgs {
+    /// Override active workspace by profile key, workspace ID, or workspace name.
+    pub workspace: Option<str> = .None,
+    /// Output machine-readable JSON to stdout (and structured JSON errors to stderr).
+    pub json: bool = false,
+}
+
+@derive(Copy, cli.Command)
+pub struct AuthListArgs {
+    /// Verify each stored workspace profile with an auth.test call.
+    pub check: bool = false,
+    /// Output machine-readable JSON to stdout (and structured JSON errors to stderr).
+    pub json: bool = false,
+}
+
+@derive(cli.Command)
+pub struct AuthUseArgs {
+    /// Profile key, workspace ID, or workspace name to make default.
+    @cli.Command(positional: true)
+    pub workspace: str,
+    /// Output machine-readable JSON to stdout (and structured JSON errors to stderr).
+    pub json: bool = false,
+}
+
+@derive(Copy, cli.Command)
+pub struct AuthLogoutArgs {
+    /// Keep the dedicated slack-blood Chromium profile directory on disk.
+    pub keep_browser_session: bool = false,
+    /// Output machine-readable JSON to stdout (and structured JSON errors to stderr).
+    pub json: bool = false,
+}
+
+@derive(cli.Command)
+@cli.Command(
+    about: "List and read Slack channels, DMs, and threads.",
+    after_help: "Examples:\n  slack-blood conversations list --exclude-archived --json\n  slack-blood conversations history C01234567 --limit 50 --exclude-replies --json\n  slack-blood conversations thread C01234567 1712345678.123456 --json",
+)
+pub enum ConversationsCommand {
+    /// List channels, private groups, group DMs, and direct messages.
+    List(ConversationsListArgs),
+    /// Read chronological message history from a channel or DM.
+    History(ConversationsHistoryArgs),
+    /// Read all replies in a Slack thread (accepts dotted or p-form timestamps).
+    Thread(ConversationsThreadArgs),
+}
+
+@derive(cli.Command)
+pub struct ConversationsListArgs {
+    /// Comma-separated conversation types (public_channel,private_channel,mpim,im).
+    @cli.Command(default: "public_channel,private_channel,mpim,im")
+    pub types: str,
+    /// Maximum number of conversations to return per page.
+    @cli.Command(default: "100")
+    pub limit: u64,
+    /// Exclude archived conversations.
+    pub exclude_archived: bool = false,
+    /// Pagination cursor from a previous conversations list call.
+    pub cursor: Option<str> = .None,
+    /// Override active workspace by profile key, workspace ID, or workspace name.
+    pub workspace: Option<str> = .None,
+    /// Output machine-readable JSON to stdout (and structured JSON errors to stderr).
+    pub json: bool = false,
+}
+
+@derive(cli.Command)
+pub struct ConversationsHistoryArgs {
+    /// Channel or DM ID (e.g. C01234567, D01234567).
+    @cli.Command(positional: true)
+    pub channel: str,
+    /// Maximum number of messages to fetch from Slack.
+    @cli.Command(default: "100")
+    pub limit: u64,
+    /// Exclusive lower timestamp bound (dotted ts, p-form, or epoch seconds).
+    pub oldest: Option<str> = .None,
+    /// Upper timestamp bound (dotted ts, p-form, or epoch seconds).
+    pub latest: Option<str> = .None,
+    /// Exclude threaded reply messages, keeping top-level messages and thread parents.
+    pub exclude_replies: bool = false,
+    /// Exclude messages authored by the authenticated user or bot.
+    pub exclude_self: bool = false,
+    /// Override active workspace by profile key, workspace ID, or workspace name.
+    pub workspace: Option<str> = .None,
+    /// Output machine-readable JSON to stdout (and structured JSON errors to stderr).
+    pub json: bool = false,
+}
+
+@derive(cli.Command)
+pub struct ConversationsThreadArgs {
+    /// Channel or DM ID (e.g. C01234567).
+    @cli.Command(positional: true)
+    pub channel: str,
+    /// Thread parent (or reply) timestamp (dotted ts, p-form, or 16-digit bare ts).
+    @cli.Command(positional: true)
+    pub thread_ts: str,
+    /// Maximum number of messages to fetch from Slack.
+    @cli.Command(default: "100")
+    pub limit: u64,
+    /// Exclusive lower timestamp bound (dotted ts, p-form, or epoch seconds).
+    pub oldest: Option<str> = .None,
+    /// Upper timestamp bound (dotted ts, p-form, or epoch seconds).
+    pub latest: Option<str> = .None,
+    /// Exclude messages authored by the authenticated user or bot.
+    pub exclude_self: bool = false,
+    /// Override active workspace by profile key, workspace ID, or workspace name.
+    pub workspace: Option<str> = .None,
+    /// Output machine-readable JSON to stdout (and structured JSON errors to stderr).
+    pub json: bool = false,
+}
+
+@derive(cli.Command)
+@cli.Command(
+    about: "Fetch, send, reply, edit, delete, and react to Slack messages.",
+    after_help: "Examples:\n  slack-blood messages get C01234567 1712345678.123456 --json\n  slack-blood messages send C01234567 -m \"Deploy complete\" --json\n  slack-blood messages reply C01234567 1712345678.123456 -m \"Looks good\" --broadcast --json\n  slack-blood messages edit C01234567 1712345678.123456 -m \"Updated text\" --json\n  slack-blood messages delete C01234567 1712345678.123456 --yes --json\n  slack-blood messages react C01234567 1712345678.123456 --emoji thumbsup --json",
+)
+pub enum MessagesCommand {
+    /// Fetch a single message by channel ID and timestamp.
+    Get(MessagesGetArgs),
+    /// Send a new message to a channel or DM.
+    Send(MessagesSendArgs),
+    /// Reply in an existing Slack thread (optionally broadcasting to the channel).
+    Reply(MessagesReplyArgs),
+    /// Edit an existing Slack message (preserves mrkdwn links with parse=none).
+    Edit(MessagesEditArgs),
+    /// Delete a Slack message (requires --yes confirmation).
+    Delete(MessagesDeleteArgs),
+    /// Add an emoji reaction to a Slack message.
+    React(MessagesReactArgs),
+}
+
+@derive(cli.Command)
+pub struct MessagesGetArgs {
+    /// Channel or DM ID (e.g. C01234567).
+    @cli.Command(positional: true)
+    pub channel: str,
+    /// Message timestamp (dotted ts, p-form, or 16-digit bare ts).
+    @cli.Command(positional: true)
+    pub ts: str,
+    /// Override active workspace by profile key, workspace ID, or workspace name.
+    pub workspace: Option<str> = .None,
+    /// Output machine-readable JSON to stdout (and structured JSON errors to stderr).
+    pub json: bool = false,
+}
+
+@derive(cli.Command)
+pub struct MessagesSendArgs {
+    /// Channel or DM ID (e.g. C01234567).
+    @cli.Command(positional: true)
+    pub channel: str,
+    /// Message text to send.
+    @cli.Command(short: "m")
+    pub message: str,
+    /// Override active workspace by profile key, workspace ID, or workspace name.
+    pub workspace: Option<str> = .None,
+    /// Output machine-readable JSON to stdout (and structured JSON errors to stderr).
+    pub json: bool = false,
+}
+
+@derive(cli.Command)
+pub struct MessagesReplyArgs {
+    /// Channel or DM ID (e.g. C01234567).
+    @cli.Command(positional: true)
+    pub channel: str,
+    /// Thread parent timestamp (dotted ts, p-form, or 16-digit bare ts).
+    @cli.Command(positional: true)
+    pub thread_ts: str,
+    /// Reply message text to send.
+    @cli.Command(short: "m")
+    pub message: str,
+    /// Also broadcast this thread reply to the parent channel.
+    pub broadcast: bool = false,
+    /// Override active workspace by profile key, workspace ID, or workspace name.
+    pub workspace: Option<str> = .None,
+    /// Output machine-readable JSON to stdout (and structured JSON errors to stderr).
+    pub json: bool = false,
+}
+
+@derive(cli.Command)
+pub struct MessagesEditArgs {
+    /// Channel or DM ID (e.g. C01234567).
+    @cli.Command(positional: true)
+    pub channel: str,
+    /// Message timestamp to edit (dotted ts, p-form, or 16-digit bare ts).
+    @cli.Command(positional: true)
+    pub ts: str,
+    /// Replacement message text.
+    @cli.Command(short: "m")
+    pub message: str,
+    /// Override active workspace by profile key, workspace ID, or workspace name.
+    pub workspace: Option<str> = .None,
+    /// Output machine-readable JSON to stdout (and structured JSON errors to stderr).
+    pub json: bool = false,
+}
+
+@derive(cli.Command)
+pub struct MessagesDeleteArgs {
+    /// Channel or DM ID (e.g. C01234567).
+    @cli.Command(positional: true)
+    pub channel: str,
+    /// Message timestamp to delete (dotted ts, p-form, or 16-digit bare ts).
+    @cli.Command(positional: true)
+    pub ts: str,
+    /// Confirm destructive message deletion.
+    pub yes: bool = false,
+    /// Override active workspace by profile key, workspace ID, or workspace name.
+    pub workspace: Option<str> = .None,
+    /// Output machine-readable JSON to stdout (and structured JSON errors to stderr).
+    pub json: bool = false,
+}
+
+@derive(cli.Command)
+pub struct MessagesReactArgs {
+    /// Channel or DM ID (e.g. C01234567).
+    @cli.Command(positional: true)
+    pub channel: str,
+    /// Message timestamp to react to (dotted ts, p-form, or 16-digit bare ts).
+    @cli.Command(positional: true)
+    pub ts: str,
+    /// Emoji short name (optional surrounding :colons: are stripped).
+    pub emoji: str,
+    /// Override active workspace by profile key, workspace ID, or workspace name.
+    pub workspace: Option<str> = .None,
+    /// Output machine-readable JSON to stdout (and structured JSON errors to stderr).
+    pub json: bool = false,
+}
+
+@derive(cli.Command)
+@cli.Command(
+    about: "Search Slack messages.",
+    after_help: "Examples:\n  slack-blood search messages \"incident\" --in ops --from alice --json\n  slack-blood search messages --in general --limit 10 --sort timestamp --sort-dir desc --json",
+)
+pub enum SearchCommand {
+    /// Search messages across Slack (requires a user token or browser auth).
+    Messages(SearchMessagesArgs),
+}
+
+@derive(cli.Command)
+pub struct SearchMessagesArgs {
+    /// Optional search query text (required unless --in or --from is provided).
+    @cli.Command(positional: true)
+    pub query: Option<str> = .None,
+    /// Filter to a specific channel name (appends in:<channel>).
+    @cli.Command(long: "in", value_name: "CHANNEL")
+    pub in_channel: Option<str> = .None,
+    /// Filter to messages from a specific user (appends from:<user>).
+    @cli.Command(long: "from", value_name: "USER")
+    pub from_user: Option<str> = .None,
+    /// Maximum number of matches per page.
+    @cli.Command(default: "20")
+    pub limit: u64,
+    /// 1-based page number.
+    @cli.Command(default: "1")
+    pub page: u64,
+    /// Sort field: 'timestamp' or 'score'.
+    @cli.Command(default: "timestamp")
+    pub sort: str,
+    /// Sort direction: 'desc' or 'asc'.
+    @cli.Command(default: "desc")
+    pub sort_dir: str,
+    /// Override active workspace by profile key, workspace ID, or workspace name.
+    pub workspace: Option<str> = .None,
+    /// Output machine-readable JSON to stdout (and structured JSON errors to stderr).
+    pub json: bool = false,
+}
+
+// ============================================================================
+// 2. JSON Output Schemas
+// ============================================================================
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct AuthLoginJson {
+    pub profile: str,
+    pub workspace_id: str,
+    pub workspace_name: str,
+    pub auth_type: str,
+    @std.Json(omit_empty)
+    pub user_id: Option<str> = .None,
+    pub secret_backend: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SavedBrowserWorkspaceJson {
+    pub profile: str,
+    pub workspace_id: str,
+    pub workspace_name: str,
+    pub auth_type: str,
+    @std.Json(omit_empty)
+    pub user_id: Option<str> = .None,
+    pub workspace_url: str,
+    pub secret_backend: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct LoginAutoOutcome {
+    pub saved: Vec<SavedBrowserWorkspaceJson>,
+    pub warnings: Vec<str>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct WhoamiErrorJson {
+    @std.Json(omit_empty)
+    pub code: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub meaning: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub fix: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub message: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub http_status: Option<u16> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct WhoamiJson {
+    pub profile: str,
+    pub workspace_id: str,
+    pub workspace_name: str,
+    pub auth_type: str,
+    pub source: str,
+    pub status: str,
+    @std.Json(omit_empty)
+    pub user: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub user_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub bot_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub error: Option<WhoamiErrorJson> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct ProfileCheckJson {
+    pub status: str,
+    @std.Json(omit_empty)
+    pub user: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub user_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub bot_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub error: Option<WhoamiErrorJson> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct AuthListEntryJson {
+    pub profile: str,
+    pub workspace_id: str,
+    pub workspace_name: str,
+    pub auth_type: str,
+    pub is_default: bool,
+    pub secret_backend: str,
+    @std.Json(omit_empty)
+    pub check: Option<ProfileCheckJson> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct AuthListJson {
+    pub default: Option<str>,
+    pub workspaces: Vec<AuthListEntryJson>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct AuthUseJson {
+    pub default_workspace: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct AuthLogoutJson {
+    pub cleared_workspaces: u64,
+    pub browser_session_removed: bool,
+    @std.Json(omit_empty)
+    pub warning: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct UserSummaryJson {
+    pub id: str,
+    @std.Json(omit_empty)
+    pub name: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub real_name: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub email: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct ConversationsListJson {
+    pub conversation_count: u64,
+    pub conversations: Vec<std.json.Value>,
+    pub users: Vec<UserSummaryJson>,
+    pub next_cursor: Option<str>,
+}
+
+@derive(std.Json)
+priv struct MessagesPageJson {
+    pub channel_id: str,
+    @std.Json(omit_empty)
+    pub thread_ts: Option<str> = .None,
+    pub message_count: u64,
+    pub next_oldest: Option<str>,
+    pub has_more: bool,
+    pub messages: Vec<std.json.Value>,
+    pub users: Vec<UserSummaryJson>,
+}
+
+@derive(std.Json)
+priv struct MessageGetJson {
+    pub channel_id: str,
+    pub message: std.json.Value,
+    pub users: Vec<UserSummaryJson>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct MessageSendJson {
+    pub channel_id: str,
+    pub ts: str,
+    @std.Json(omit_empty)
+    pub permalink: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct MessageReplyJson {
+    pub channel_id: str,
+    pub thread_ts: str,
+    pub ts: str,
+    @std.Json(omit_empty)
+    pub permalink: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct MessageEditJson {
+    pub channel_id: str,
+    pub ts: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct MessageReactJson {
+    pub channel_id: str,
+    pub ts: str,
+    pub emoji: str,
+}
+
+@derive(std.Json)
+priv struct SearchMessagesJson {
+    pub query: str,
+    pub total: u64,
+    pub page: u64,
+    pub pages: u64,
+    pub matches: Vec<std.json.Value>,
+}
+
+// ============================================================================
+// 3. Secret Store Routing & Browser Auto-Login Services
+// ============================================================================
+
+priv fn map_secret_error_cli(err: SecretError) -> SlackError {
+    match err {
+        .Unavailable { backend, message } => {
+            SlackError.auth_failed(
+                "Secret backend '${backend}' is unavailable: ${message}",
+                .None,
+            )
+        }
+        .AccessDenied { backend, message } => {
+            SlackError {
+                code: .PermissionDenied,
+                message: redact_text("Secret backend '${backend}' denied access: ${message}"),
+            }
+        }
+        .InvalidInput { message } => SlackError.invalid_input(message),
+        .Missing { profile, kind } => {
+            SlackError.auth_failed(
+                "Missing '${kind.as_str()}' credential for workspace profile '${profile}'.",
+                .Some("Re-authenticate this workspace to restore stored credentials."),
+            )
+        }
+        .Io { message } => {
+            SlackError {
+                code: .Unknown,
+                message: redact_text("Secret storage error: ${message}"),
+            }
+        }
+    }
+}
+
+priv fn load_creds_ambient(
+    profile: str,
+    meta: WorkspaceMetadata,
+) -> WorkspaceCredentials needs { SecretStore } fails { SlackError } {
+    try {
+        load_credentials(profile, meta)?
+    } catch {
+        SecretError.Unavailable { backend, message } => {
+            fail map_secret_error_cli(SecretError.Unavailable { backend, message })
+        }
+        SecretError.AccessDenied { backend, message } => {
+            fail map_secret_error_cli(SecretError.AccessDenied { backend, message })
+        }
+        SecretError.InvalidInput { message } => {
+            fail map_secret_error_cli(SecretError.InvalidInput { message })
+        }
+        SecretError.Missing { profile: p, kind } => {
+            fail map_secret_error_cli(SecretError.Missing { profile: p, kind })
+        }
+        SecretError.Io { message } => {
+            fail map_secret_error_cli(SecretError.Io { message })
+        }
+    }
+}
+
+priv fn delete_creds_ambient(
+    profile: str,
+    auth_kind: Option<AuthType>,
+) needs { SecretStore } fails { SlackError } {
+    try {
+        delete_credentials(profile, auth_kind)?
+    } catch {
+        SecretError.Unavailable { backend, message } => {
+            fail map_secret_error_cli(SecretError.Unavailable { backend, message })
+        }
+        SecretError.AccessDenied { backend, message } => {
+            fail map_secret_error_cli(SecretError.AccessDenied { backend, message })
+        }
+        SecretError.InvalidInput { message } => {
+            fail map_secret_error_cli(SecretError.InvalidInput { message })
+        }
+        SecretError.Missing { profile: p, kind } => {
+            fail map_secret_error_cli(SecretError.Missing { profile: p, kind })
+        }
+        SecretError.Io { message } => {
+            fail map_secret_error_cli(SecretError.Io { message })
+        }
+    }
+}
+
+/// Routes workspace secret operations either to an ambient `SecretStore` (offline tests)
+/// or dynamically per profile between `SecretStore.File` and `SecretStore.Keychain` (live CLI).
+pub service SecretStoreRouter {
+    fn store_workspace(
+        workspaces_path: str,
+        meta: WorkspaceMetadata,
+        creds: WorkspaceCredentials,
+        explicit_profile: Option<str>,
+        backend: SecretBackend,
+    ) -> (str, WorkspaceMetadata) fails { SlackError };
+    fn load_workspace_creds(
+        profile: str,
+        meta: WorkspaceMetadata,
+    ) -> WorkspaceCredentials fails { SlackError };
+    fn clear_workspaces(workspaces_path: str) -> u64 fails { SlackError };
+}
+
+pub layer SecretStoreRouter.Ambient: SecretStoreRouter needs { std.sys.Fs, PrivateFileIo, SecretStore } {
+    fn store_workspace(
+        workspaces_path: str,
+        meta: WorkspaceMetadata,
+        creds: WorkspaceCredentials,
+        explicit_profile: Option<str>,
+        backend: SecretBackend,
+    ) -> (str, WorkspaceMetadata) fails { SlackError } {
+        let _ = backend
+        put_workspace(workspaces_path, meta, creds, explicit_profile)?
+    }
+
+    fn load_workspace_creds(
+        profile: str,
+        meta: WorkspaceMetadata,
+    ) -> WorkspaceCredentials fails { SlackError } {
+        load_creds_ambient(profile, meta)?
+    }
+
+    fn clear_workspaces(workspaces_path: str) -> u64 fails { SlackError } {
+        clear_all_workspaces(workspaces_path)?
+    }
+}
+
+pub layer SecretStoreRouter.Live: SecretStoreRouter needs { std.sys.Env, std.sys.Fs, std.sys.Process, PrivateFileIo } {
+    fn store_workspace(
+        workspaces_path: str,
+        meta: WorkspaceMetadata,
+        creds: WorkspaceCredentials,
+        explicit_profile: Option<str>,
+        backend: SecretBackend,
+    ) -> (str, WorkspaceMetadata) fails { SlackError } {
+        match backend {
+            .File => {
+                let sec_path = secrets_file_path(config_dir()?)
+                provide { SecretStore.File(move sec_path) } {
+                    put_workspace(workspaces_path, meta, creds, explicit_profile)?
+                }
+            }
+            .Keychain => {
+                provide { SecretStore.Keychain(KEYCHAIN_SERVICE.clone()) } {
+                    put_workspace(workspaces_path, meta, creds, explicit_profile)?
+                }
+            }
+        }
+    }
+
+    fn load_workspace_creds(
+        profile: str,
+        meta: WorkspaceMetadata,
+    ) -> WorkspaceCredentials fails { SlackError } {
+        match meta.backend_kind() {
+            .File => {
+                let sec_path = secrets_file_path(config_dir()?)
+                provide { SecretStore.File(move sec_path) } {
+                    load_creds_ambient(profile, meta)?
+                }
+            }
+            .Keychain => {
+                provide { SecretStore.Keychain(KEYCHAIN_SERVICE.clone()) } {
+                    load_creds_ambient(profile, meta)?
+                }
+            }
+        }
+    }
+
+    fn clear_workspaces(workspaces_path: str) -> u64 fails { SlackError } {
+        let data = load_workspaces(workspaces_path)
+        let count = data.workspaces.len()
+        let sec_path = secrets_file_path(config_dir()?)
+        let keys: Vec<str> = []
+        let auth_kinds: Vec<Option<AuthType>> = []
+        let backends: Vec<SecretBackend> = []
+        for key in data.workspaces.keys_view() {
+            keys.push(key.clone())
+            match data.workspaces.get_view(key) {
+                .Some(meta) => {
+                    auth_kinds.push(meta.auth_kind())
+                    backends.push(meta.backend_kind())
+                }
+                .None => {
+                    auth_kinds.push(.None)
+                    backends.push(.File)
+                }
+            }
+        }
+        for i in 0u64..keys.len() {
+            match backends[i] {
+                .File => {
+                    let sp = sec_path.clone()
+                    provide { SecretStore.File(move sp) } {
+                        delete_creds_ambient(keys[i], auth_kinds[i])?
+                    }
+                }
+                .Keychain => {
+                    provide { SecretStore.Keychain(KEYCHAIN_SERVICE.clone()) } {
+                        delete_creds_ambient(keys[i], auth_kinds[i])?
+                    }
+                }
+            }
+        }
+        save_workspaces(workspaces_path, empty_workspaces_file())?
+        count
+    }
+}
+
+/// Service abstracting live browser launch + CDP session capture for `auth login-auto`.
+pub service AutoLoginRunner {
+    fn run(
+        lim: SlackRateLimiter,
+        executable: str,
+        profile_dir: str,
+        start_url: str,
+        headless: bool,
+        timeout_ms: u64,
+        backend: SecretBackend,
+        workspaces_path: str,
+    ) -> LoginAutoOutcome fails { SlackError };
+}
+
+priv fn map_browser_error(err: BrowserError, home: Option<str>) -> SlackError {
+    match err {
+        BrowserError.BrowserNotFound { message } => SlackError {
+            code: .NotFound,
+            message: redact_text(message),
+            hint: .Some("Install Google Chrome, Chromium, Microsoft Edge, or Brave, or set ${BROWSER_ENV}=/path/to/browser."),
+        },
+        BrowserError.InvalidStartUrl { url } => SlackError.invalid_input(
+            "Invalid browser start URL: ${url}.",
+        ),
+        BrowserError.ProfileUnowned { path } => SlackError {
+            code: .InvalidInput,
+            message: redact_text("Browser profile directory '${tildify(path, home)}' exists and is not owned by ${CLI_NAME}."),
+            hint: .Some("Point ${BROWSER_PROFILE_ENV} to an empty directory or remove the conflicting directory."),
+        },
+        BrowserError.BrowserExited { message } => SlackError {
+            code: .Unknown,
+            message: redact_text(message),
+            hint: .Some("Retry `slack-blood auth login-auto` and ensure the browser stays open during sign-in."),
+        },
+        BrowserError.LaunchTimeout { timeout_ms } => SlackError {
+            code: .Network,
+            message: "Timed out waiting for browser DevTools endpoint after ${timeout_ms}ms.",
+            retryable: true,
+        },
+        BrowserError.TargetNotFound { message } => SlackError {
+            code: .Unknown,
+            message: redact_text(message),
+        },
+        BrowserError.NoCookie => SlackError.auth_failed(
+            "Browser session did not contain Slack's authentication cookie (d=xoxd-...).",
+            .Some("Complete Slack sign-in in the browser window and retry `slack-blood auth login-auto`."),
+        ),
+        BrowserError.NoWorkspaces => SlackError.auth_failed(
+            "No Slack workspaces were captured from the browser session.",
+            .Some("Sign in to at least one Slack workspace and retry `slack-blood auth login-auto`."),
+        ),
+        BrowserError.BrowserClosed => SlackError.auth_failed(
+            "Browser window was closed before Slack sign-in completed.",
+            .Some("Keep the browser window open until authentication finishes."),
+        ),
+        BrowserError.CaptureTimeout { timeout_ms } => SlackError.auth_failed(
+            "Timed out waiting for Slack sign-in after ${timeout_ms}ms.",
+            .Some("Increase --timeout or finish signing in to Slack in the browser window."),
+        ),
+        BrowserError.Cdp { message } => SlackError {
+            code: .Network,
+            message: redact_text(message),
+            retryable: true,
+        },
+        BrowserError.Io { message } => SlackError {
+            code: .Unknown,
+            message: redact_text(message),
+        },
+    }
+}
+
+priv fn map_cdp_connect_error(err: CdpError) -> SlackError {
+    match err {
+        CdpError.Closed { method, reason } => SlackError {
+            code: .Network,
+            message: redact_text("Browser DevTools connection closed during ${method}: ${reason}"),
+            retryable: true,
+        },
+        CdpError.Timeout { method, timeout_ms } => SlackError {
+            code: .Network,
+            message: "Browser DevTools ${method} timed out after ${timeout_ms}ms.",
+            retryable: true,
+        },
+        CdpError.Protocol { method, code, message } => SlackError {
+            code: .Unknown,
+            message: redact_text("Browser DevTools protocol error in ${method} (${code}): ${message}"),
+        },
+        CdpError.Transport { message } => SlackError {
+            code: .Network,
+            message: redact_text("Browser DevTools transport error: ${message}"),
+            retryable: true,
+        },
+    }
+}
+
+priv fn contains_str(list: [str], target: str) -> bool {
+    for item in list {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn add_ns_sat_cli(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a <= b { std.u64.MAX } else { a + b }
+}
+
+priv fn ms_to_ns_cli(ms: u64) -> u64 {
+    std.u64.saturating_mul(ms, NS_PER_MS_CLI)
+}
+
+/// Runs the `auth login-auto` capture, `auth.test` verification, credential persistence,
+/// and interactive stale-session retry loop on an already-open `CdpSession`.
+///
+/// The caller owns `request_browser_close(session)` and `LaunchedBrowser.stop(...)`.
+pub fn login_auto_on_session(
+    session: CdpSession,
+    lim: SlackRateLimiter,
+    start_url: str,
+    headless: bool,
+    timeout_ms: u64,
+    backend: SecretBackend,
+    workspaces_path: str,
+    poll_interval_ms: u64 = 500u64,
+    settle_budget_ms: u64 = 3_000u64,
+) -> LoginAutoOutcome
+    needs { CdpSocket, std.sys.Env, std.sys.Clock, http.Client, SecretStoreRouter }
+    fails { SlackError } {
+    let home = std.sys.Env.var("HOME")
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = add_ns_sat_cli(start_ns, ms_to_ns_cli(timeout_ms))
+    let rejected_xoxc: Vec<str> = []
+
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            fail SlackError.auth_failed(
+                "Timed out waiting for Slack sign-in after ${timeout_ms}ms.",
+                .Some("Increase --timeout or complete sign-in in the browser window."),
+            )
+        }
+        let rem_ns = deadline_ns - now
+        let rem_ms_raw = (rem_ns + (NS_PER_MS_CLI - 1u64)) / NS_PER_MS_CLI
+        let rem_ms = if rem_ms_raw == 0u64 { 1u64 } else { rem_ms_raw }
+
+        let captured = try {
+            capture_slack_tokens_in_session(
+                session,
+                start_url,
+                rem_ms,
+                rejected_xoxc.view_of(),
+                poll_interval_ms,
+                settle_budget_ms,
+            )?
+        } catch {
+            BrowserError.BrowserNotFound { message } => {
+                fail map_browser_error(BrowserError.BrowserNotFound { message }, home)
+            }
+            BrowserError.InvalidStartUrl { url } => {
+                fail map_browser_error(BrowserError.InvalidStartUrl { url }, home)
+            }
+            BrowserError.ProfileUnowned { path } => {
+                fail map_browser_error(BrowserError.ProfileUnowned { path }, home)
+            }
+            BrowserError.BrowserExited { message } => {
+                fail map_browser_error(BrowserError.BrowserExited { message }, home)
+            }
+            BrowserError.LaunchTimeout { timeout_ms: t } => {
+                fail map_browser_error(BrowserError.LaunchTimeout { timeout_ms: t }, home)
+            }
+            BrowserError.TargetNotFound { message } => {
+                fail map_browser_error(BrowserError.TargetNotFound { message }, home)
+            }
+            BrowserError.NoCookie => fail map_browser_error(BrowserError.NoCookie, home),
+            BrowserError.NoWorkspaces => fail map_browser_error(BrowserError.NoWorkspaces, home),
+            BrowserError.BrowserClosed => fail map_browser_error(BrowserError.BrowserClosed, home),
+            BrowserError.CaptureTimeout { timeout_ms: t } => {
+                fail map_browser_error(BrowserError.CaptureTimeout { timeout_ms: t }, home)
+            }
+            BrowserError.Cdp { message } => {
+                fail map_browser_error(BrowserError.Cdp { message }, home)
+            }
+            BrowserError.Io { message } => {
+                fail map_browser_error(BrowserError.Io { message }, home)
+            }
+        }
+
+        let saved: Vec<SavedBrowserWorkspaceJson> = []
+        let warnings: Vec<str> = []
+        let attempt_xoxc: Vec<str> = []
+        let all_auth_failed: bool = true
+        let last_err: Option<SlackError> = .None
+
+        for ws in move captured.workspaces {
+            let xoxc_plain = ws.xoxc.expose().to_owned()
+            let xoxd_plain = captured.xoxd.expose().to_owned()
+            let dbd_for_client: Option<std.Redacted<str>> = match ws.dbd {
+                .Some(d) => .Some(std.Redacted.new(d.expose().to_owned())),
+                .None => .None,
+            }
+            let dbd_for_store: Option<std.Redacted<str>> = match ws.dbd {
+                .Some(d) => .Some(std.Redacted.new(d.expose().to_owned())),
+                .None => .None,
+            }
+            let creds_client = WorkspaceCredentials.Browser {
+                workspace_url: ws.workspace_url.clone(),
+                xoxc: std.Redacted.new(xoxc_plain.clone()),
+                xoxd: std.Redacted.new(xoxd_plain.clone()),
+                dbd: move dbd_for_client,
+                dbd_scope: ws.dbd_scope,
+                user_agent: captured.user_agent.clone(),
+            }
+            let fallback_name = ws.team_name ?? ws.workspace_url
+            let verify_res: Result<AuthTestResult, SlackError> = try {
+                let client = SlackClient.new(
+                    creds_client,
+                    fallback_name,
+                    RetryConfig { max_retries: 3u64 },
+                )?
+                .Ok(client.auth_test(lim)?)
+            } catch {
+                err => .Err(err),
+            }
+
+            match verify_res {
+                .Ok(auth_res) => {
+                    if auth_res.team_id.is_empty() {
+                        let e = SlackError.auth_failed(
+                            "Slack auth.test for ${ws.workspace_url} did not return team_id.",
+                            .None,
+                        )
+                        warnings.push(redact_text("${ws.workspace_url}: ${e.message}"))
+                        last_err = .Some(e)
+                        attempt_xoxc.push(xoxc_plain)
+                        continue
+                    }
+                    let ws_name = if !auth_res.team.is_empty() {
+                        auth_res.team.clone()
+                    } else if ws.team_name is .Some(tn) && !tn.is_empty() {
+                        tn.clone()
+                    } else {
+                        auth_res.team_id.clone()
+                    }
+                    let uid: Option<str> = if auth_res.user_id.is_empty() {
+                        .None
+                    } else {
+                        .Some(auth_res.user_id.clone())
+                    }
+                    let meta = WorkspaceMetadata {
+                        workspace_id: auth_res.team_id.clone(),
+                        workspace_name: ws_name,
+                        profile: .None,
+                        user_id: uid,
+                        auth_type: AuthType.Browser.as_str(),
+                        token_type: .None,
+                        workspace_url: .Some(ws.workspace_url.clone()),
+                        user_agent: captured.user_agent.clone(),
+                        secret_backend: .Some(backend.as_str()),
+                    }
+                    let creds_store = WorkspaceCredentials.Browser {
+                        workspace_url: ws.workspace_url.clone(),
+                        xoxc: std.Redacted.new(xoxc_plain),
+                        xoxd: std.Redacted.new(xoxd_plain),
+                        dbd: move dbd_for_store,
+                        dbd_scope: ws.dbd_scope,
+                        user_agent: captured.user_agent.clone(),
+                    }
+                    let store_res: Result<(str, WorkspaceMetadata), SlackError> = try {
+                        .Ok(SecretStoreRouter.store_workspace(
+                            workspaces_path,
+                            meta,
+                            creds_store,
+                            .None,
+                            backend,
+                        )?)
+                    } catch {
+                        err => .Err(err),
+                    }
+                    match store_res {
+                        .Ok((profile_key, stored_meta)) => {
+                            saved.push(SavedBrowserWorkspaceJson {
+                                profile: profile_key,
+                                workspace_id: stored_meta.workspace_id.clone(),
+                                workspace_name: stored_meta.workspace_name.clone(),
+                                auth_type: stored_meta.auth_type.clone(),
+                                user_id: stored_meta.user_id.clone(),
+                                workspace_url: ws.workspace_url.clone(),
+                                secret_backend: stored_meta.secret_backend ?? backend.as_str(),
+                            })
+                        }
+                        .Err(se) => {
+                            all_auth_failed = false
+                            warnings.push(redact_text("${ws.workspace_url}: ${se.message}"))
+                            last_err = .Some(se)
+                        }
+                    }
+                }
+                .Err(err) => {
+                    if err.code != .AuthFailed {
+                        all_auth_failed = false
+                    }
+                    warnings.push(redact_text("${ws.workspace_url}: ${err.message}"))
+                    last_err = .Some(err)
+                    attempt_xoxc.push(xoxc_plain)
+                }
+            }
+        }
+
+        if !saved.is_empty() {
+            return LoginAutoOutcome { saved, warnings }
+        }
+
+        // Interactive stale-session retry: keep the same CDP session open while deadline remains.
+        if !headless && all_auth_failed && !attempt_xoxc.is_empty() && std.sys.Clock.now() < deadline_ns {
+            for i in 0u64..attempt_xoxc.len() {
+                if !contains_str(rejected_xoxc.view_of(), attempt_xoxc[i]) {
+                    rejected_xoxc.push(attempt_xoxc[i].clone())
+                }
+            }
+            continue
+        }
+
+        match last_err {
+            .Some(e) => fail e,
+            .None => fail SlackError.auth_failed(
+                "No Slack workspaces could be authenticated from browser session.",
+                .Some("Sign in to Slack in the browser window and retry `slack-blood auth login-auto`."),
+            ),
+        }
+    }
+}
+
+priv fn launch_browser_loopback(
+    executable: str,
+    profile_dir: str,
+    start_url: str,
+    headless: bool,
+) -> LaunchedBrowser
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        http.HostLookup,
+        tls.Tls,
+    }
+    fails { SlackError } {
+    let home = std.sys.Env.var("HOME")
+    // Scoped loopback HTTP policy ONLY for Chrome's local http://127.0.0.1:<port>/json/list;
+    // the outer http.Client.Live stays strictly fail-closed HTTPS for all Slack requests.
+    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        try {
+            launch_browser(executable, profile_dir, start_url, headless)?
+        } catch {
+            BrowserError.BrowserNotFound { message } => {
+                fail map_browser_error(BrowserError.BrowserNotFound { message }, home)
+            }
+            BrowserError.InvalidStartUrl { url } => {
+                fail map_browser_error(BrowserError.InvalidStartUrl { url }, home)
+            }
+            BrowserError.ProfileUnowned { path } => {
+                fail map_browser_error(BrowserError.ProfileUnowned { path }, home)
+            }
+            BrowserError.BrowserExited { message } => {
+                fail map_browser_error(BrowserError.BrowserExited { message }, home)
+            }
+            BrowserError.LaunchTimeout { timeout_ms: t } => {
+                fail map_browser_error(BrowserError.LaunchTimeout { timeout_ms: t }, home)
+            }
+            BrowserError.TargetNotFound { message } => {
+                fail map_browser_error(BrowserError.TargetNotFound { message }, home)
+            }
+            BrowserError.NoCookie => fail map_browser_error(BrowserError.NoCookie, home),
+            BrowserError.NoWorkspaces => fail map_browser_error(BrowserError.NoWorkspaces, home),
+            BrowserError.BrowserClosed => fail map_browser_error(BrowserError.BrowserClosed, home),
+            BrowserError.CaptureTimeout { timeout_ms: t } => {
+                fail map_browser_error(BrowserError.CaptureTimeout { timeout_ms: t }, home)
+            }
+            BrowserError.Cdp { message } => {
+                fail map_browser_error(BrowserError.Cdp { message }, home)
+            }
+            BrowserError.Io { message } => {
+                fail map_browser_error(BrowserError.Io { message }, home)
+            }
+        }
+    }
+}
+
+priv fn run_login_auto_with_cdp(
+    lim: SlackRateLimiter,
+    start_url: str,
+    headless: bool,
+    timeout_ms: u64,
+    backend: SecretBackend,
+    workspaces_path: str,
+) -> (Result<LoginAutoOutcome, SlackError>, bool)
+    needs { CdpSocket, std.tasks.Tasks, std.sys.Env, std.sys.Clock, http.Client, SecretStoreRouter } {
+    with_cdp_session<(Result<LoginAutoOutcome, SlackError>, bool)>(
+        |session: CdpSession| -> (Result<LoginAutoOutcome, SlackError>, bool) {
+            let outcome_res: Result<LoginAutoOutcome, SlackError> = try {
+                .Ok(login_auto_on_session(
+                    session,
+                    lim,
+                    start_url,
+                    headless,
+                    timeout_ms,
+                    backend,
+                    workspaces_path,
+                )?)
+            } catch {
+                err => .Err(err),
+            }
+            let acked = request_browser_close(session)
+            (outcome_res, acked)
+        },
+    )
+}
+
+pub layer AutoLoginRunner.Live: AutoLoginRunner
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        std.tasks.Tasks,
+        http.HostLookup,
+        tls.Tls,
+        http.Client,
+        SecretStoreRouter,
+    } {
+    fn run(
+        lim: SlackRateLimiter,
+        executable: str,
+        profile_dir: str,
+        start_url: str,
+        headless: bool,
+        timeout_ms: u64,
+        backend: SecretBackend,
+        workspaces_path: str,
+    ) -> LoginAutoOutcome fails { SlackError } {
+        let browser = launch_browser_loopback(executable, profile_dir, start_url, headless)?
+        let ws_url = browser.ws_url.clone()
+
+        let cdp_res: Result<(Result<LoginAutoOutcome, SlackError>, bool), CdpError> = try {
+            provide { CdpSocket.Live(move ws_url, CDP_DEFAULT_CONNECT_TIMEOUT_MS) } {
+                .Ok(run_login_auto_with_cdp(
+                    lim,
+                    start_url,
+                    headless,
+                    timeout_ms,
+                    backend,
+                    workspaces_path,
+                ))
+            }
+        } catch {
+            CdpError.Closed { method, reason } => .Err(CdpError.Closed { method, reason }),
+            CdpError.Timeout { method, timeout_ms: t } => .Err(CdpError.Timeout { method, timeout_ms: t }),
+            CdpError.Protocol { method, code, message } => .Err(CdpError.Protocol { method, code, message }),
+            CdpError.Transport { message } => .Err(CdpError.Transport { message }),
+        }
+
+        match cdp_res {
+            .Ok((outcome_res, acked)) => {
+                LaunchedBrowser.stop(move browser, acked)
+                match outcome_res {
+                    .Ok(outcome) => outcome,
+                    .Err(err) => fail err,
+                }
+            }
+            .Err(cdp_err) => {
+                LaunchedBrowser.stop(move browser, false)
+                fail map_cdp_connect_error(cdp_err)
+            }
+        }
+    }
+}
+
+pub layer AutoLoginRunner.Unavailable: AutoLoginRunner {
+    fn run(
+        lim: SlackRateLimiter,
+        executable: str,
+        profile_dir: str,
+        start_url: str,
+        headless: bool,
+        timeout_ms: u64,
+        backend: SecretBackend,
+        workspaces_path: str,
+    ) -> LoginAutoOutcome fails { SlackError } {
+        let _ = lim
+        let _ = executable
+        let _ = profile_dir
+        let _ = start_url
+        let _ = headless
+        let _ = timeout_ms
+        let _ = backend
+        let _ = workspaces_path
+        fail SlackError {
+            code: .Unknown,
+            message: "Browser auto-login runner is unavailable in this environment.",
+            hint: .Some("Run `slack-blood auth login-auto` from the live CLI binary."),
+        }
+    }
+}
+
+// ============================================================================
+// 4. Shared Helpers (Output, Validation, JSON Parsing, User Enrichment)
+// ============================================================================
+
+priv fn write_stdout_text(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}
+
+priv fn emit_json_stdout<T: std.Json>(val: T) -> u8 needs { std.sys.Stdio } {
+    let body = "${std.json.encode_pretty(val)}\n"
+    write_stdout_text(body)
+}
+
+priv fn emit_cli_error(err: SlackError, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        std.sys.Stdio.eprintln(render_json_error(err))
+    } else {
+        std.sys.Stdio.eprintln("Error: ${redact_text(err.message)}")
+        if err.hint is .Some(h) {
+            let trimmed = h.trim()
+            if !trimmed.is_empty() {
+                std.sys.Stdio.eprintln("Hint: ${redact_text(trimmed)}")
+            }
+        }
+    }
+    1u8
+}
+
+priv fn raw_args_want_json(args: Vec<str>) -> bool {
+    for i in 0u64..args.len() {
+        let a = args[i]
+        if a == "--" {
+            return false
+        }
+        if a == "--json" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_secret_backend(raw: str) -> SecretBackend fails { SlackError } {
+    let trimmed = raw.trim()
+    let .Some(backend) = SecretBackend.from_str(trimmed) else {
+        fail SlackError.invalid_input(
+            "Unsupported secret backend '${redact_text(raw)}'. Expected 'file' or 'keychain'.",
+        )
+    }
+    if backend == SecretBackend.Keychain && !std.os.macos() {
+        fail SlackError.invalid_input(
+            "Secret backend 'keychain' is only supported on macOS.",
+        )
+    }
+    backend
+}
+
+priv fn is_ascii_digits_cli(s: view str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn require_normalized_ts(raw: str, label: str) -> str fails { SlackError } {
+    match normalize_slack_ts(raw) {
+        .Some(ts) => ts,
+        .None => fail SlackError.invalid_input(
+            "Invalid ${label} '${redact_text(raw)}'. Expected dotted Slack timestamp (e.g. 1712345678.123456) or p-form.",
+        ),
+    }
+}
+
+priv fn normalize_bound_ts(raw: Option<str>, label: str) -> Option<str> fails { SlackError } {
+    let .Some(val) = raw else {
+        return .None
+    }
+    let trimmed = val.trim()
+    if trimmed.is_empty() {
+        fail SlackError.invalid_input("--${label} must not be empty.")
+    }
+    if normalize_slack_ts(trimmed) is .Some(norm) {
+        return .Some(norm)
+    }
+    if is_ascii_digits_cli(trimmed) {
+        return .Some(trimmed)
+    }
+    fail SlackError.invalid_input(
+        "Invalid --${label} timestamp '${redact_text(val)}'. Expected Slack timestamp or epoch seconds.",
+    )
+}
+
+priv fn strip_emoji_colons(raw: str) -> str fails { SlackError } {
+    let trimmed = raw.trim()
+    let start: u64 = 0u64
+    let end: u64 = trimmed.len()
+    while start < end && trimmed.byte(start) == 58u8 {
+        start = start + 1u64
+    }
+    while end > start && trimmed.byte(end - 1u64) == 58u8 {
+        end = end - 1u64
+    }
+    let out: view str = trimmed[start..end]
+    if out.is_empty() {
+        fail SlackError.invalid_input("Emoji name must not be empty.")
+    }
+    out.to_owned()
+}
+
+priv fn compare_str_lex(a: str, b: str) -> i32 {
+    let alen = a.len()
+    let blen = b.len()
+    let n = std.num.min<u64>(alen, blen)
+    for i in 0u64..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb {
+            return -1i32
+        }
+        if ab > bb {
+            return 1i32
+        }
+    }
+    if alen < blen {
+        -1i32
+    } else if alen > blen {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn sort_strings(mut items: Vec<str>) {
+    let n = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && compare_str_lex(items[j - 1u64], items[j]) > 0i32 {
+            let tmp = items[j - 1u64].clone()
+            items[j - 1u64] = items[j].clone()
+            items[j] = tmp
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn j_str(obj: view std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn j_non_empty_str(obj: view std.json.Value, key: str) -> Option<str> {
+    match j_str(obj, key) {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s) },
+        .None => .None,
+    }
+}
+
+priv fn j_bool(obj: view std.json.Value, key: str) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn j_u64(obj: view std.json.Value, key: str) -> Option<u64> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn j_array(obj: view std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(arr) = obj.get_view(key) else {
+        return out
+    }
+    let i: u64 = 0u64
+    loop {
+        match arr.at_view(i) {
+            .Some(item) => {
+                out.push(item.to_owned())
+                i = i + 1u64
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+priv struct ActiveClient {
+    pub client: SlackClient,
+    pub profile: str,
+    pub workspace_id: Option<str>,
+    pub user_id: Option<str>,
+    pub is_bot_token: bool,
+}
+
+priv fn resolve_active_client(
+    workspace_flag: Option<str>,
+    retry: RetryConfig = RetryConfig {},
+) -> ActiveClient needs { std.sys.Env, std.sys.Fs, SecretStoreRouter } fails { SlackError } {
+    let data = load_workspaces(workspaces_file_path(config_dir()?))
+    match effective_selection(data, workspace_flag)? {
+        SelectionDecision.Stored { profile, meta, source: _ } => {
+            let creds = SecretStoreRouter.load_workspace_creds(profile, meta)?
+            let is_bot = match creds {
+                WorkspaceCredentials.Standard { token: _, token_type: .Bot } => true,
+                WorkspaceCredentials.Standard { token: _, token_type: .User } => false,
+                WorkspaceCredentials.Browser { .. } => false,
+            }
+            let client = SlackClient.new(creds, meta.workspace_name, retry)?
+            ActiveClient {
+                client,
+                profile,
+                workspace_id: .Some(meta.workspace_id),
+                user_id: meta.user_id,
+                is_bot_token: is_bot,
+            }
+        }
+        SelectionDecision.EnvToken { token, env_var } => {
+            let is_bot = token.expose().starts_with("xoxb-")
+            let token_type: TokenType = if is_bot { TokenType.Bot } else { TokenType.User }
+            let creds = WorkspaceCredentials.Standard { token, token_type }
+            let client = SlackClient.new(creds, "", retry)?
+            ActiveClient {
+                client,
+                profile: env_var,
+                workspace_id: .None,
+                user_id: .None,
+                is_bot_token: is_bot,
+            }
+        }
+    }
+}
+
+priv fn classify_check_failure(
+    err: SlackError,
+    meta: WorkspaceMetadata,
+) -> (str, WhoamiErrorJson) {
+    if err.code == ErrorCode.AuthFailed {
+        match err.slack_error {
+            .Some(code) => {
+                if is_auth_error_code(code) {
+                    let (meaning, fix) = describe_auth_error(
+                        code,
+                        meta.auth_kind() ?? AuthType.Standard,
+                        meta.workspace_url,
+                        meta.workspace_name,
+                    )
+                    return (
+                        "auth_failed",
+                        WhoamiErrorJson {
+                            code: .Some(code.clone()),
+                            meaning: .Some(redact_text(meaning)),
+                            fix: .Some(redact_text(fix)),
+                            message: .None,
+                            http_status: .None,
+                        },
+                    )
+                }
+            }
+            .None => {}
+        }
+        return (
+            "auth_failed",
+            WhoamiErrorJson {
+                code: err.slack_error.clone(),
+                meaning: .None,
+                fix: err.hint.clone(),
+                message: .Some(redact_text(err.message)),
+                http_status: err.http_status,
+            },
+        )
+    }
+    (
+        "unreachable",
+        WhoamiErrorJson {
+            code: .None,
+            meaning: .None,
+            fix: .None,
+            message: .Some(redact_text(err.message)),
+            http_status: err.http_status,
+        },
+    )
+}
+
+priv fn check_stored_profile(
+    profile: str,
+    meta: WorkspaceMetadata,
+    lim: SlackRateLimiter,
+) -> ProfileCheckJson needs { http.Client, std.sys.Clock, SecretStoreRouter } {
+    let creds_res: Result<WorkspaceCredentials, SlackError> = try {
+        .Ok(SecretStoreRouter.load_workspace_creds(profile, meta)?)
+    } catch {
+        err => .Err(err),
+    }
+    let creds = match creds_res {
+        .Ok(c) => c,
+        .Err(err) => {
+            let (status, err_json) = classify_check_failure(err, meta)
+            return ProfileCheckJson {
+                status,
+                error: .Some(err_json),
+            }
+        }
+    }
+
+    let test_res: Result<AuthTestResult, SlackError> = try {
+        let client = SlackClient.new(creds, meta.workspace_name, RetryConfig { max_retries: 3u64 })?
+        .Ok(client.auth_test(lim)?)
+    } catch {
+        err => .Err(err),
+    }
+    match test_res {
+        .Ok(res) => ProfileCheckJson {
+            status: "ok",
+            user: if res.user.is_empty() { .None } else { .Some(res.user) },
+            user_id: if res.user_id.is_empty() { .None } else { .Some(res.user_id) },
+            bot_id: res.bot_id,
+            error: .None,
+        },
+        .Err(err) => {
+            let (status, err_json) = classify_check_failure(err, meta)
+            ProfileCheckJson {
+                status,
+                error: .Some(err_json),
+            }
+        }
+    }
+}
+
+priv fn enrich_users(
+    client: SlackClient,
+    lim: SlackRateLimiter,
+    user_ids: Vec<str>,
+) -> Vec<UserSummaryJson> needs { http.Client, std.sys.Clock } {
+    let seen: Vec<str> = []
+    let users: Vec<UserSummaryJson> = []
+    for i in 0u64..user_ids.len() {
+        let uid = user_ids[i]
+        if uid.is_empty() || contains_str(seen.view_of(), uid) {
+            continue
+        }
+        seen.push(uid.clone())
+        let outcome: Result<std.json.Value, SlackError> = try {
+            .Ok(client.users_info(lim, uid)?)
+        } catch {
+            err => .Err(err),
+        }
+        if outcome is .Ok(resp) {
+            if resp.get_view("user") is .Some(u) {
+                let id = j_non_empty_str(u, "id") ?? uid.clone()
+                let name = j_non_empty_str(u, "name")
+                let real_name: Option<str> = match j_non_empty_str(u, "real_name") {
+                    .Some(rn) => .Some(rn),
+                    .None => match u.get_view("profile") {
+                        .Some(p) => j_non_empty_str(p, "real_name"),
+                        .None => .None,
+                    },
+                }
+                let email: Option<str> = match u.get_view("profile") {
+                    .Some(p) => j_non_empty_str(p, "email"),
+                    .None => .None,
+                }
+                users.push(UserSummaryJson { id, name, real_name, email })
+            }
+        }
+    }
+    users
+}
+
+priv fn user_display_label(users: [UserSummaryJson], user_id: Option<str>, bot_id: Option<str>) -> str {
+    if user_id is .Some(uid) {
+        for i in 0u64..users.len() {
+            if users[i].id == uid {
+                if users[i].name is .Some(n) {
+                    return "@${n}"
+                }
+                if users[i].real_name is .Some(rn) {
+                    return rn.clone()
+                }
+            }
+        }
+        return uid.clone()
+    }
+    if bot_id is .Some(bid) {
+        return "bot:${bid}"
+    }
+    "unknown"
+}
+
+priv fn format_message_line(msg: view std.json.Value, users: [UserSummaryJson]) -> str {
+    let ts = j_str(msg, "ts") ?? "-"
+    let author = user_display_label(users, j_non_empty_str(msg, "user"), j_non_empty_str(msg, "bot_id"))
+    let text = j_str(msg, "text") ?? ""
+    "[${ts}] ${author}: ${text}\n"
+}
+
+// ============================================================================
+// 5. Command Handlers
+// ============================================================================
+
+priv fn handle_auth_login(
+    args: AuthLoginArgs,
+    lim: SlackRateLimiter,
+) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, http.Client, SecretStoreRouter } fails { SlackError } {
+    let backend = validate_secret_backend(args.secret_backend)?
+    let tok = args.token.trim()
+    if tok.is_empty() {
+        fail SlackError.invalid_input("Slack token must not be empty.")
+    }
+    let init_token_type: TokenType = if tok.starts_with("xoxb-") { TokenType.Bot } else { TokenType.User }
+    let init_creds = WorkspaceCredentials.Standard {
+        token: std.Redacted.new(tok.clone()),
+        token_type: init_token_type,
+    }
+    let init_name = match args.workspace_name {
+        .Some(n) => n.trim(),
+        .None => "",
+    }
+    let client = SlackClient.new(init_creds, init_name.clone(), RetryConfig { max_retries: 3u64 })?
+    let auth_res = client.auth_test(lim)?
+    if auth_res.team_id.is_empty() {
+        fail SlackError.auth_failed("Slack auth.test response did not include team_id.", .None)
+    }
+
+    let token_type: TokenType = if auth_res.bot_id is .Some(_) || tok.starts_with("xoxb-") {
+        TokenType.Bot
+    } else {
+        TokenType.User
+    }
+    let ws_name = if !init_name.is_empty() {
+        init_name
+    } else if !auth_res.team.is_empty() {
+        auth_res.team.clone()
+    } else {
+        auth_res.team_id.clone()
+    }
+    let uid: Option<str> = if auth_res.user_id.is_empty() { .None } else { .Some(auth_res.user_id.clone()) }
+    let meta = WorkspaceMetadata {
+        workspace_id: auth_res.team_id.clone(),
+        workspace_name: ws_name,
+        profile: .None,
+        user_id: uid,
+        auth_type: AuthType.Standard.as_str(),
+        token_type: .Some(token_type.as_str()),
+        workspace_url: .None,
+        user_agent: .None,
+        secret_backend: .Some(backend.as_str()),
+    }
+    let final_creds = WorkspaceCredentials.Standard {
+        token: std.Redacted.new(tok),
+        token_type,
+    }
+    let ws_path = workspaces_file_path(config_dir()?)
+    let (profile_key, stored_meta) = SecretStoreRouter.store_workspace(
+        ws_path,
+        meta,
+        final_creds,
+        args.profile,
+        backend,
+    )?
+    let stored_backend = stored_meta.secret_backend ?? backend.as_str()
+
+    if args.json {
+        return emit_json_stdout(AuthLoginJson {
+            profile: profile_key,
+            workspace_id: stored_meta.workspace_id,
+            workspace_name: stored_meta.workspace_name,
+            auth_type: stored_meta.auth_type,
+            user_id: stored_meta.user_id,
+            secret_backend: stored_backend,
+        })
+    }
+    write_stdout_text(
+        "Logged in to ${stored_meta.workspace_name} (${stored_meta.workspace_id}) as profile '${profile_key}' [${stored_meta.auth_type}, ${stored_backend}].\n",
+    )
+}
+
+priv fn handle_auth_login_auto(
+    args: AuthLoginAutoArgs,
+    lim: SlackRateLimiter,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, AutoLoginRunner } fails { SlackError } {
+    let backend = validate_secret_backend(args.secret_backend)?
+    if args.timeout == 0u64 {
+        fail SlackError.invalid_input("--timeout must be greater than 0 seconds.")
+    }
+    let start_url = match args.workspace_url {
+        .Some(raw) => {
+            match slack_workspace_origin(raw) {
+                .Some(origin) => origin,
+                .None => fail SlackError.invalid_input(
+                    "Invalid Slack workspace URL '${redact_text(raw)}'. Expected https://<workspace>.slack.com.",
+                ),
+            }
+        }
+        .None => SLACK_CLIENT_URL,
+    }
+
+    let .Some(executable) = find_browser() else {
+        fail SlackError {
+            code: .NotFound,
+            message: "No supported Chromium-based browser found (Chrome, Edge, Chromium, or Brave).",
+            hint: .Some("Install Google Chrome or Chromium, or set ${BROWSER_ENV}=/path/to/browser."),
+        }
+    }
+    let profile_dir = browser_profile_dir()?
+    let ws_path = workspaces_file_path(config_dir()?)
+    let timeout_ms = std.u64.saturating_mul(args.timeout, 1_000u64)
+
+    let outcome = AutoLoginRunner.run(
+        lim,
+        executable,
+        profile_dir,
+        start_url,
+        args.headless,
+        timeout_ms,
+        backend,
+        ws_path,
+    )?
+    if outcome.saved.is_empty() {
+        fail SlackError.auth_failed("No Slack workspaces were saved.", .None)
+    }
+
+    if args.json {
+        return emit_json_stdout(outcome)
+    }
+    let out: str = ""
+    for i in 0u64..outcome.saved.len() {
+        let ws = outcome.saved[i]
+        out.push(
+            "Saved ${ws.workspace_name} (${ws.workspace_id}) as profile '${ws.profile}' [${ws.auth_type}, ${ws.secret_backend}].\n",
+        )
+    }
+    for i in 0u64..outcome.warnings.len() {
+        std.sys.Stdio.eprintln("Warning: ${redact_text(outcome.warnings[i])}")
+    }
+    write_stdout_text(out)
+}
+
+priv fn handle_auth_whoami(
+    args: AuthWhoamiArgs,
+    lim: SlackRateLimiter,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, SecretStoreRouter } fails { SlackError } {
+    let data = load_workspaces(workspaces_file_path(config_dir()?))
+    match effective_selection(data, args.workspace)? {
+        SelectionDecision.EnvToken { token, env_var } => {
+            let token_type: TokenType = if token.expose().starts_with("xoxb-") {
+                TokenType.Bot
+            } else {
+                TokenType.User
+            }
+            let creds = WorkspaceCredentials.Standard { token, token_type }
+            let client = SlackClient.new(creds, "", RetryConfig { max_retries: 3u64 })?
+            // Rejected or unreachable env tokens fail via stderr error envelope (no stored profile).
+            let res = client.auth_test(lim)?
+            let payload = WhoamiJson {
+                profile: env_var,
+                workspace_id: res.team_id,
+                workspace_name: res.team,
+                auth_type: AuthType.Standard.as_str(),
+                source: SelectionSource.EnvToken.as_str(),
+                status: "ok",
+                user: if res.user.is_empty() { .None } else { .Some(res.user) },
+                user_id: if res.user_id.is_empty() { .None } else { .Some(res.user_id) },
+                bot_id: res.bot_id,
+                error: .None,
+            }
+            if args.json {
+                return emit_json_stdout(payload)
+            }
+            let who = payload.user ?? (payload.user_id ?? "unknown")
+            write_stdout_text(
+                "${payload.workspace_name} (${payload.workspace_id}) — profile=${payload.profile} auth=${payload.auth_type} source=${payload.source} user=${who} status=ok\n",
+            )
+        }
+        SelectionDecision.Stored { profile, meta, source } => {
+            let check = check_stored_profile(profile, meta, lim)
+            let uid: Option<str> = match check.user_id {
+                .Some(u) => .Some(u.clone()),
+                .None => meta.user_id.clone(),
+            }
+            let payload = WhoamiJson {
+                profile: profile.clone(),
+                workspace_id: meta.workspace_id.clone(),
+                workspace_name: meta.workspace_name.clone(),
+                auth_type: meta.auth_type.clone(),
+                source: source.as_str(),
+                status: check.status.clone(),
+                user: check.user.clone(),
+                user_id: uid,
+                bot_id: check.bot_id.clone(),
+                error: check.error,
+            }
+            let exit_code: u8 = if check.status == "ok" { 0u8 } else { 1u8 }
+            if args.json {
+                let write_code = emit_json_stdout(payload)
+                return if write_code != 0u8 { write_code } else { exit_code }
+            }
+            let detail = if check.status == "ok" {
+                let who = payload.user ?? (payload.user_id ?? "unknown")
+                "user=${who} status=ok"
+            } else {
+                let msg = match payload.error {
+                    .Some(e) => e.meaning ?? (e.message ?? check.status),
+                    .None => check.status,
+                }
+                "status=${check.status} (${msg})"
+            }
+            let write_code = write_stdout_text(
+                "${payload.workspace_name} (${payload.workspace_id}) — profile=${payload.profile} auth=${payload.auth_type} source=${payload.source} ${detail}\n",
+            )
+            if write_code != 0u8 { write_code } else { exit_code }
+        }
+    }
+}
+
+priv fn handle_auth_list(
+    args: AuthListArgs,
+    lim: SlackRateLimiter,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, SecretStoreRouter } fails { SlackError } {
+    let data = load_workspaces(workspaces_file_path(config_dir()?))
+    let keys: Vec<str> = []
+    for k in data.workspaces.keys_view() {
+        keys.push(k.clone())
+    }
+    sort_strings(mut keys)
+
+    let entries: Vec<AuthListEntryJson> = []
+    let any_failed: bool = false
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let .Some(meta_view) = data.workspaces.get_view(key) else {
+            continue
+        }
+        let meta = meta_view.to_owned()
+        let is_default = data.default_workspace == .Some(key.clone())
+        let check_opt: Option<ProfileCheckJson> = if args.check {
+            let ck = check_stored_profile(key, meta, lim)
+            if ck.status != "ok" {
+                any_failed = true
+            }
+            .Some(ck)
+        } else {
+            .None
+        }
+        entries.push(AuthListEntryJson {
+            profile: key.clone(),
+            workspace_id: meta.workspace_id.clone(),
+            workspace_name: meta.workspace_name.clone(),
+            auth_type: meta.auth_type.clone(),
+            is_default,
+            secret_backend: meta.backend_kind().as_str(),
+            check: check_opt,
+        })
+    }
+
+    let exit_code: u8 = if args.check && any_failed { 1u8 } else { 0u8 }
+    if args.json {
+        let write_code = emit_json_stdout(AuthListJson {
+            default: data.default_workspace,
+            workspaces: entries,
+        })
+        return if write_code != 0u8 { write_code } else { exit_code }
+    }
+
+    if entries.is_empty() {
+        return write_stdout_text("No workspaces configured.\n")
+    }
+    let out: str = ""
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let marker = if e.is_default { "* " } else { "  " }
+        let check_suffix = match e.check {
+            .Some(ck) => "  [${ck.status}]",
+            .None => "",
+        }
+        out.push(
+            "${marker}${e.profile}  ${e.workspace_name} (${e.workspace_id})  [${e.auth_type}, ${e.secret_backend}]${check_suffix}\n",
+        )
+    }
+    let write_code = write_stdout_text(out)
+    if write_code != 0u8 { write_code } else { exit_code }
+}
+
+priv fn handle_auth_use(
+    args: AuthUseArgs,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, PrivateFileIo } fails { SlackError } {
+    let ws_path = workspaces_file_path(config_dir()?)
+    let key = set_default_workspace(ws_path, args.workspace)?
+    if args.json {
+        return emit_json_stdout(AuthUseJson { default_workspace: key })
+    }
+    write_stdout_text("Default workspace set to '${key}'.\n")
+}
+
+priv fn handle_auth_logout(
+    args: AuthLogoutArgs,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, SecretStoreRouter } fails { SlackError } {
+    let home = std.sys.Env.var("HOME")
+    let ws_path = workspaces_file_path(config_dir()?)
+    let cleared = SecretStoreRouter.clear_workspaces(ws_path)?
+
+    let browser_removed: bool = false
+    let warning: Option<str> = .None
+    if !args.keep_browser_session {
+        let prof_dir = browser_profile_dir()?
+        let rm_res: Result<bool, BrowserError> = try {
+            .Ok(remove_owned_profile_dir(prof_dir)?)
+        } catch {
+            BrowserError.BrowserNotFound { message } => .Err(BrowserError.BrowserNotFound { message }),
+            BrowserError.InvalidStartUrl { url } => .Err(BrowserError.InvalidStartUrl { url }),
+            BrowserError.ProfileUnowned { path } => .Err(BrowserError.ProfileUnowned { path }),
+            BrowserError.BrowserExited { message } => .Err(BrowserError.BrowserExited { message }),
+            BrowserError.LaunchTimeout { timeout_ms } => .Err(BrowserError.LaunchTimeout { timeout_ms }),
+            BrowserError.TargetNotFound { message } => .Err(BrowserError.TargetNotFound { message }),
+            BrowserError.NoCookie => .Err(BrowserError.NoCookie),
+            BrowserError.NoWorkspaces => .Err(BrowserError.NoWorkspaces),
+            BrowserError.BrowserClosed => .Err(BrowserError.BrowserClosed),
+            BrowserError.CaptureTimeout { timeout_ms } => .Err(BrowserError.CaptureTimeout { timeout_ms }),
+            BrowserError.Cdp { message } => .Err(BrowserError.Cdp { message }),
+            BrowserError.Io { message } => .Err(BrowserError.Io { message }),
+        }
+        match rm_res {
+            .Ok(removed) => {
+                browser_removed = removed
+                if !removed {
+                    let still_exists: bool = try {
+                        std.sys.Fs.exists(prof_dir)?
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if still_exists {
+                        warning = .Some(
+                            "Browser profile directory '${tildify(prof_dir, home)}' was not created by ${CLI_NAME} and was left intact.",
+                        )
+                    }
+                }
+            }
+            .Err(berr) => fail map_browser_error(berr, home),
+        }
+    }
+
+    if args.json {
+        return emit_json_stdout(AuthLogoutJson {
+            cleared_workspaces: cleared,
+            browser_session_removed: browser_removed,
+            warning,
+        })
+    }
+    if warning is .Some(w) {
+        std.sys.Stdio.eprintln("Warning: ${redact_text(w)}")
+    }
+    write_stdout_text("Logged out (${cleared} workspace(s) cleared).\n")
+}
+
+priv fn handle_conversations_list(
+    args: ConversationsListArgs,
+    lim: SlackRateLimiter,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, SecretStoreRouter } fails { SlackError } {
+    if args.limit == 0u64 {
+        fail SlackError.invalid_input("--limit must be greater than 0.")
+    }
+    let active = resolve_active_client(args.workspace)?
+    let resp = active.client.conversations_list(
+        lim,
+        args.types,
+        args.limit,
+        args.exclude_archived,
+        args.cursor,
+    )?
+    let channels = j_array(resp, "channels")
+    let dm_users: Vec<str> = []
+    for i in 0u64..channels.len() {
+        let ch = channels[i]
+        if j_bool(ch, "is_im") {
+            if j_non_empty_str(ch, "user") is .Some(uid) {
+                dm_users.push(uid)
+            }
+        }
+    }
+    let users = enrich_users(active.client, lim, dm_users)
+    let next_cursor: Option<str> = match resp.get_view("response_metadata") {
+        .Some(rm) => j_non_empty_str(rm, "next_cursor"),
+        .None => .None,
+    }
+
+    if args.json {
+        return emit_json_stdout(ConversationsListJson {
+            conversation_count: channels.len(),
+            conversations: channels,
+            users,
+            next_cursor,
+        })
+    }
+    if channels.is_empty() {
+        return write_stdout_text("No conversations found.\n")
+    }
+    let out: str = ""
+    for i in 0u64..channels.len() {
+        let ch = channels[i]
+        let id = j_str(ch, "id") ?? "-"
+        let label = if j_bool(ch, "is_im") {
+            user_display_label(users.view_of(), j_non_empty_str(ch, "user"), .None)
+        } else {
+            let name = j_str(ch, "name") ?? id
+            "#${name}"
+        }
+        let kind = if j_bool(ch, "is_im") {
+            "im"
+        } else if j_bool(ch, "is_mpim") {
+            "mpim"
+        } else if j_bool(ch, "is_private") {
+            "private"
+        } else {
+            "public"
+        }
+        out.push("${id}  ${label}  (${kind})\n")
+    }
+    if next_cursor is .Some(cur) {
+        out.push("Next cursor: ${cur}\n")
+    }
+    write_stdout_text(out)
+}
+
+priv fn resolve_self_ids(
+    active: ActiveClient,
+    lim: SlackRateLimiter,
+) -> (Option<str>, Option<str>) needs { http.Client, std.sys.Clock } fails { SlackError } {
+    if active.user_id is .Some(uid) && !active.is_bot_token {
+        return (.Some(uid.clone()), .None)
+    }
+    let auth_res = active.client.auth_test(lim)?
+    let uid: Option<str> = if auth_res.user_id.is_empty() { .None } else { .Some(auth_res.user_id) }
+    (uid, auth_res.bot_id)
+}
+
+priv fn process_messages_page(
+    active: ActiveClient,
+    lim: SlackRateLimiter,
+    channel: str,
+    thread_ts_out: Option<str>,
+    resp: std.json.Value,
+    reverse_raw: bool,
+    oldest: Option<str>,
+    exclude_replies: bool,
+    exclude_self: bool,
+) -> MessagesPageJson needs { http.Client, std.sys.Clock } fails { SlackError } {
+    let raw = j_array(resp, "messages")
+    let ordered: Vec<std.json.Value> = []
+    if reverse_raw {
+        let i = raw.len()
+        while i > 0u64 {
+            i = i - 1u64
+            ordered.push(raw[i].clone())
+        }
+    } else {
+        for i in 0u64..raw.len() {
+            ordered.push(raw[i].clone())
+        }
+    }
+
+    // 1. Compute next_oldest BEFORE any filtering across raw messages and input oldest.
+    let next_oldest: Option<str> = oldest.clone()
+    for i in 0u64..ordered.len() {
+        if j_non_empty_str(ordered[i], "ts") is .Some(ts) {
+            match next_oldest {
+                .None => {
+                    next_oldest = .Some(ts)
+                }
+                .Some(cur_max) => {
+                    if compare_slack_ts(ts, cur_max) > 0i32 {
+                        next_oldest = .Some(ts)
+                    }
+                }
+            }
+        }
+    }
+
+    let has_more = j_bool(resp, "has_more")
+
+    // 2. Resolve self identity only when --exclude-self is requested.
+    let (self_uid, self_bid): (Option<str>, Option<str>) = if exclude_self {
+        resolve_self_ids(active, lim)?
+    } else {
+        (.None, .None)
+    }
+
+    // 3. Apply strict `> oldest`, optional `--exclude-replies`, and optional `--exclude-self`.
+    let filtered: Vec<std.json.Value> = []
+    let author_ids: Vec<str> = []
+    for i in 0u64..ordered.len() {
+        let msg = ordered[i]
+        let msg_ts = j_non_empty_str(msg, "ts")
+        if oldest is .Some(o) {
+            match msg_ts {
+                .Some(ts) => {
+                    if compare_slack_ts(ts, o) <= 0i32 {
+                        continue
+                    }
+                }
+                .None => continue,
+            }
+        }
+        if exclude_replies {
+            if j_non_empty_str(msg, "thread_ts") is .Some(tts) {
+                match msg_ts {
+                    .Some(ts) => {
+                        if tts != ts {
+                            continue
+                        }
+                    }
+                    .None => continue,
+                }
+            }
+        }
+        if exclude_self {
+            let msg_user = j_non_empty_str(msg, "user")
+            let msg_bot = j_non_empty_str(msg, "bot_id")
+            if self_uid is .Some(su) && msg_user is .Some(mu) && mu == su {
+                continue
+            }
+            if self_bid is .Some(sb) && msg_bot is .Some(mb) && mb == sb {
+                continue
+            }
+        }
+        if j_non_empty_str(msg, "user") is .Some(uid) {
+            author_ids.push(uid)
+        }
+        filtered.push(msg.clone())
+    }
+
+    // 4. Enrich unique authors using the shared rate limiter.
+    let users = enrich_users(active.client, lim, author_ids)
+
+    MessagesPageJson {
+        channel_id: channel.clone(),
+        thread_ts: thread_ts_out.clone(),
+        message_count: filtered.len(),
+        next_oldest,
+        has_more,
+        messages: filtered,
+        users,
+    }
+}
+
+priv fn emit_messages_page(page: MessagesPageJson, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        return emit_json_stdout(page)
+    }
+    if page.messages.is_empty() {
+        return write_stdout_text("No messages in ${page.channel_id}.\n")
+    }
+    let out: str = ""
+    for i in 0u64..page.messages.len() {
+        out.push(format_message_line(page.messages[i], page.users.view_of()))
+    }
+    if page.has_more {
+        if page.next_oldest is .Some(no) {
+            out.push("More messages available (next --oldest ${no}).\n")
+        }
+    }
+    write_stdout_text(out)
+}
+
+priv fn handle_conversations_history(
+    args: ConversationsHistoryArgs,
+    lim: SlackRateLimiter,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, SecretStoreRouter } fails { SlackError } {
+    let channel = args.channel.trim()
+    if channel.is_empty() {
+        fail SlackError.invalid_input("Channel ID must not be empty.")
+    }
+    if args.limit == 0u64 {
+        fail SlackError.invalid_input("--limit must be greater than 0.")
+    }
+    let oldest = normalize_bound_ts(args.oldest, "oldest")?
+    let latest = normalize_bound_ts(args.latest, "latest")?
+    let active = resolve_active_client(args.workspace)?
+    let resp = active.client.conversations_history(lim, channel, args.limit, oldest, latest)?
+    let page = process_messages_page(
+        active,
+        lim,
+        channel,
+        .None,
+        resp,
+        true,
+        oldest,
+        args.exclude_replies,
+        args.exclude_self,
+    )?
+    emit_messages_page(page, args.json)
+}
+
+priv fn handle_conversations_thread(
+    args: ConversationsThreadArgs,
+    lim: SlackRateLimiter,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, SecretStoreRouter } fails { SlackError } {
+    let channel = args.channel.trim()
+    if channel.is_empty() {
+        fail SlackError.invalid_input("Channel ID must not be empty.")
+    }
+    if args.limit == 0u64 {
+        fail SlackError.invalid_input("--limit must be greater than 0.")
+    }
+    let norm_thread_ts = require_normalized_ts(args.thread_ts, "thread_ts")?
+    let oldest = normalize_bound_ts(args.oldest, "oldest")?
+    let latest = normalize_bound_ts(args.latest, "latest")?
+    let active = resolve_active_client(args.workspace)?
+    let resp = active.client.conversations_replies(
+        lim,
+        channel,
+        norm_thread_ts,
+        args.limit,
+        oldest,
+        latest,
+    )?
+    let resolved_parent: str = match resp.get_view("messages") {
+        .Some(msgs) => match msgs.at_view(0u64) {
+            .Some(first) => j_non_empty_str(first, "thread_ts") ?? (j_non_empty_str(first, "ts") ?? norm_thread_ts),
+            .None => norm_thread_ts,
+        },
+        .None => norm_thread_ts,
+    }
+    let page = process_messages_page(
+        active,
+        lim,
+        channel,
+        .Some(resolved_parent),
+        resp,
+        false,
+        oldest,
+        false,
+        args.exclude_self,
+    )?
+    emit_messages_page(page, args.json)
+}
+
+priv fn handle_messages_get(
+    args: MessagesGetArgs,
+    lim: SlackRateLimiter,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, SecretStoreRouter } fails { SlackError } {
+    let channel = args.channel.trim()
+    if channel.is_empty() {
+        fail SlackError.invalid_input("Channel ID must not be empty.")
+    }
+    let norm_ts = require_normalized_ts(args.ts, "timestamp")?
+    let active = resolve_active_client(args.workspace)?
+    let msg = active.client.fetch_message(lim, channel, norm_ts)?
+    let author_ids: Vec<str> = []
+    if j_non_empty_str(msg, "user") is .Some(uid) {
+        author_ids.push(uid)
+    }
+    let users = enrich_users(active.client, lim, author_ids)
+    if args.json {
+        return emit_json_stdout(MessageGetJson {
+            channel_id: channel,
+            message: msg,
+            users,
+        })
+    }
+    write_stdout_text(format_message_line(msg, users.view_of()))
+}
+
+priv fn handle_messages_send(
+    args: MessagesSendArgs,
+    lim: SlackRateLimiter,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, SecretStoreRouter } fails { SlackError } {
+    let channel = args.channel.trim()
+    if channel.is_empty() {
+        fail SlackError.invalid_input("Channel ID must not be empty.")
+    }
+    if args.message.trim().is_empty() {
+        fail SlackError.invalid_input("Message text must not be empty.")
+    }
+    let active = resolve_active_client(args.workspace)?
+    let resp = active.client.chat_post_message(lim, channel, args.message, .None, false)?
+    let channel_id = j_non_empty_str(resp, "channel") ?? channel
+    let ts = j_str(resp, "ts") ?? ""
+    if args.json {
+        let permalink: Option<str> = if !ts.is_empty() {
+            active.client.chat_get_permalink(lim, channel_id, ts)
+        } else {
+            .None
+        }
+        return emit_json_stdout(MessageSendJson { channel_id, ts, permalink })
+    }
+    write_stdout_text("Sent message to ${channel_id} (ts: ${ts}).\n")
+}
+
+priv fn handle_messages_reply(
+    args: MessagesReplyArgs,
+    lim: SlackRateLimiter,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, SecretStoreRouter } fails { SlackError } {
+    let channel = args.channel.trim()
+    if channel.is_empty() {
+        fail SlackError.invalid_input("Channel ID must not be empty.")
+    }
+    let norm_thread_ts = require_normalized_ts(args.thread_ts, "thread_ts")?
+    if args.message.trim().is_empty() {
+        fail SlackError.invalid_input("Message text must not be empty.")
+    }
+    let active = resolve_active_client(args.workspace)?
+    let resp = active.client.chat_post_message(
+        lim,
+        channel,
+        args.message,
+        .Some(norm_thread_ts.clone()),
+        args.broadcast,
+    )?
+    let channel_id = j_non_empty_str(resp, "channel") ?? channel
+    let ts = j_str(resp, "ts") ?? ""
+    if args.json {
+        let permalink: Option<str> = if !ts.is_empty() {
+            active.client.chat_get_permalink(lim, channel_id, ts)
+        } else {
+            .None
+        }
+        return emit_json_stdout(MessageReplyJson {
+            channel_id,
+            thread_ts: norm_thread_ts,
+            ts,
+            permalink,
+        })
+    }
+    write_stdout_text("Replied in ${channel_id} thread ${norm_thread_ts} (ts: ${ts}).\n")
+}
+
+priv fn handle_messages_edit(
+    args: MessagesEditArgs,
+    lim: SlackRateLimiter,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, SecretStoreRouter } fails { SlackError } {
+    let channel = args.channel.trim()
+    if channel.is_empty() {
+        fail SlackError.invalid_input("Channel ID must not be empty.")
+    }
+    let norm_ts = require_normalized_ts(args.ts, "timestamp")?
+    if args.message.trim().is_empty() {
+        fail SlackError.invalid_input("Message text must not be empty.")
+    }
+    let active = resolve_active_client(args.workspace)?
+    let resp = active.client.chat_update(lim, channel, norm_ts, args.message)?
+    let channel_id = j_non_empty_str(resp, "channel") ?? channel
+    let ts = j_non_empty_str(resp, "ts") ?? norm_ts
+    if args.json {
+        return emit_json_stdout(MessageEditJson { channel_id, ts })
+    }
+    write_stdout_text("Edited message in ${channel_id} (ts: ${ts}).\n")
+}
+
+priv fn handle_messages_delete(
+    args: MessagesDeleteArgs,
+    lim: SlackRateLimiter,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, SecretStoreRouter } fails { SlackError } {
+    let channel = args.channel.trim()
+    if channel.is_empty() {
+        fail SlackError.invalid_input("Channel ID must not be empty.")
+    }
+    let norm_ts = require_normalized_ts(args.ts, "timestamp")?
+    if !args.yes {
+        fail SlackError.confirmation_required(
+            "Deleting message ${norm_ts} in ${channel} requires --yes.",
+        )
+    }
+    let active = resolve_active_client(args.workspace)?
+    let res = active.client.chat_delete(lim, channel, norm_ts)?
+    if args.json {
+        return emit_json_stdout(res)
+    }
+    if res.already_deleted {
+        return write_stdout_text("Message ${res.ts} in ${res.channel_id} was already deleted.\n")
+    }
+    write_stdout_text("Deleted message ${res.ts} in ${res.channel_id}.\n")
+}
+
+priv fn handle_messages_react(
+    args: MessagesReactArgs,
+    lim: SlackRateLimiter,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, SecretStoreRouter } fails { SlackError } {
+    let channel = args.channel.trim()
+    if channel.is_empty() {
+        fail SlackError.invalid_input("Channel ID must not be empty.")
+    }
+    let norm_ts = require_normalized_ts(args.ts, "timestamp")?
+    let emoji = strip_emoji_colons(args.emoji)?
+    let active = resolve_active_client(args.workspace)?
+    let _ = active.client.reactions_add(lim, channel, norm_ts, emoji)?
+    if args.json {
+        return emit_json_stdout(MessageReactJson {
+            channel_id: channel,
+            ts: norm_ts,
+            emoji,
+        })
+    }
+    write_stdout_text("Added :${emoji}: reaction to ${norm_ts} in ${channel}.\n")
+}
+
+priv fn handle_search_messages(
+    args: SearchMessagesArgs,
+    lim: SlackRateLimiter,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, SecretStoreRouter } fails { SlackError } {
+    if args.limit == 0u64 {
+        fail SlackError.invalid_input("--limit must be greater than 0.")
+    }
+    if args.page == 0u64 {
+        fail SlackError.invalid_input("--page must be greater than 0.")
+    }
+    if args.sort != "score" && args.sort != "timestamp" {
+        fail SlackError.invalid_input("Invalid --sort '${redact_text(args.sort)}'. Expected 'score' or 'timestamp'.")
+    }
+    if args.sort_dir != "asc" && args.sort_dir != "desc" {
+        fail SlackError.invalid_input("Invalid --sort-dir '${redact_text(args.sort_dir)}'. Expected 'asc' or 'desc'.")
+    }
+
+    let parts: Vec<str> = []
+    if args.query is .Some(q) {
+        let qt = q.trim()
+        if !qt.is_empty() {
+            parts.push(qt)
+        }
+    }
+    if args.in_channel is .Some(ch) {
+        let cht = ch.trim()
+        if !cht.is_empty() {
+            parts.push("in:${cht}")
+        }
+    }
+    if args.from_user is .Some(u) {
+        let ut = u.trim()
+        if !ut.is_empty() {
+            parts.push("from:${ut}")
+        }
+    }
+    let full_query: str = ""
+    for i in 0u64..parts.len() {
+        if i > 0u64 {
+            full_query.push(" ")
+        }
+        full_query.push(parts[i])
+    }
+    if full_query.is_empty() {
+        fail SlackError.invalid_input(
+            "Search query must not be empty. Provide a query or --in / --from filters.",
+        )
+    }
+
+    let active = resolve_active_client(args.workspace)?
+    let resp = active.client.search_messages(
+        lim,
+        full_query,
+        args.limit,
+        args.page,
+        args.sort,
+        args.sort_dir,
+    )?
+
+    let matches: Vec<std.json.Value> = match resp.get_view("messages") {
+        .Some(m) => j_array(m, "matches"),
+        .None => [],
+    }
+    let total: u64 = match resp.get_view("messages") {
+        .Some(m) => {
+            let direct = j_u64(m, "total")
+            let from_paging: Option<u64> = match m.get_view("paging") {
+                .Some(p) => j_u64(p, "total"),
+                .None => .None,
+            }
+            let from_pagination: Option<u64> = match m.get_view("pagination") {
+                .Some(p) => j_u64(p, "total_count"),
+                .None => .None,
+            }
+            direct ?? (from_paging ?? (from_pagination ?? matches.len()))
+        }
+        .None => 0u64,
+    }
+    let page_num: u64 = match resp.get_view("messages") {
+        .Some(m) => {
+            let from_paging: Option<u64> = match m.get_view("paging") {
+                .Some(p) => j_u64(p, "page"),
+                .None => .None,
+            }
+            let from_pagination: Option<u64> = match m.get_view("pagination") {
+                .Some(p) => j_u64(p, "page"),
+                .None => .None,
+            }
+            from_paging ?? (from_pagination ?? args.page)
+        }
+        .None => args.page,
+    }
+    let pages: u64 = match resp.get_view("messages") {
+        .Some(m) => {
+            let from_paging: Option<u64> = match m.get_view("paging") {
+                .Some(p) => j_u64(p, "pages"),
+                .None => .None,
+            }
+            let from_pagination: Option<u64> = match m.get_view("pagination") {
+                .Some(p) => j_u64(p, "page_count"),
+                .None => .None,
+            }
+            from_paging ?? (from_pagination ?? (if total == 0u64 { 0u64 } else { 1u64 }))
+        }
+        .None => 0u64,
+    }
+
+    if args.json {
+        return emit_json_stdout(SearchMessagesJson {
+            query: full_query,
+            total,
+            page: page_num,
+            pages,
+            matches,
+        })
+    }
+    if matches.is_empty() {
+        return write_stdout_text("No matching messages for '${full_query}'.\n")
+    }
+    let out: str = "Found ${total} message(s) (page ${page_num}/${pages}):\n"
+    for i in 0u64..matches.len() {
+        let item = matches[i]
+        let ch_name = match item.get_view("channel") {
+            .Some(ch) => j_non_empty_str(ch, "name") ?? (j_non_empty_str(ch, "id") ?? "-"),
+            .None => "-",
+        }
+        let ts = j_str(item, "ts") ?? "-"
+        let user = j_non_empty_str(item, "username") ?? (j_non_empty_str(item, "user") ?? "unknown")
+        let text = j_str(item, "text") ?? ""
+        out.push("[#${ch_name} ${ts}] ${user}: ${text}\n")
+    }
+    write_stdout_text(out)
+}
+
+// ============================================================================
+// 6. Top-Level CLI Dispatch & Entrypoints
+// ============================================================================
+
+priv fn cli_wants_json(cmd: Cli) -> bool {
+    match cmd {
+        .Auth(.Login(a)) => a.json,
+        .Auth(.LoginAuto(a)) => a.json,
+        .Auth(.Whoami(a)) => a.json,
+        .Auth(.List(a)) => a.json,
+        .Auth(.Use(a)) => a.json,
+        .Auth(.Logout(a)) => a.json,
+        .Conversations(.List(a)) => a.json,
+        .Conversations(.History(a)) => a.json,
+        .Conversations(.Thread(a)) => a.json,
+        .Messages(.Get(a)) => a.json,
+        .Messages(.Send(a)) => a.json,
+        .Messages(.Reply(a)) => a.json,
+        .Messages(.Edit(a)) => a.json,
+        .Messages(.Delete(a)) => a.json,
+        .Messages(.React(a)) => a.json,
+        .Search(.Messages(a)) => a.json,
+    }
+}
+
+priv fn dispatch_cli(
+    cmd: Cli,
+    lim: SlackRateLimiter,
+) -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Stdio,
+        std.sys.Clock,
+        PrivateFileIo,
+        http.Client,
+        SecretStoreRouter,
+        AutoLoginRunner,
+    }
+    fails { SlackError } {
+    match cmd {
+        .Auth(.Login(a)) => handle_auth_login(a, lim)?,
+        .Auth(.LoginAuto(a)) => handle_auth_login_auto(a, lim)?,
+        .Auth(.Whoami(a)) => handle_auth_whoami(a, lim)?,
+        .Auth(.List(a)) => handle_auth_list(a, lim)?,
+        .Auth(.Use(a)) => handle_auth_use(a)?,
+        .Auth(.Logout(a)) => handle_auth_logout(a)?,
+        .Conversations(.List(a)) => handle_conversations_list(a, lim)?,
+        .Conversations(.History(a)) => handle_conversations_history(a, lim)?,
+        .Conversations(.Thread(a)) => handle_conversations_thread(a, lim)?,
+        .Messages(.Get(a)) => handle_messages_get(a, lim)?,
+        .Messages(.Send(a)) => handle_messages_send(a, lim)?,
+        .Messages(.Reply(a)) => handle_messages_reply(a, lim)?,
+        .Messages(.Edit(a)) => handle_messages_edit(a, lim)?,
+        .Messages(.Delete(a)) => handle_messages_delete(a, lim)?,
+        .Messages(.React(a)) => handle_messages_react(a, lim)?,
+        .Search(.Messages(a)) => handle_search_messages(a, lim)?,
+    }
+}
+
+/// Parses `args` with `cli.parse_versioned`, handles `--help`/`--version` (exit 0) and
+/// parse errors (exit 2, JSON error on stderr if `--json` present), and dispatches commands
+/// against ambient `SecretStoreRouter` and `AutoLoginRunner`.
+pub fn run_cli_with_router(
+    args: Vec<str>,
+    lim: SlackRateLimiter,
+) -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Stdio,
+        std.sys.Clock,
+        PrivateFileIo,
+        http.Client,
+        SecretStoreRouter,
+        AutoLoginRunner,
+    } {
+    let want_json_raw = raw_args_want_json(args)
+    let parse_res: Result<Cli, cli.Usage> = try {
+        .Ok(cli.parse_versioned<Cli>(CLI_NAME, CLI_VERSION, args)?)
+    } catch {
+        u => .Err(u),
+    }
+    let parsed = match move parse_res {
+        .Ok(c) => c,
+        .Err(usage) => {
+            match usage.kind {
+                cli.UsageKind.Help { .. }
+                | cli.UsageKind.Version
+                | cli.UsageKind.Completion { .. } => {
+                    return write_stdout_text(usage.message)
+                }
+                cli.UsageKind.Error { .. } => {
+                    if want_json_raw {
+                        let err = SlackError.invalid_input(usage.message.trim())
+                        std.sys.Stdio.eprintln(render_json_error(err))
+                    } else {
+                        std.sys.Stdio.eprintln(usage.message.trim_end())
+                    }
+                    return 2u8
+                }
+            }
+        }
+    }
+
+    let json = cli_wants_json(parsed)
+    try {
+        dispatch_cli(parsed, lim)?
+    } catch {
+        err => emit_cli_error(err, json),
+    }
+}
+
+/// Offline-testable CLI entrypoint using an ambient `SecretStore` (e.g. `SecretStore.Memory`).
+priv fn run_cli_with_store(
+    args: Vec<str>,
+    lim: SlackRateLimiter,
+) -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Stdio,
+        std.sys.Clock,
+        PrivateFileIo,
+        SecretStore,
+        http.Client,
+    } {
+    provide { SecretStoreRouter.Ambient, AutoLoginRunner.Unavailable } {
+        run_cli_with_router(args, lim)
+    }
+}
+
+/// Live CLI entrypoint wiring dynamic `SecretStore.File` / `SecretStore.Keychain` routing
+/// and live Chromium + CDP `auth login-auto` execution.
+pub fn run_live_cli(args: Vec<str>) -> u8
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Stdio,
+        std.sys.Clock,
+        std.sys.Process,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Random,
+        std.sys.TlsRoots,
+        std.tasks.Tasks,
+        http.HostLookup,
+        tls.Tls,
+        PrivateFileIo,
+        http.Client,
+    } {
+    let lim = SlackRateLimiter.default()
+    defer SlackRateLimiter.close(move lim)
+    provide { SecretStoreRouter.Live, AutoLoginRunner.Live } {
+        run_cli_with_router(args, lim)
+    }
+}

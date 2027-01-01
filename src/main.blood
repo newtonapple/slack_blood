@@ -1,5 +1,30 @@
 namespace slack_blood
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("slack-blood 0.1.0\n")?
+priv fn collect_argv() -> Vec<str> needs { std.sys.Env } {
+    let args: Vec<str> = []
+    let i: u64 = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => {
+                args.push(a)
+                i = i + 1u64
+            }
+            .None => break,
+        }
+    }
+    args
+}
+
+pub fn main() -> u8 {
+    provide {
+        http.Client.Host,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        std.os.Libc,
+        PrivateFileIo.Live,
+    } {
+        std.sys.Process.ignore_sigpipe()
+        let args = collect_argv()
+        run_live_cli(args)
+    }
 }
