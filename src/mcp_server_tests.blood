@@ -233,9 +233,9 @@ priv fn mcp_test_parse_tool_text_json(
 // 1. Catalog Validation & tools/list
 // ============================================================================
 
-test "mcp: build_mcp_catalog validates and tools/list exposes all 20 tools" {
+test "mcp: build_mcp_catalog validates and tools/list exposes all 30 tools" {
     let catalog = build_mcp_catalog()?
-    assert catalog.tools().len() == 20u64
+    assert catalog.tools().len() == 30u64
 
     let cfg = http.ClientStubConfig { default_reply: .None }
     provide {
@@ -281,30 +281,63 @@ test "mcp: build_mcp_catalog validates and tools/list exposes all 20 tools" {
             assert false
             return
         }
-        assert tools_arr.len() == 20u64
+        assert tools_arr.len() == 30u64
 
         let expected: Vec<str> = [
+            "slack_guide",
             "slack_auth_whoami",
             "slack_conversations_list",
             "slack_conversations_history",
             "slack_conversations_thread",
             "slack_conversations_unread",
+            "slack_conversations_watch",
+            "slack_conversations_mark_read",
             "slack_messages_get",
             "slack_messages_send",
             "slack_messages_reply",
             "slack_messages_edit",
             "slack_messages_delete",
             "slack_messages_react",
+            "slack_messages_unreact",
             "slack_messages_draft",
             "slack_messages_list_drafts",
+            "slack_messages_send_draft",
             "slack_messages_delete_draft",
             "slack_search_messages",
+            "slack_search_channels",
+            "slack_search_people",
             "slack_users_list",
             "slack_users_info",
+            "slack_team_info",
+            "slack_files_list",
             "slack_files_info",
+            "slack_files_read",
             "slack_files_download",
             "slack_files_upload",
         ]
+        let read_tools_with_fields = Set.new<str>()
+        let fields_tool_names: Vec<str> = [
+            "slack_conversations_list",
+            "slack_conversations_history",
+            "slack_conversations_thread",
+            "slack_conversations_unread",
+            "slack_conversations_watch",
+            "slack_messages_get",
+            "slack_messages_list_drafts",
+            "slack_search_messages",
+            "slack_search_channels",
+            "slack_search_people",
+            "slack_users_list",
+            "slack_users_info",
+            "slack_team_info",
+            "slack_files_list",
+            "slack_files_info",
+            "slack_files_read",
+        ]
+        for i in 0u64..fields_tool_names.len() {
+            read_tools_with_fields.insert(fields_tool_names[i].clone())
+        }
+
         let seen = Set.new<str>()
         for i in 0u64..tools_arr.len() {
             let .Some(tool) = tools_arr.at_view(i) else {
@@ -318,16 +351,42 @@ test "mcp: build_mcp_catalog validates and tools/list exposes all 20 tools" {
             let name = name_val.as_str() ?? ""
             seen.insert(name.clone())
 
-            // Every tool must expose valid object inputSchema with optional workspace param.
+            // Every tool must expose valid object inputSchema.
             let .Some(schema) = tool.get_view("inputSchema") else {
                 assert false
                 return
             }
             assert schema.get_view("type") is .Some(st) && st.as_str() == .Some("object")
-            assert schema.get_view("properties") is .Some(props)
-                && props.get_view("workspace") is .Some(ws_prop)
-                && ws_prop.get_view("type") is .Some(wt)
-                && wt.as_str() == .Some("string")
+            let .Some(props) = schema.get_view("properties") else {
+                assert false
+                return
+            }
+            if name == "slack_guide" {
+                assert props.get_view("topic") is .Some(tp)
+                    && tp.get_view("type") is .Some(tt)
+                    && tt.as_str() == .Some("string")
+                assert tool.get_view("annotations") is .Some(ann)
+                    && ann.get_view("readOnlyHint") is .Some(ro)
+                    && ro.as_bool() == .Some(true)
+                    && ann.get_view("openWorldHint") is .Some(ow)
+                    && ow.as_bool() == .Some(false)
+            } else {
+                assert props.get_view("workspace") is .Some(ws_prop)
+                    && ws_prop.get_view("type") is .Some(wt)
+                    && wt.as_str() == .Some("string")
+            }
+            if read_tools_with_fields.contains(name) {
+                assert props.get_view("fields") is .Some(fp)
+                    && fp.get_view("type") is .Some(ft)
+                    && ft.as_str() == .Some("string")
+            }
+            if name == "slack_conversations_list"
+                || name == "slack_search_channels"
+                || name == "slack_team_info" {
+                assert props.get_view("team_id") is .Some(tip)
+                    && tip.get_view("type") is .Some(tit)
+                    && tit.as_str() == .Some("string")
+            }
 
             if name == "slack_auth_whoami" {
                 assert tool.get_view("annotations") is .Some(ann)
@@ -1494,5 +1553,1036 @@ test "mcp: unknown tool, malformed args, and secret redaction keep server loop a
         let (err6, p6) = mcp_test_parse_tool_text_json(lines[5u64])?
         assert !err6
         assert p6.get_view("workspace_id") is .Some(w6) && w6.as_str() == .Some("TACME0001")
+    }
+}
+
+// ============================================================================
+// 9. Local Offline Guide Tool (`slack_guide`)
+// ============================================================================
+
+test "mcp: slack_guide returns overview, topic list, specific topics, and invalid_input offline with 0 HTTP calls" {
+    let cfg = http.ClientStubConfig { default_reply: .None }
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        RefreshLockIo.Mem,
+        McpTestNoopRefreshHooks,
+        http.Client.Stub(move cfg),
+    } {
+        // Deliberately configure NO workspace and NO env token!
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_empty_guide")
+
+        std.sys.Stdio.Capture.feed_text(mcp_test_init_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_initialized_line())
+        // id=2: omitted topic -> overview
+        std.sys.Stdio.Capture.feed_text(mcp_test_tool_call_line(2u64, "slack_guide", "{}"))
+        // id=3: topic="list" -> all 12 topics
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(3u64, "slack_guide", r#"{"topic":"list"}"#),
+        )
+        // id=4: specific topic case-insensitive + trimmed
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(4u64, "slack_guide", r#"{"topic":"  FIELDS  "}"#),
+        )
+        // id=5: unknown topic -> invalid_input mentioning topic: "list"
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(5u64, "slack_guide", r#"{"topic":"nonexistent_xyz"}"#),
+        )
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        assert run_mcp_stdio_server(lim, refresher) == 0u8
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 5u64
+
+        let (e2, r2) = mcp_test_parse_tool_text_json(lines[1u64])?
+        assert !e2
+        assert r2.get_view("topic") is .Some(t2) && t2.as_str() == .Some("overview")
+        assert r2.get_view("content") is .Some(c2)
+            && c2.as_str() is .Some(body2)
+            && body2.contains("slack-blood guide")
+
+        let (e3, r3) = mcp_test_parse_tool_text_json(lines[2u64])?
+        assert !e3
+        assert r3.get_view("topics") is .Some(ts3) && ts3.len() == 12u64
+            && ts3.at_view(0u64) is .Some(first3)
+            && first3.get_view("name") is .Some(n3)
+            && n3.as_str() == .Some("overview")
+
+        let (e4, r4) = mcp_test_parse_tool_text_json(lines[3u64])?
+        assert !e4
+        assert r4.get_view("topic") is .Some(t4) && t4.as_str() == .Some("fields")
+        assert r4.get_view("content") is .Some(c4)
+            && c4.as_str() is .Some(body4)
+            && body4.contains("list_key")
+
+        let (e5, r5) = mcp_test_parse_tool_text_json(lines[4u64])?
+        assert e5
+        assert r5.get_view("error") is .Some(eo5)
+            && eo5.get_view("code") is .Some(code5)
+            && code5.as_str() == .Some("invalid_input")
+            && eo5.get_view("message") is .Some(m5)
+            && m5.as_str() is .Some(msg5)
+            && msg5.contains("topic: \"list\"")
+
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+// ============================================================================
+// 10. Fields Projection Across Read Tools & Invalid Fields Fail-Fast
+// ============================================================================
+
+test "mcp: fields projection preserves envelopes, supports dot paths, and bad fields fails fast with 0 HTTP calls" {
+    let replies: Vec<http.StubReply> = [
+        // 1. slack_conversations_list (with team_id + fields)
+        mcp_test_json_reply(
+            r#"{"ok":true,"channels":[{"id":"C01234567","name":"engineering","is_channel":true,"is_im":false,"topic":{"value":"Build fast","creator":"U1"},"num_members":42}],"response_metadata":{"next_cursor":"cur_grid_2"}}"#,
+        )?,
+        // 2. slack_conversations_history (fields: ts,formatted_text,reactions.name)
+        mcp_test_json_reply(
+            r#"{"ok":true,"has_more":true,"messages":[{"ts":"1712345678.000100","user":"U01234567","text":"Shipped!","extra":"drop_me","reactions":[{"name":"rocket","count":3,"users":["U01234567"]}]}]}"#,
+        )?,
+        // 3. users.info for U01234567 during history enrichment
+        mcp_test_json_reply(
+            r#"{"ok":true,"user":{"id":"U01234567","name":"alice","real_name":"Alice"}}"#,
+        )?,
+        // 4. slack_messages_get (fields: ts,text -> projects single object at list_key="message")
+        mcp_test_json_reply(
+            r#"{"ok":true,"messages":[{"ts":"1712345678.000100","user":"U01234567","text":"Single msg","client_msg_id":"drop-uuid"}]}"#,
+        )?,
+        // 5. slack_users_info (fields: id,profile.email -> projects single object at list_key="user")
+        mcp_test_json_reply(
+            r#"{"ok":true,"user":{"id":"U01234567","name":"alice","real_name":"Alice","deleted":false,"tz":"America/Los_Angeles","profile":{"email":"alice@acme.com","phone":"555-1234"}}}"#,
+        )?,
+        // 6. slack_conversations_unread summary (fields: id,name -> projects list_key="unread_channels")
+        mcp_test_json_reply(
+            r#"{"ok":true,"channels":[{"id":"C01234567","name":"engineering","is_member":true,"is_im":false,"is_mpim":false,"is_private":false,"unread_count":2,"unread_count_display":2,"mention_count":1,"mention_count_display":1,"last_read":"1712345000.000000","latest":{"ts":"1712345678.000100"}}],"response_metadata":{"next_cursor":""}}"#,
+        )?,
+        // 7. slack_files_info (fields: id,name -> projects single object at list_key="file")
+        mcp_test_json_reply(
+            r#"{"ok":true,"file":{"id":"F01234567","name":"spec.md","mimetype":"text/markdown","size":1024}}"#,
+        )?,
+    ]
+    let cfg = http.ClientStubConfig { default_reply: .None }
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        RefreshLockIo.Mem,
+        McpTestNoopRefreshHooks,
+        http.Client.Stub(move cfg),
+        McpTestScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_fields")
+        mcp_test_seed_standard_ws(
+            "/cfg_fields",
+            "acme",
+            "TACME0001",
+            "Acme",
+            "U01234567",
+            "xoxp-fields-token",
+            .User,
+        )?
+
+        std.sys.Stdio.Capture.feed_text(mcp_test_init_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_initialized_line())
+        // id=2..5: bad fields across different read tools -> must ALL fail fast before HTTP!
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(2u64, "slack_conversations_list", r#"{"fields":""}"#),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                3u64,
+                "slack_conversations_history",
+                r#"{"channel":"C01234567","fields":"ts,,text"}"#,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(4u64, "slack_team_info", r#"{"fields":"name."}"#),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                5u64,
+                "slack_files_read",
+                r#"{"file":"F01234567","fields":".content"}"#,
+            ),
+        )
+        // id=6: slack_conversations_list with team_id + dot path fields
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                6u64,
+                "slack_conversations_list",
+                r#"{"team_id":"TGRID9999","fields":"id,name,topic.value"}"#,
+            ),
+        )
+        // id=7: slack_conversations_history with nested array dot path
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                7u64,
+                "slack_conversations_history",
+                r#"{"channel":"C01234567","fields":"ts,formatted_text,reactions.name"}"#,
+            ),
+        )
+        // id=8: slack_messages_get with fields
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                8u64,
+                "slack_messages_get",
+                r#"{"channel":"C01234567","ts":"1712345678.000100","fields":"ts,text"}"#,
+            ),
+        )
+        // id=9: slack_users_info with nested dot path
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                9u64,
+                "slack_users_info",
+                r#"{"user":"U01234567","fields":"id,profile.email"}"#,
+            ),
+        )
+        // id=10: slack_conversations_unread summary with fields
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                10u64,
+                "slack_conversations_unread",
+                r#"{"fields":"id,name"}"#,
+            ),
+        )
+        // id=11: slack_files_info with fields
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                11u64,
+                "slack_files_info",
+                r#"{"file":"F01234567","fields":"id,name"}"#,
+            ),
+        )
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        assert run_mcp_stdio_server(lim, refresher) == 0u8
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 11u64
+
+        // First 4 calls failed locally with invalid_input.
+        for idx in 1u64..5u64 {
+            let (is_err, payload) = mcp_test_parse_tool_text_json(lines[idx])?
+            assert is_err
+            assert payload.get_view("error") is .Some(eo)
+                && eo.get_view("code") is .Some(c)
+                && c.as_str() == .Some("invalid_input")
+        }
+
+        // id=6: slack_conversations_list envelope preserved, conversations trimmed
+        let (e6, r6) = mcp_test_parse_tool_text_json(lines[5u64])?
+        assert !e6
+        assert r6.get_view("conversation_count") is .Some(cc6) && cc6.as_u64() == .Some(1u64)
+        assert r6.get_view("next_cursor") is .Some(nc6) && nc6.as_str() == .Some("cur_grid_2")
+        assert r6.get_view("conversations") is .Some(cs6)
+            && cs6.at_view(0u64) is .Some(c0)
+            && c0.get_view("id") is .Some(cid0)
+            && cid0.as_str() == .Some("C01234567")
+            && c0.get_view("name") is .Some(cn0)
+            && cn0.as_str() == .Some("engineering")
+            && c0.get_view("topic") is .Some(tp0)
+            && tp0.get_view("value") is .Some(tv0)
+            && tv0.as_str() == .Some("Build fast")
+            && tp0.get_view("creator") is .None
+            && c0.get_view("num_members") is .None
+
+        // Also confirm structuredContent on JSON-RPC frame is equally projected!
+        let env6 = std.json.Value.parse(lines[5u64])?
+        assert env6.get_view("result") is .Some(res6)
+            && res6.get_view("structuredContent") is .Some(sc6)
+            && sc6.get_view("conversations") is .Some(scs6)
+            && scs6.at_view(0u64) is .Some(sc0)
+            && sc0.get_view("num_members") is .None
+
+        // id=7: slack_conversations_history envelope preserved, reactions.name dot path works
+        let (e7, r7) = mcp_test_parse_tool_text_json(lines[6u64])?
+        assert !e7
+        assert r7.get_view("channel_id") is .Some(ch7) && ch7.as_str() == .Some("C01234567")
+        assert r7.get_view("has_more") is .Some(hm7) && hm7.as_bool() == .Some(true)
+        assert r7.get_view("messages") is .Some(ms7)
+            && ms7.at_view(0u64) is .Some(m0)
+            && m0.get_view("ts") is .Some(ts0)
+            && ts0.as_str() == .Some("1712345678.000100")
+            && m0.get_view("formatted_text") is .Some(ft0)
+            && ft0.as_str() == .Some("Shipped!")
+            && m0.get_view("extra") is .None
+            && m0.get_view("reactions") is .Some(rx0)
+            && rx0.at_view(0u64) is .Some(rxItem)
+            && rxItem.get_view("name") is .Some(rn)
+            && rn.as_str() == .Some("rocket")
+            && rxItem.get_view("count") is .None
+
+        // id=8: slack_messages_get projects message object while keeping envelope keys
+        let (e8, r8) = mcp_test_parse_tool_text_json(lines[7u64])?
+        assert !e8
+        assert r8.get_view("channel_id") is .Some(ch8) && ch8.as_str() == .Some("C01234567")
+        assert r8.get_view("message") is .Some(m8)
+            && m8.get_view("ts") is .Some(t8)
+            && t8.as_str() == .Some("1712345678.000100")
+            && m8.get_view("text") is .Some(tx8)
+            && tx8.as_str() == .Some("Single msg")
+            && m8.get_view("client_msg_id") is .None
+            && m8.get_view("user") is .None
+
+        // id=9: slack_users_info projects user nested profile.email while keeping account_status
+        let (e9, r9) = mcp_test_parse_tool_text_json(lines[8u64])?
+        assert !e9
+        assert r9.get_view("account_status") is .Some(as9) && as9.as_str() == .Some("active")
+        assert r9.get_view("user") is .Some(u9)
+            && u9.get_view("id") is .Some(uid9)
+            && uid9.as_str() == .Some("U01234567")
+            && u9.get_view("profile") is .Some(p9)
+            && p9.get_view("email") is .Some(em9)
+            && em9.as_str() == .Some("alice@acme.com")
+            && p9.get_view("phone") is .None
+            && u9.get_view("tz") is .None
+
+        // id=10: slack_conversations_unread projects unread_channels elements
+        let (e10, r10) = mcp_test_parse_tool_text_json(lines[9u64])?
+        assert !e10
+        assert r10.get_view("unread_channels") is .Some(uc10)
+            && uc10.at_view(0u64) is .Some(uc0)
+            && uc0.get_view("id") is .Some(ucid0)
+            && ucid0.as_str() == .Some("C01234567")
+            && uc0.get_view("name") is .Some(ucn0)
+            && ucn0.as_str() == .Some("engineering")
+            && uc0.get_view("mention_count") is .None
+
+        // id=11: slack_files_info projects file object while preserving file_id envelope
+        let (e11, r11) = mcp_test_parse_tool_text_json(lines[10u64])?
+        assert !e11
+        assert r11.get_view("file_id") is .Some(fid11) && fid11.as_str() == .Some("F01234567")
+        assert r11.get_view("file") is .Some(f11)
+            && f11.get_view("id") is .Some(fi11)
+            && fi11.as_str() == .Some("F01234567")
+            && f11.get_view("name") is .Some(fn11)
+            && fn11.as_str() == .Some("spec.md")
+            && f11.get_view("size") is .None
+
+        // Exactly 7 HTTP calls total (0 from the 4 invalid-fields calls!),
+        // and conversations.list (index 0) forwarded team_id=TGRID9999!
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 7u64
+        assert reqs[0u64].url.contains("conversations.list")
+        assert mcp_test_req_body(reqs[0u64])?.contains("team_id=TGRID9999")
+    }
+}
+
+// ============================================================================
+// 11. Bounded Watch Tool (`slack_conversations_watch`)
+// ============================================================================
+
+test "mcp: slack_conversations_watch multi-poll advances cursor with Clock.Test, projects fields, and validates bounds before HTTP" {
+    let replies: Vec<http.StubReply> = [
+        // 1. Resolve #alerts -> conversations.list
+        mcp_test_json_reply(
+            r#"{"ok":true,"channels":[{"id":"C0ALERTS1","name":"alerts"}],"response_metadata":{"next_cursor":""}}"#,
+        )?,
+        // 2. Poll 1 (oldest=1712345000.000000) -> 2 messages (one from self U01000001, one from U02000002)
+        mcp_test_json_reply(
+            r#"{"ok":true,"messages":[{"ts":"1712345020.000000","user":"U01000001","text":"my own noise"},{"ts":"1712345010.000000","user":"U02000002","text":"Alert for <@U02000002>","extra":"trim_me"}]}"#,
+        )?,
+        // 3. Poll 2 (oldest advanced to 1712345020.000000) -> 1 new message from U02000002
+        mcp_test_json_reply(
+            r#"{"ok":true,"messages":[{"ts":"1712345030.000000","user":"U02000002","text":"Resolved in #alerts","extra":"trim_me"}]}"#,
+        )?,
+        // 4. Enrichment users.info for U02000002
+        mcp_test_json_reply(
+            r#"{"ok":true,"user":{"id":"U02000002","name":"bob","real_name":"Bob"}}"#,
+        )?,
+    ]
+    let cfg = http.ClientStubConfig { default_reply: .None }
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        RefreshLockIo.Mem,
+        McpTestNoopRefreshHooks,
+        http.Client.Stub(move cfg),
+        McpTestScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_watch")
+        mcp_test_seed_standard_ws(
+            "/cfg_watch",
+            "acme",
+            "TACME0001",
+            "Acme",
+            "U01000001",
+            "xoxp-watch-token",
+            .User,
+        )?
+
+        std.sys.Stdio.Capture.feed_text(mcp_test_init_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_initialized_line())
+        // id=2..4: out-of-bounds watch params -> fail fast before HTTP!
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                2u64,
+                "slack_conversations_watch",
+                r##"{"channel":"#alerts","interval_secs":31}"##,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                3u64,
+                "slack_conversations_watch",
+                r##"{"channel":"#alerts","max_polls":31}"##,
+            ),
+        )
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                4u64,
+                "slack_conversations_watch",
+                r##"{"channel":"#alerts","max_events":201}"##,
+            ),
+        )
+        // id=5: valid 2-poll watch with exclude_self + fields projection
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                5u64,
+                "slack_conversations_watch",
+                r##"{"channel":"#alerts","oldest":"1712345000.000000","interval_secs":3,"max_polls":2,"exclude_self":true,"fields":"ts,formatted_text"}"##,
+            ),
+        )
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        assert run_mcp_stdio_server(lim, refresher) == 0u8
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 5u64
+
+        for idx in 1u64..4u64 {
+            let (is_err, payload) = mcp_test_parse_tool_text_json(lines[idx])?
+            assert is_err
+            assert payload.get_view("error") is .Some(eo)
+                && eo.get_view("code") is .Some(c)
+                && c.as_str() == .Some("invalid_input")
+        }
+
+        let (e5, r5) = mcp_test_parse_tool_text_json(lines[4u64])?
+        assert !e5
+        assert r5.get_view("channel_id") is .Some(ch5) && ch5.as_str() == .Some("C0ALERTS1")
+        assert r5.get_view("polls") is .Some(p5) && p5.as_u64() == .Some(2u64)
+        assert r5.get_view("events_emitted") is .Some(ev5) && ev5.as_u64() == .Some(2u64)
+        assert r5.get_view("next_oldest") is .Some(no5)
+            && no5.as_str() == .Some("1712345030.000000")
+        assert r5.get_view("users") is .Some(us5) && us5.len() == 1u64
+        let .Some(msgs5) = r5.get_view("messages") else {
+            assert false
+            return
+        }
+        assert msgs5.len() == 2u64
+        assert msgs5.at_view(0u64) is .Some(m0)
+            && m0.get_view("ts") is .Some(t0)
+            && t0.as_str() == .Some("1712345010.000000")
+            && m0.get_view("formatted_text") is .Some(ft0)
+            && ft0.as_str() == .Some("Alert for @bob")
+            && m0.get_view("extra") is .None
+            && m0.get_view("user") is .None
+        assert msgs5.at_view(1u64) is .Some(m1)
+            && m1.get_view("ts") is .Some(t1)
+            && t1.as_str() == .Some("1712345030.000000")
+            && m1.get_view("formatted_text") is .Some(ft1)
+            && ft1.as_str() == .Some("Resolved in #alerts")
+
+        // Exactly 1 sleep of 3s between poll 1 and poll 2 (no trailing sleep).
+        assert std.sys.Clock.Test.reading() == 3_000_000_000u64
+
+        // Only 4 HTTP calls total (0 from invalid-bounds calls); poll 2 advanced oldest past self msg.
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4u64
+        assert reqs[1u64].url.contains("conversations.history")
+        assert mcp_test_req_body(reqs[1u64])?.contains("oldest=1712345000.000000")
+        assert reqs[2u64].url.contains("conversations.history")
+        assert mcp_test_req_body(reqs[2u64])?.contains("oldest=1712345020.000000")
+    }
+}
+
+// ============================================================================
+// 12. Mark Read, Unreact & Send Draft (Including Standard-Auth Guard)
+// ============================================================================
+
+test "mcp: mark_read, unreact, and send_draft (with browser-auth guard and unread detailed fields)" {
+    let replies: Vec<http.StubReply> = [
+        // 1. slack_conversations_mark_read (channel + ts) -> conversations.info
+        mcp_test_json_reply(
+            r#"{"ok":true,"channel":{"id":"C01234567","last_read":"1712345000.000000"}}"#,
+        )?,
+        // 2. conversations.mark
+        mcp_test_json_reply(r#"{"ok":true}"#)?,
+        // 3. slack_conversations_mark_read (message URL) -> conversations.info
+        mcp_test_json_reply(r#"{"ok":true,"channel":{"id":"C01234567","last_read":"0000000000.000000"}}"#)?,
+        // 4. conversations.mark
+        mcp_test_json_reply(r#"{"ok":true}"#)?,
+        // 5. slack_messages_unreact (:thumbsup: stripped to thumbsup) -> reactions.remove
+        mcp_test_json_reply(r#"{"ok":true}"#)?,
+        // 6. slack_messages_send_draft (browser auth) -> drafts.list
+        mcp_test_json_reply(
+            r#"{"ok":true,"drafts":[{"id":"DrSEND001","is_deleted":false,"date_created":1712345600,"blocks":[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Ship v2"}]}]}],"destinations":[{"channel_id":"C01234567"}]}]}"#,
+        )?,
+        // 7. chat.postMessage
+        mcp_test_json_reply(r#"{"ok":true,"channel":"C01234567","ts":"1712345999.000100"}"#)?,
+        // 8. chat.getPermalink
+        mcp_test_json_reply(
+            r#"{"ok":true,"permalink":"https://brw.slack.com/archives/C01234567/p1712345999000100"}"#,
+        )?,
+        // 9. drafts.delete
+        mcp_test_json_reply(r#"{"ok":true}"#)?,
+        // 10. slack_conversations_unread (include_messages=true + fields on browser auth) -> client.counts
+        mcp_test_json_reply(
+            r#"{"ok":true,"channels":[{"id":"C01234567","has_unreads":true,"mention_count":1,"last_read":"1712345000.000000","latest":"1712345999.000100"}],"ims":[],"mpims":[],"threads":{"has_unreads":false,"mention_count":0}}"#,
+        )?,
+        // 11. conversations.info for C01234567
+        mcp_test_json_reply(r#"{"ok":true,"channel":{"id":"C01234567","name":"ops"}}"#)?,
+        // 12. conversations.history for C01234567
+        mcp_test_json_reply(
+            r#"{"ok":true,"has_more":false,"messages":[{"ts":"1712345999.000100","user":"U01234567","text":"Unread ping"}]}"#,
+        )?,
+        // 13. users.info for U01234567
+        mcp_test_json_reply(
+            r#"{"ok":true,"user":{"id":"U01234567","name":"alice","real_name":"Alice"}}"#,
+        )?,
+    ]
+    let cfg = http.ClientStubConfig { default_reply: .None }
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        RefreshLockIo.Mem,
+        McpTestNoopRefreshHooks,
+        http.Client.Stub(move cfg),
+        McpTestScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_writes")
+        mcp_test_seed_standard_ws(
+            "/cfg_writes",
+            "stdws",
+            "TSTD00001",
+            "StdCo",
+            "U01234567",
+            "xoxp-std-token",
+            .User,
+        )?
+        mcp_test_seed_browser_ws(
+            "/cfg_writes",
+            "brwws",
+            "TBRW00001",
+            "BrwCo",
+            "U01234567",
+            "https://brw.slack.com",
+            "xoxc-brw-token",
+            "xoxd-brw-cookie",
+        )?
+
+        std.sys.Stdio.Capture.feed_text(mcp_test_init_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_initialized_line())
+        // id=2: send_draft on standard auth -> fails fast with unsupported_auth_type (0 HTTP)
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                2u64,
+                "slack_messages_send_draft",
+                r#"{"draft_id":"DrSEND001","workspace":"stdws"}"#,
+            ),
+        )
+        // id=3: mark_read by channel + ts
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                3u64,
+                "slack_conversations_mark_read",
+                r#"{"channel":"C01234567","ts":"1712345678.000100","workspace":"stdws"}"#,
+            ),
+        )
+        // id=4: mark_read by message permalink URL
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                4u64,
+                "slack_conversations_mark_read",
+                r#"{"channel":"https://brw.slack.com/archives/C01234567/p1712345679000200","workspace":"brwws"}"#,
+            ),
+        )
+        // id=5: unreact with surrounding colons
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                5u64,
+                "slack_messages_unreact",
+                r#"{"channel":"https://brw.slack.com/archives/C01234567/p1712345679000200","emoji":":thumbsup:","workspace":"brwws"}"#,
+            ),
+        )
+        // id=6: send_draft on browser auth -> succeeds
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                6u64,
+                "slack_messages_send_draft",
+                r#"{"draft_id":"DrSEND001","workspace":"brwws"}"#,
+            ),
+        )
+        // id=7: conversations_unread include_messages=true with fields projection (list_key="channels")
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                7u64,
+                "slack_conversations_unread",
+                r#"{"include_messages":true,"fields":"channel.name,messages.text","workspace":"brwws"}"#,
+            ),
+        )
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        assert run_mcp_stdio_server(lim, refresher) == 0u8
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 7u64
+
+        // id=2: standard-auth guard rejected send_draft
+        let (e2, r2) = mcp_test_parse_tool_text_json(lines[1u64])?
+        assert e2
+        assert r2.get_view("error") is .Some(eo2)
+            && eo2.get_view("code") is .Some(c2)
+            && c2.as_str() == .Some("unsupported_auth_type")
+
+        // id=3: mark_read returned previous_last_read
+        let (e3, r3) = mcp_test_parse_tool_text_json(lines[2u64])?
+        assert !e3
+        assert r3.get_view("channel_id") is .Some(ch3) && ch3.as_str() == .Some("C01234567")
+        assert r3.get_view("ts") is .Some(ts3) && ts3.as_str() == .Some("1712345678.000100")
+        assert r3.get_view("previous_last_read") is .Some(plr3)
+            && plr3.as_str() == .Some("1712345000.000000")
+
+        // id=4: mark_read via URL parsed ts and omitted unusable zero last_read
+        let (e4, r4) = mcp_test_parse_tool_text_json(lines[3u64])?
+        assert !e4
+        assert r4.get_view("ts") is .Some(ts4) && ts4.as_str() == .Some("1712345679.000200")
+        assert r4.get_view("previous_last_read") is .None
+
+        // id=5: unreact stripped colons and removed reaction
+        let (e5, r5) = mcp_test_parse_tool_text_json(lines[4u64])?
+        assert !e5
+        assert r5.get_view("emoji") is .Some(em5) && em5.as_str() == .Some("thumbsup")
+        assert r5.get_view("removed") is .Some(rm5) && rm5.as_bool() == .Some(true)
+
+        // id=6: send_draft posted message & deleted draft
+        let (e6, r6) = mcp_test_parse_tool_text_json(lines[5u64])?
+        assert !e6
+        assert r6.get_view("draft_id") is .Some(d6) && d6.as_str() == .Some("DrSEND001")
+        assert r6.get_view("ts") is .Some(ts6) && ts6.as_str() == .Some("1712345999.000100")
+        assert r6.get_view("permalink") is .Some(p6)
+            && p6.as_str() == .Some("https://brw.slack.com/archives/C01234567/p1712345999000100")
+        assert r6.get_view("cleanup_error") is .None
+
+        // id=7: unread detailed projected channels elements while keeping envelope keys
+        let (e7, r7) = mcp_test_parse_tool_text_json(lines[6u64])?
+        assert !e7
+        assert r7.get_view("channels") is .Some(chs7)
+            && chs7.at_view(0u64) is .Some(c0)
+            && c0.get_view("channel") is .Some(chObj)
+            && chObj.get_view("name") is .Some(cn7)
+            && cn7.as_str() == .Some("ops")
+            && chObj.get_view("id") is .None
+            && c0.get_view("messages") is .Some(ms7)
+            && ms7.at_view(0u64) is .Some(m0)
+            && m0.get_view("text") is .Some(mt0)
+            && mt0.as_str() == .Some("Unread ping")
+            && m0.get_view("ts") is .None
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 13u64
+        assert reqs[1u64].url.contains("conversations.mark")
+        assert reqs[4u64].url.contains("reactions.remove")
+        assert mcp_test_req_body(reqs[4u64])?.contains("name=thumbsup")
+        assert reqs[5u64].url.contains("drafts.list")
+        assert reqs[6u64].url.contains("chat.postMessage")
+        assert reqs[8u64].url.contains("drafts.delete")
+    }
+}
+
+// ============================================================================
+// 13. Search Channels, Search People, Team Info, Files List & Files Read
+// ============================================================================
+
+test "mcp: search_channels, search_people, team_info, files_list, and files_read (with fields projection)" {
+    let replies: Vec<http.StubReply> = [
+        // 1. slack_search_channels (standard auth -> conversations.list with team_id)
+        mcp_test_json_reply(
+            r#"{"ok":true,"channels":[{"id":"C01234567","name":"infra-ops","topic":{"value":"SRE"},"purpose":{"value":"Ops"},"num_members":15},{"id":"C02234567","name":"random","topic":{"value":"Fun"}}],"response_metadata":{"next_cursor":""}}"#,
+        )?,
+        // 2. slack_search_channels (browser auth -> search.modules module=channels)
+        mcp_test_json_reply(
+            r#"{"ok":true,"pagination":{"total_count":1},"items":[{"id":"C99234567","name":"deploy-bot","num_members":7}]}"#,
+        )?,
+        // 3. slack_search_people (standard auth -> users.list)
+        mcp_test_json_reply(
+            r#"{"ok":true,"members":[{"id":"U01234567","name":"alice","real_name":"Alice Eng","deleted":false,"is_bot":false,"tz":"UTC","profile":{"display_name":"alice","email":"alice@acme.com"}},{"id":"U02234567","name":"alicebot","real_name":"Alice Bot","deleted":false,"is_bot":true,"profile":{"email":"bot@acme.com"}}],"response_metadata":{"next_cursor":""}}"#,
+        )?,
+        // 4. slack_team_info (with team_id) -> team.info
+        mcp_test_json_reply(
+            r#"{"ok":true,"team":{"id":"TGRID9999","name":"Acme Grid","domain":"acme","email_domain":"acme.com","enterprise_id":"E001"}}"#,
+        )?,
+        // 5. slack_files_list (channel=#infra-ops -> conversations.list to resolve channel)
+        mcp_test_json_reply(
+            r#"{"ok":true,"channels":[{"id":"C01234567","name":"infra-ops"}],"response_metadata":{"next_cursor":""}}"#,
+        )?,
+        // 6. files.list
+        mcp_test_json_reply(
+            r#"{"ok":true,"files":[{"id":"F01234567","name":"runbook.md","mimetype":"text/markdown","size":512}],"paging":{"count":10,"total":1,"page":1,"pages":1}}"#,
+        )?,
+        // 7. slack_files_read (plain_text fast path via file URL) -> files.info
+        mcp_test_json_reply(
+            r##"{"ok":true,"file":{"id":"F01234567","name":"runbook.md","title":"Runbook","mimetype":"text/markdown","plain_text":"# Runbook\nRestart cleanly."}}"##,
+        )?,
+        // 8. slack_files_read (download path via file ID) -> files.info
+        mcp_test_json_reply(
+            r#"{"ok":true,"file":{"id":"F02234567","name":"config.json","title":"Config","mimetype":"application/json","url_private_download":"https://files.slack.com/files-pri/T1-F02234567/download/config.json"}}"#,
+        )?,
+        // 9. GET https://files.slack.com/...
+        mcp_test_bytes_reply(r#"{"mode":"safe"}"#, "application/json", 200u16)?,
+        // 10. slack_files_read (binary file -> invalid_input before download) -> files.info
+        mcp_test_json_reply(
+            r#"{"ok":true,"file":{"id":"F03234567","name":"diagram.png","mimetype":"image/png","url_private_download":"https://files.slack.com/files-pri/T1-F03234567/download/diagram.png"}}"#,
+        )?,
+        // 11. slack_conversations_thread with fields
+        mcp_test_json_reply(
+            r#"{"ok":true,"has_more":false,"messages":[{"ts":"1712345678.000100","thread_ts":"1712345678.000100","user":"U01234567","text":"Root","extra":"drop"}]}"#,
+        )?,
+        // 12. users.info for thread enrichment
+        mcp_test_json_reply(
+            r#"{"ok":true,"user":{"id":"U01234567","name":"alice","real_name":"Alice"}}"#,
+        )?,
+        // 13. slack_messages_list_drafts with fields (browser auth)
+        mcp_test_json_reply(
+            r#"{"ok":true,"drafts":[{"id":"Dr01234567","is_deleted":false,"date_created":1712345600,"blocks":[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Draft body"}]}]}],"destinations":[{"channel_id":"C01234567"}]}]}"#,
+        )?,
+        // 14. slack_search_messages with fields
+        mcp_test_json_reply(
+            r#"{"ok":true,"messages":{"total":1,"paging":{"page":1,"pages":1,"total":1},"matches":[{"ts":"1712345678.000100","username":"alice","text":"found it","score":99}]}}"#,
+        )?,
+        // 15. slack_users_list with fields
+        mcp_test_json_reply(
+            r#"{"ok":true,"members":[{"id":"U01234567","name":"alice","real_name":"Alice","deleted":false,"tz":"UTC"}],"response_metadata":{"next_cursor":""}}"#,
+        )?,
+    ]
+    let cfg = http.ClientStubConfig { default_reply: .None }
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        RefreshLockIo.Mem,
+        McpTestNoopRefreshHooks,
+        http.Client.Stub(move cfg),
+        McpTestScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_sweep")
+        mcp_test_seed_standard_ws(
+            "/cfg_sweep",
+            "stdws",
+            "TSTD00001",
+            "StdCo",
+            "U01234567",
+            "xoxp-sweep-token",
+            .User,
+        )?
+        mcp_test_seed_browser_ws(
+            "/cfg_sweep",
+            "brwws",
+            "TBRW00001",
+            "BrwCo",
+            "U01234567",
+            "https://brw.slack.com",
+            "xoxc-sweep-token",
+            "xoxd-sweep-cookie",
+        )?
+
+        std.sys.Stdio.Capture.feed_text(mcp_test_init_line())
+        std.sys.Stdio.Capture.feed_text(mcp_test_initialized_line())
+        // id=2: search_channels on standard auth with team_id + fields
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                2u64,
+                "slack_search_channels",
+                r#"{"query":"ops","team_id":"TGRID9999","fields":"id,name","workspace":"stdws"}"#,
+            ),
+        )
+        // id=3: search_channels on browser auth (search.modules)
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                3u64,
+                "slack_search_channels",
+                r#"{"query":"deploy","fields":"id,name","workspace":"brwws"}"#,
+            ),
+        )
+        // id=4: search_people with dot path profile.email
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                4u64,
+                "slack_search_people",
+                r#"{"query":"alice","fields":"id,profile.email","workspace":"stdws"}"#,
+            ),
+        )
+        // id=5: team_info with team_id + top-level fields projection
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                5u64,
+                "slack_team_info",
+                r#"{"team_id":"TGRID9999","fields":"id,name,domain","workspace":"stdws"}"#,
+            ),
+        )
+        // id=6: files_list with #channel + fields projection
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                6u64,
+                "slack_files_list",
+                r##"{"channel":"#infra-ops","count":10,"page":1,"fields":"id,name","workspace":"stdws"}"##,
+            ),
+        )
+        // id=7: files_read via Slack file URL (plain_text) + top-level fields projection
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                7u64,
+                "slack_files_read",
+                r#"{"file":"https://brw.slack.com/files/U01234567/F01234567/runbook.md","fields":"file_id,name,source,content","workspace":"brwws"}"#,
+            ),
+        )
+        // id=8: files_read via file ID (download path)
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                8u64,
+                "slack_files_read",
+                r#"{"file":"F02234567","workspace":"stdws"}"#,
+            ),
+        )
+        // id=9: files_read on binary file -> invalid_input before downloading
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                9u64,
+                "slack_files_read",
+                r#"{"file":"F03234567","workspace":"stdws"}"#,
+            ),
+        )
+        // id=10: conversations_thread with fields
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                10u64,
+                "slack_conversations_thread",
+                r#"{"channel":"C01234567","thread_ts":"1712345678.000100","fields":"ts,text","workspace":"stdws"}"#,
+            ),
+        )
+        // id=11: messages_list_drafts with fields
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                11u64,
+                "slack_messages_list_drafts",
+                r#"{"fields":"draft_id,text","workspace":"brwws"}"#,
+            ),
+        )
+        // id=12: search_messages with fields
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                12u64,
+                "slack_search_messages",
+                r#"{"query":"found","fields":"ts,text","workspace":"stdws"}"#,
+            ),
+        )
+        // id=13: users_list with fields
+        std.sys.Stdio.Capture.feed_text(
+            mcp_test_tool_call_line(
+                13u64,
+                "slack_users_list",
+                r#"{"fields":"id,account_status","workspace":"stdws"}"#,
+            ),
+        )
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        assert run_mcp_stdio_server(lim, refresher) == 0u8
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 13u64
+
+        // id=2: search_channels (standard auth)
+        let (e2, r2) = mcp_test_parse_tool_text_json(lines[1u64])?
+        assert !e2
+        assert r2.get_view("query") is .Some(q2) && q2.as_str() == .Some("ops")
+        assert r2.get_view("total") is .Some(t2) && t2.as_u64() == .Some(1u64)
+        assert r2.get_view("channels") is .Some(cs2)
+            && cs2.len() == 1u64
+            && cs2.at_view(0u64) is .Some(c0)
+            && c0.get_view("id") is .Some(ci0)
+            && ci0.as_str() == .Some("C01234567")
+            && c0.get_view("name") is .Some(cn0)
+            && cn0.as_str() == .Some("infra-ops")
+            && c0.get_view("num_members") is .None
+
+        // id=3: search_channels (browser auth search.modules)
+        let (e3, r3) = mcp_test_parse_tool_text_json(lines[2u64])?
+        assert !e3
+        assert r3.get_view("total") is .Some(t3) && t3.as_u64() == .Some(1u64)
+        assert r3.get_view("channels") is .Some(cs3)
+            && cs3.at_view(0u64) is .Some(c30)
+            && c30.get_view("id") is .Some(ci30)
+            && ci30.as_str() == .Some("C99234567")
+            && c30.get_view("num_members") is .None
+
+        // id=4: search_people skipped bot, kept Alice with dot path profile.email
+        let (e4, r4) = mcp_test_parse_tool_text_json(lines[3u64])?
+        assert !e4
+        assert r4.get_view("total") is .Some(t4) && t4.as_u64() == .Some(1u64)
+        assert r4.get_view("people") is .Some(ps4)
+            && ps4.len() == 1u64
+            && ps4.at_view(0u64) is .Some(p0)
+            && p0.get_view("id") is .Some(pi0)
+            && pi0.as_str() == .Some("U01234567")
+            && p0.get_view("profile") is .Some(pr0)
+            && pr0.get_view("email") is .Some(pe0)
+            && pe0.as_str() == .Some("alice@acme.com")
+            && pr0.get_view("display_name") is .None
+            && p0.get_view("tz") is .None
+
+        // id=5: team_info top-level projection
+        let (e5, r5) = mcp_test_parse_tool_text_json(lines[4u64])?
+        assert !e5
+        assert r5.get_view("id") is .Some(ti5) && ti5.as_str() == .Some("TGRID9999")
+        assert r5.get_view("name") is .Some(tn5) && tn5.as_str() == .Some("Acme Grid")
+        assert r5.get_view("domain") is .Some(td5) && td5.as_str() == .Some("acme")
+        assert r5.get_view("enterprise_id") is .None
+
+        // id=6: files_list envelope preserved, files trimmed
+        let (e6, r6) = mcp_test_parse_tool_text_json(lines[5u64])?
+        assert !e6
+        assert r6.get_view("file_count") is .Some(fc6) && fc6.as_u64() == .Some(1u64)
+        assert r6.get_view("total") is .Some(ft6) && ft6.as_u64() == .Some(1u64)
+        assert r6.get_view("files") is .Some(fs6)
+            && fs6.at_view(0u64) is .Some(f0)
+            && f0.get_view("id") is .Some(fi0)
+            && fi0.as_str() == .Some("F01234567")
+            && f0.get_view("name") is .Some(fn0)
+            && fn0.as_str() == .Some("runbook.md")
+            && f0.get_view("size") is .None
+
+        // id=7: files_read plain_text via URL + top-level projection
+        let (e7, r7) = mcp_test_parse_tool_text_json(lines[6u64])?
+        assert !e7
+        assert r7.get_view("file_id") is .Some(fid7) && fid7.as_str() == .Some("F01234567")
+        assert r7.get_view("source") is .Some(src7) && src7.as_str() == .Some("plain_text")
+        assert r7.get_view("content") is .Some(cnt7)
+            && cnt7.as_str() == .Some("# Runbook\nRestart cleanly.")
+        assert r7.get_view("mimetype") is .None
+
+        // id=8: files_read downloaded original UTF-8 text
+        let (e8, r8) = mcp_test_parse_tool_text_json(lines[7u64])?
+        assert !e8
+        assert r8.get_view("file_id") is .Some(fid8) && fid8.as_str() == .Some("F02234567")
+        assert r8.get_view("source") is .Some(src8) && src8.as_str() == .Some("original")
+        assert r8.get_view("content") is .Some(cnt8) && cnt8.as_str() == .Some(r#"{"mode":"safe"}"#)
+
+        // id=9: files_read binary rejection with 0 download calls
+        let (e9, r9) = mcp_test_parse_tool_text_json(lines[8u64])?
+        assert e9
+        assert r9.get_view("error") is .Some(eo9)
+            && eo9.get_view("code") is .Some(c9)
+            && c9.as_str() == .Some("invalid_input")
+
+        // id=10: conversations_thread with fields
+        let (e10, r10) = mcp_test_parse_tool_text_json(lines[9u64])?
+        assert !e10
+        assert r10.get_view("thread_ts") is .Some(tt10) && tt10.as_str() == .Some("1712345678.000100")
+        assert r10.get_view("messages") is .Some(ms10)
+            && ms10.at_view(0u64) is .Some(tm0)
+            && tm0.get_view("text") is .Some(tx10)
+            && tx10.as_str() == .Some("Root")
+            && tm0.get_view("extra") is .None
+
+        // id=11: messages_list_drafts with fields
+        let (e11, r11) = mcp_test_parse_tool_text_json(lines[10u64])?
+        assert !e11
+        assert r11.get_view("draft_count") is .Some(dc11) && dc11.as_u64() == .Some(1u64)
+        assert r11.get_view("drafts") is .Some(ds11)
+            && ds11.at_view(0u64) is .Some(d0)
+            && d0.get_view("draft_id") is .Some(di0)
+            && di0.as_str() == .Some("Dr01234567")
+            && d0.get_view("text") is .Some(dt0)
+            && dt0.as_str() == .Some("Draft body")
+            && d0.get_view("channel_id") is .None
+
+        // id=12: search_messages with fields
+        let (e12, r12) = mcp_test_parse_tool_text_json(lines[11u64])?
+        assert !e12
+        assert r12.get_view("total") is .Some(st12) && st12.as_u64() == .Some(1u64)
+        assert r12.get_view("matches") is .Some(sm12)
+            && sm12.at_view(0u64) is .Some(m0)
+            && m0.get_view("text") is .Some(mt12)
+            && mt12.as_str() == .Some("found it")
+            && m0.get_view("score") is .None
+
+        // id=13: users_list with fields
+        let (e13, r13) = mcp_test_parse_tool_text_json(lines[12u64])?
+        assert !e13
+        assert r13.get_view("user_count") is .Some(uc13) && uc13.as_u64() == .Some(1u64)
+        assert r13.get_view("users") is .Some(us13)
+            && us13.at_view(0u64) is .Some(u0)
+            && u0.get_view("id") is .Some(ui0)
+            && ui0.as_str() == .Some("U01234567")
+            && u0.get_view("account_status") is .Some(uas0)
+            && uas0.as_str() == .Some("active")
+            && u0.get_view("tz") is .None
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 15u64
+        assert mcp_test_req_body(reqs[0u64])?.contains("team_id=TGRID9999")
+        assert reqs[1u64].url.contains("search.modules")
+        assert mcp_test_req_body(reqs[1u64])?.contains("module=channels")
+        assert reqs[3u64].url.contains("team.info")
+        assert mcp_test_req_body(reqs[3u64])?.contains("team=TGRID9999")
+        assert reqs[5u64].url.contains("files.list")
+        assert mcp_test_req_body(reqs[5u64])?.contains("channel=C01234567")
     }
 }

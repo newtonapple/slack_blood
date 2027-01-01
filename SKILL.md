@@ -44,11 +44,11 @@ When running through MCP (`slack-blood mcp`), call `slack_guide` for the same bu
   `slack-blood conversations history #engineering --limit 20 --json --fields ts,user,formatted_text`
   Dot paths work (`profile.email`, `reactions.name`, `channel.name`). Envelopes (`next_oldest`, `has_more`, `next_cursor`, `users`, counts) stay intact; missing fields are silently omitted.
 - **Stream large or live reads**:
-  - `slack-blood conversations unread --messages --stream --fields channel.id,channel.name,messages.ts,messages.user,messages.formatted_text`
-  - `slack-blood conversations history <ch> --stream --fields ts,user,formatted_text`
-  - `slack-blood conversations watch <ch> --interval 5 --count 5 --fields ts,user,formatted_text` (or poll with `--oldest <next_oldest>`).
+  - `slack-blood conversations unread --messages --stream --fields channel.id,channel.name,messages.ts,messages.user,messages.text`
+  - `slack-blood conversations history <ch> --stream --fields ts,user,text`
+  - `slack-blood conversations watch <ch> --interval 5 --max-events 5 --max-polls 10 --json --fields ts,user,text` (or poll with `--oldest <next_oldest>`).
 - **Pass human targets directly**: `#channel`, `@user`, `alice@example.com`, IDs (`C...`, `D...`, `U...`, `F...`), or pasted Slack URLs/permalinks work directly. On `not_found` or ambiguous `invalid_input`, use `search channels` / `search people` and pass the returned ID.
-- **Enterprise Grid**: pass `--team <T...>` on `conversations list` and `team info` if Slack requests a `team_id`.
+- **Enterprise Grid**: pass `--team <T...>` on `conversations list` and `team info` (or `--workspace <T...>`) if Slack returns `enterprise_is_restricted` or requests a `team_id`.
 
 ## 4. Confirm before mutating Slack
 
