@@ -39,6 +39,11 @@ priv layer FailingPrivateFileIo: PrivateFileIo {
         let _ = bytes.len()
         fail std.sys.IoError { kind: .Denied, path: path.clone() }
     }
+
+    fn write_private_cache_file(path: str, bytes: [u8]) fails { std.sys.IoError } {
+        let _ = bytes.len()
+        fail std.sys.IoError { kind: .Denied, path: path.clone() }
+    }
 }
 
 // ============================================================================
@@ -596,4 +601,20 @@ test "resolve_message_target and resolve_thread_target resolve URLs, parent repl
         assert t_non_url.channel_id == "C0123456789"
         assert t_non_url.thread_ts == .Some("1712345600.000001")
     }
+}
+
+test "cache_users_need_write skips fresh unchanged entries and writes on change or age" {
+    let cache = empty_lookup_cache()
+    let now: i64 = 1_700_000_000i64
+    let alice = CachedUser { id: "U1", name: "alice", real_name: "Alice", updated_at: now }
+    assert cache_users_need_write(cache, "T1", [alice.clone()], now)
+
+    cache_upsert_users(mut cache, "T1", [alice.clone()], now)
+    // Fresh and unchanged -> skip write
+    assert !cache_users_need_write(cache, "T1", [alice.clone()], now + 100i64)
+    // Past half TTL -> refresh write
+    assert cache_users_need_write(cache, "T1", [alice.clone()], now + (LOOKUP_CACHE_TTL_SECS / 2i64) + 1i64)
+    // Changed display name -> write
+    let renamed = CachedUser { id: "U1", name: "alice", real_name: "Alice B", updated_at: now + 10i64 }
+    assert cache_users_need_write(cache, "T1", [renamed], now + 10i64)
 }

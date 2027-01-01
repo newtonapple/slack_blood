@@ -703,7 +703,7 @@ priv fn write_lookup_cache_best_effort(
         }
     }
     try {
-        PrivateFileIo.write_private_file(path, bytes)?
+        PrivateFileIo.write_private_cache_file(path, bytes)?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -873,6 +873,46 @@ pub fn cache_upsert_channels(
         users: prune_and_cap_users(existing.users, now_secs),
     }
     cache.profiles.insert(profile.clone(), updated)
+}
+
+/// Returns true if any non-empty user in `items` is missing from `cache`,
+/// changed `name`/`real_name`, or older than half of `LOOKUP_CACHE_TTL_SECS`.
+pub fn cache_users_need_write(
+    cache: LookupCacheFile,
+    profile: str,
+    items: [CachedUser],
+    now_secs: i64,
+) -> bool {
+    let .Some(existing) = cache.profiles.get_view(profile) else {
+        for i in 0u64..items.len() {
+            if !items[i].id.is_empty() {
+                return true
+            }
+        }
+        return false
+    }
+    let refresh_after: i64 = LOOKUP_CACHE_TTL_SECS / 2i64
+    for i in 0u64..items.len() {
+        let item = items[i]
+        if item.id.is_empty() {
+            continue
+        }
+        let matched = false
+        for j in 0u64..existing.users.len() {
+            let cur = existing.users[j]
+            if cur.id == item.id {
+                let age = std.i64.saturating_sub(now_secs, cur.updated_at)
+                if cur.name == item.name && cur.real_name == item.real_name && age <= refresh_after {
+                    matched = true
+                }
+                break
+            }
+        }
+        if !matched {
+            return true
+        }
+    }
+    false
 }
 
 /// Upserts users into `profile`'s cache, pruning expired items and enforcing `LOOKUP_CACHE_MAX_USERS`.

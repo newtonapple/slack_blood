@@ -1229,3 +1229,40 @@ test "fetch_team_info returns team object and NotFound when team field is missin
         assert wftest_form_param(wftest_body_text(reqs[0u64])?, "team")? == .Some("T9")
     }
 }
+
+test "users_list_page_limit right-sizes Slack users.list page requests by status filter" {
+    assert users_list_page_limit(0u64, "all") == 1u64
+    assert users_list_page_limit(25u64, "all") == 25u64
+    assert users_list_page_limit(200u64, "all") == 200u64
+    assert users_list_page_limit(500u64, "all") == 200u64
+    assert users_list_page_limit(10u64, "active") == 50u64
+    assert users_list_page_limit(25u64, "active") == 50u64
+    assert users_list_page_limit(80u64, "active") == 160u64
+    assert users_list_page_limit(150u64, "active") == 200u64
+    assert users_list_page_limit(25u64, "deactivated") == 200u64
+
+    let replies: Vec<http.StubReply> = [
+        wftest_ok_json("{\"ok\":true,\"members\":[{\"id\":\"U1\",\"name\":\"a\",\"deleted\":false}]}")?,
+        wftest_ok_json("{\"ok\":true,\"members\":[{\"id\":\"U2\",\"name\":\"b\",\"deleted\":false}]}")?,
+        wftest_ok_json("{\"ok\":true,\"members\":[{\"id\":\"U3\",\"name\":\"c\",\"deleted\":true}]}")?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        WfScriptedReplies(move replies),
+    } {
+        let client = wftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let _ = list_users(client, lim, 25u64, "all")?
+        let _ = list_users(client, lim, 25u64, "active")?
+        let _ = list_users(client, lim, 25u64, "deactivated")?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert wftest_form_param(wftest_body_text(reqs[0u64])?, "limit")? == .Some("25")
+        assert wftest_form_param(wftest_body_text(reqs[1u64])?, "limit")? == .Some("50")
+        assert wftest_form_param(wftest_body_text(reqs[2u64])?, "limit")? == .Some("200")
+    }
+}

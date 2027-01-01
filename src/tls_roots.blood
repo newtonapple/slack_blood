@@ -1,0 +1,90 @@
+namespace slack_blood
+
+pub const SSL_CERT_FILE_ENV: str = "SSL_CERT_FILE"
+pub const TLS_ROOTS_MODE_ENV: str = "SLACK_BLOOD_TLS_ROOTS"
+
+/// Configuration for `FastTlsRoots`.
+@derive(std.Eq, std.Show)
+pub struct FastTlsRootsConfig {
+    pub override_pem_path: Option<str> = .None,
+    pub use_system_keychain: bool = false,
+    pub fallback_paths: Vec<str> = [],
+}
+
+/// Returns standard OS CA PEM bundle file paths checked before falling back
+/// to `std.sys.TlsRoots.Live` (which queries macOS Security.framework and adds
+/// ~190 ms and ~15 MiB RSS per cold CLI invocation).
+pub fn default_pem_bundle_paths(is_macos: bool) -> Vec<str> {
+    if is_macos {
+        ["/etc/ssl/cert.pem"]
+    } else {
+        [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/ssl/cert.pem",
+        ]
+    }
+}
+
+priv fn tls_env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None,
+    }
+}
+
+/// Reads `SSL_CERT_FILE` and `SLACK_BLOOD_TLS_ROOTS` from the environment and
+/// builds a `FastTlsRootsConfig` for the current platform.
+pub fn read_fast_tls_roots_config() -> FastTlsRootsConfig needs { std.sys.Env } {
+    let use_system = match tls_env_non_empty(TLS_ROOTS_MODE_ENV) {
+        .Some(v) => std.text.ascii_lower_str(v) == "system",
+        .None => false,
+    }
+    let override_pem_path = tls_env_non_empty(SSL_CERT_FILE_ENV)
+    FastTlsRootsConfig {
+        override_pem_path,
+        use_system_keychain: use_system,
+        fallback_paths: default_pem_bundle_paths(std.os.macos()),
+    }
+}
+
+/// Fast `std.sys.TlsRoots` wrapper layer.
+///
+/// Priority:
+/// 1. `SLACK_BLOOD_TLS_ROOTS=system`: delegate directly to the inner `std.sys.TlsRoots` layer.
+/// 2. `SSL_CERT_FILE`: read the specified PEM file (propagating `IoError` if unreadable/empty).
+/// 3. Standard OS CA PEM bundle file (e.g. `/etc/ssl/cert.pem` on macOS, < 1 ms).
+/// 4. Fallback to inner `std.sys.TlsRoots` (e.g. `std.sys.TlsRoots.Live`) if no PEM bundle exists.
+pub layer FastTlsRoots(
+    move config: FastTlsRootsConfig,
+): std.sys.TlsRoots needs { std.sys.Fs, std.sys.TlsRoots } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if config.use_system_keychain {
+            return std.sys.TlsRoots.system_roots()?
+        }
+        if config.override_pem_path is .Some(path) {
+            let raw = std.sys.Fs.read(path)?
+            if raw.is_empty() {
+                fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+            }
+            return std.sys.RootSource.Pem { bytes: std.bytes.Bytes.from_vec(move raw) }
+        }
+        for i in 0u64..config.fallback_paths.len() {
+            let p = config.fallback_paths[i]
+            let read_opt: Option<Vec<u8>> = try {
+                let raw = std.sys.Fs.read(p)?
+                if raw.is_empty() { .None } else { .Some(move raw) }
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if read_opt is .Some(bytes_vec) {
+                return std.sys.RootSource.Pem { bytes: std.bytes.Bytes.from_vec(move bytes_vec) }
+            }
+        }
+        std.sys.TlsRoots.system_roots()?
+    }
+}

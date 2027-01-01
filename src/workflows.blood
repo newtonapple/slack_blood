@@ -1505,6 +1505,26 @@ pub fn user_account_status(u: std.json.Value) -> str {
     "active"
 }
 
+/// Computes the Slack `users.list` page size (`1..=200`) for `remaining`
+/// requested matches under `status_filter`:
+/// - `"all"`: exact `min(remaining, 200)` so `--limit 25` fetches 25 users instead of 200.
+/// - `"active"`: `min(max(remaining * 2, 50), 200)` to buffer deactivated rows without overfetching.
+/// - `"deactivated"`: `200` because deactivated accounts can be sparse.
+pub fn users_list_page_limit(remaining: u64, status_filter: str) -> u64 {
+    if remaining == 0u64 {
+        return 1u64
+    }
+    if status_filter == "all" {
+        return std.num.min<u64>(remaining, 200u64)
+    }
+    if status_filter == "active" {
+        let buffered: u64 = std.u64.saturating_mul(remaining, 2u64)
+        let floored: u64 = std.num.max<u64>(buffered, 50u64)
+        return std.num.min<u64>(floored, 200u64)
+    }
+    200u64
+}
+
 /// Paginates `users.list` (with cursor cycle guard) until `limit` users matching
 /// `status_filter` (`"all"`, `"active"`, or `"deactivated"`) are collected or pages end.
 pub fn list_users(
@@ -1528,8 +1548,10 @@ pub fn list_users(
 
     while pages < MAX_LOOKUP_PAGES {
         pages = pages + 1u64
+        let remaining: u64 = limit - out.len()
+        let page_limit: u64 = users_list_page_limit(remaining, status_filter)
         let params: Vec<SlackParam> = [
-            SlackParam.Text { name: "limit", value: "200" },
+            SlackParam.Text { name: "limit", value: "${page_limit}" },
         ]
         if cursor_opt is .Some(cur) {
             params.push(SlackParam.Text { name: "cursor", value: cur.clone() })

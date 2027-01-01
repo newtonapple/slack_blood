@@ -1,0 +1,120 @@
+namespace slack_blood
+
+test "default_pem_bundle_paths returns macOS and Linux standard bundles" {
+    let mac = default_pem_bundle_paths(true)
+    assert mac == ["/etc/ssl/cert.pem"]
+
+    let linux = default_pem_bundle_paths(false)
+    assert linux.len() == 4u64
+    assert linux[0u64] == "/etc/ssl/certs/ca-certificates.crt"
+    assert linux[3u64] == "/etc/ssl/cert.pem"
+}
+
+test "FastTlsRoots loads first readable non-empty PEM bundle without touching inner TlsRoots" {
+    provide {
+        std.sys.MemFs,
+        std.sys.TlsRoots.Test,
+    } {
+        // Inner TlsRoots would fail if called, proving fast path is used.
+        std.sys.TlsRoots.Test.set_error(.Denied, "keychain")
+        std.sys.Fs.make_dir_all("/etc/ssl")?
+        std.sys.Fs.write("/etc/ssl/empty.pem", std.bytes.of_str(""))?
+        std.sys.Fs.write("/etc/ssl/cert.pem", std.bytes.of_str("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n"))?
+
+        let cfg = FastTlsRootsConfig {
+            override_pem_path: .None,
+            use_system_keychain: false,
+            fallback_paths: ["/etc/ssl/missing.pem", "/etc/ssl/empty.pem", "/etc/ssl/cert.pem"],
+        }
+        provide { FastTlsRoots(move cfg) } {
+            let src = std.sys.TlsRoots.system_roots()?
+            match src {
+                .Pem { bytes } => {
+                    assert bytes.to_str()?.contains("BEGIN CERTIFICATE")
+                }
+                .Der { .. } => {
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+test "FastTlsRoots respects SSL_CERT_FILE override and surfaces errors on missing/empty file" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.TlsRoots.Test,
+    } {
+        std.sys.TlsRoots.Test.set_error(.Denied, "keychain")
+        std.sys.Fs.make_dir_all("/custom")?
+        std.sys.Fs.write("/custom/corp.pem", std.bytes.of_str("CORP-PEM"))?
+        std.sys.Env.Test.set(SSL_CERT_FILE_ENV, "  /custom/corp.pem  ")
+
+        let cfg = read_fast_tls_roots_config()
+        assert cfg.override_pem_path == .Some("/custom/corp.pem")
+        assert !cfg.use_system_keychain
+
+        provide { FastTlsRoots(move cfg) } {
+            let src = std.sys.TlsRoots.system_roots()?
+            match src {
+                .Pem { bytes } => assert bytes.to_str()? == "CORP-PEM",
+                .Der { .. } => assert false,
+            }
+        }
+
+        // Missing SSL_CERT_FILE propagates IoError instead of silently falling back
+        let missing_cfg = FastTlsRootsConfig {
+            override_pem_path: .Some("/custom/does-not-exist.pem"),
+            use_system_keychain: false,
+            fallback_paths: ["/custom/corp.pem"],
+        }
+        provide { FastTlsRoots(move missing_cfg) } {
+            let failed = try {
+                let _ = std.sys.TlsRoots.system_roots()?
+                false
+            } catch {
+                std.sys.IoError { kind: .NotFound, path: _ } => true,
+                std.sys.IoError { .. } => false,
+            }
+            assert failed
+        }
+    }
+}
+
+test "FastTlsRoots delegates to inner TlsRoots when SLACK_BLOOD_TLS_ROOTS=system or no bundle exists" {
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.TlsRoots.Test,
+    } {
+        std.sys.TlsRoots.Test.set_pem(std.bytes.of_str("SYSTEM-ROOTS").view_of())
+        std.sys.Fs.make_dir_all("/etc/ssl")?
+        std.sys.Fs.write("/etc/ssl/cert.pem", std.bytes.of_str("FILE-ROOTS"))?
+        std.sys.Env.Test.set(TLS_ROOTS_MODE_ENV, " SYSTEM ")
+
+        let cfg = read_fast_tls_roots_config()
+        assert cfg.use_system_keychain
+        provide { FastTlsRoots(move cfg) } {
+            let src = std.sys.TlsRoots.system_roots()?
+            match src {
+                .Pem { bytes } => assert bytes.to_str()? == "SYSTEM-ROOTS",
+                .Der { .. } => assert false,
+            }
+        }
+
+        // Fallback when no PEM bundle file exists
+        let fallback_cfg = FastTlsRootsConfig {
+            override_pem_path: .None,
+            use_system_keychain: false,
+            fallback_paths: ["/no/such/bundle.pem"],
+        }
+        provide { FastTlsRoots(move fallback_cfg) } {
+            let src = std.sys.TlsRoots.system_roots()?
+            match src {
+                .Pem { bytes } => assert bytes.to_str()? == "SYSTEM-ROOTS",
+                .Der { .. } => assert false,
+            }
+        }
+    }
+}

@@ -2884,6 +2884,9 @@ priv fn cli_cache_users_best_effort(
         return
     }
     let cache = load_lookup_cache(cache_path, now_secs)
+    if !cache_users_need_write(cache, profile, items.view_of(), now_secs) {
+        return
+    }
     cache_upsert_users(mut cache, profile, items, now_secs)
     save_lookup_cache(cache_path, cache, now_secs)
 }
@@ -2898,18 +2901,18 @@ priv fn cli_cache_single_user_best_effort(
         return
     }
     let (name_opt, real_opt, _) = cli_extract_user_fields(u)
+    let item = CachedUser {
+        id: uid,
+        name: name_opt ?? "",
+        real_name: real_opt ?? "",
+        updated_at: now_secs,
+    }
+    let items: Vec<CachedUser> = [item]
     let cache = load_lookup_cache(cache_path, now_secs)
-    cache_upsert_users(
-        mut cache,
-        profile,
-        [CachedUser {
-            id: uid,
-            name: name_opt ?? "",
-            real_name: real_opt ?? "",
-            updated_at: now_secs,
-        }],
-        now_secs,
-    )
+    if !cache_users_need_write(cache, profile, items.view_of(), now_secs) {
+        return
+    }
+    cache_upsert_users(mut cache, profile, items, now_secs)
     save_lookup_cache(cache_path, cache, now_secs)
 }
 

@@ -17,7 +17,9 @@ priv fn collect_argv() -> Vec<str> needs { std.sys.Env } {
 
 pub fn main() -> u8 {
     provide {
-        http.Client.Host,
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
         tls.awslc.Sys,
         tls.awslc.Live,
         std.os.Libc,
@@ -26,6 +28,13 @@ pub fn main() -> u8 {
     } {
         std.sys.Process.ignore_sigpipe()
         let args = collect_argv()
-        run_live_cli(args)
+        let tls_cfg = read_fast_tls_roots_config()
+        provide {
+            FastTlsRoots(move tls_cfg),
+            http.Client.Live,
+            http.Client.Decompress(DEFAULT_MAX_DOWNLOAD_BYTES),
+        } {
+            run_live_cli(args)
+        }
     }
 }
