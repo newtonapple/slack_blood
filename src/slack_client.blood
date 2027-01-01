@@ -350,8 +350,8 @@ pub fn SlackClient.with_credentials(c: SlackClient, creds: WorkspaceCredentials)
     SlackClient.new(creds, c.workspace_name, c.retry)?
 }
 
-pub fn SlackClient.credentials_match(c: SlackClient, other: WorkspaceCredentials) -> bool {
-    same_workspace_creds(c.creds, other)
+pub fn SlackClient.credentials(c: SlackClient) -> WorkspaceCredentials {
+    c.creds.clone()
 }
 
 /// Builds authenticated HTTP headers for a validated `https://*.slack.com` file download hop.

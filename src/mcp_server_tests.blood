@@ -61,7 +61,7 @@ priv layer McpTestRefreshHooks(
         )
     }
 
-    fn capture_headless(workspace_url: str, _timeout_ms: u64) -> bool {
+    fn capture_headless(_profile: str, workspace_url: str, _timeout_ms: u64) -> bool {
         std.sync.Shared.with_mutex<McpTestRefreshState, bool>(
             state,
             |mut s: McpTestRefreshState| -> bool {
@@ -92,7 +92,7 @@ priv layer McpTestNoopRefreshHooks: SessionRefreshHooks {
         .None
     }
 
-    fn capture_headless(_workspace_url: str, _timeout_ms: u64) -> bool {
+    fn capture_headless(_profile: str, _workspace_url: str, _timeout_ms: u64) -> bool {
         false
     }
 

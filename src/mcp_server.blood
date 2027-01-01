@@ -303,7 +303,7 @@ priv fn mcp_with_auto_refresh<R: ?Discard>(
                 let .Some(profile_dir) = profile_dir_opt else {
                     fail err
                 }
-                let fresh_opt = refresher.refresh_if_needed(ws.profile, profile_dir, ws.creds)
+                let fresh_opt = refresher.refresh_if_needed(ws.profile, profile_dir, cur_client.credentials())
                 let .Some(fresh) = fresh_opt else {
                     fail err
                 }
@@ -1704,9 +1704,12 @@ priv fn mcp_tool_messages_send(
     let now_secs = mcp_now_secs()
 
     if !upload_paths.is_empty() {
-        let payload = mcp_with_auto_refresh<McpMessageSendFilesResult>(ws, refresher) { client =>
+        let (resolved, cur_client) = mcp_with_auto_refresh<(ResolvedTarget, SlackClient)>(
+            ws,
+            refresher,
+        ) { client =>
             try {
-                let resolved = resolve_channel_target(
+                let r = resolve_channel_target(
                     client,
                     lim,
                     ws.profile,
@@ -1715,21 +1718,31 @@ priv fn mcp_tool_messages_send(
                     args.channel,
                     true,
                 )?
-                let uploaded = upload_files_external(
-                    client,
-                    lim,
-                    upload_paths.view_of(),
-                    .Some(resolved.channel_id.clone()),
-                    clean_text,
-                    .None,
-                )?
-                McpMessageSendFilesResult {
-                    channel_id: uploaded.channel_id ?? resolved.channel_id,
-                    files: uploaded.files,
-                    warning: resolved.warning,
-                }
+                (r, client.clone())
             }
         }?
+        let already_refreshed: bool = !same_workspace_creds(ws.creds, cur_client.credentials())
+        let refresh_dir: Option<str> = if ws.is_stored && !already_refreshed {
+            try { .Some(browser_profile_dir()?) } catch { SlackError { .. } => .None }
+        } else {
+            .None
+        }
+        let uploaded = upload_files_external(
+            cur_client,
+            lim,
+            upload_paths.view_of(),
+            .Some(resolved.channel_id.clone()),
+            clean_text,
+            .None,
+            refresher,
+            ws.profile,
+            refresh_dir,
+        )?
+        let payload = McpMessageSendFilesResult {
+            channel_id: uploaded.channel_id ?? resolved.channel_id,
+            files: uploaded.files,
+            warning: resolved.warning,
+        }
         return mcp_ok_json(payload)
     }
 
@@ -2304,7 +2317,7 @@ priv fn mcp_tool_users_info(
     if args.user.trim().is_empty() {
         fail SlackError.invalid_input("User target must not be empty.")
     }
-    let parsed_ref = parse_target_ref(args.user, false, true)?
+    let parsed_ref = parse_target_ref(args.user, TargetExpect.UserOnly)?
     let ws = mcp_resolve_workspace(args.workspace)?
     let cache_path = lookup_cache_path(ws.cfg_dir)
     let now_secs = mcp_now_secs()
@@ -2449,38 +2462,49 @@ priv fn mcp_tool_files_upload(
     let cache_path = lookup_cache_path(ws.cfg_dir)
     let now_secs = mcp_now_secs()
 
-    let payload = mcp_with_auto_refresh<McpFilesUploadResult>(ws, refresher) { client =>
-        try {
-            let (target_channel_id, warning): (Option<str>, Option<str>) = match channel_opt {
-                .Some(ch) => {
-                    let resolved = resolve_channel_target(
-                        client,
-                        lim,
-                        ws.profile,
-                        cache_path,
-                        now_secs,
-                        ch,
-                        true,
-                    )?
-                    (.Some(resolved.channel_id), resolved.warning)
+    let (target_channel_id, warning, cur_client) =
+        mcp_with_auto_refresh<(Option<str>, Option<str>, SlackClient)>(ws, refresher) { client =>
+            try {
+                let (ch_id, warn): (Option<str>, Option<str>) = match channel_opt {
+                    .Some(ch) => {
+                        let resolved = resolve_channel_target(
+                            client,
+                            lim,
+                            ws.profile,
+                            cache_path,
+                            now_secs,
+                            ch,
+                            true,
+                        )?
+                        (.Some(resolved.channel_id), resolved.warning)
+                    }
+                    .None => (.None, .None),
                 }
-                .None => (.None, .None),
+                (ch_id, warn, client.clone())
             }
-            let uploaded = upload_files_external(
-                client,
-                lim,
-                args.file_paths.view_of(),
-                target_channel_id,
-                args.initial_comment,
-                norm_thread_ts,
-            )?
-            McpFilesUploadResult {
-                channel_id: uploaded.channel_id,
-                files: uploaded.files,
-                warning,
-            }
-        }
-    }?
+        }?
+    let already_refreshed: bool = !same_workspace_creds(ws.creds, cur_client.credentials())
+    let refresh_dir: Option<str> = if ws.is_stored && !already_refreshed {
+        try { .Some(browser_profile_dir()?) } catch { SlackError { .. } => .None }
+    } else {
+        .None
+    }
+    let uploaded = upload_files_external(
+        cur_client,
+        lim,
+        args.file_paths.view_of(),
+        target_channel_id,
+        args.initial_comment,
+        norm_thread_ts,
+        refresher,
+        ws.profile,
+        refresh_dir,
+    )?
+    let payload = McpFilesUploadResult {
+        channel_id: uploaded.channel_id,
+        files: uploaded.files,
+        warning,
+    }
     mcp_ok_json(payload)
 }
 

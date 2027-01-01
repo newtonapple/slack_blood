@@ -1154,9 +1154,10 @@ pub fn login_auto_on_session(
     poll_interval_ms: u64 = 500u64,
     settle_budget_ms: u64 = 3_000u64,
 ) -> LoginAutoOutcome
-    needs { CdpSocket, std.sys.Env, std.sys.Clock, http.Client, SecretStoreRouter }
+    needs { CdpSocket, std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client, SecretStoreRouter }
     fails { SlackError } {
     let home = std.sys.Env.var("HOME")
+    let target_origin: Option<str> = slack_workspace_origin(start_url)
     let start_ns = std.sys.Clock.now()
     let deadline_ns = add_ns_sat_cli(start_ns, ms_to_ns_cli(timeout_ms))
     let rejected_xoxc: Vec<str> = []
@@ -1224,6 +1225,14 @@ pub fn login_auto_on_session(
         let last_err: Option<SlackError> = .None
 
         for ws in move captured.workspaces {
+            // In headless single-origin refresh mode, never inspect or overwrite unrelated workspaces.
+            if headless {
+                if target_origin is .Some(expected_origin) {
+                    if slack_workspace_origin(ws.workspace_url) != .Some(expected_origin.clone()) {
+                        continue
+                    }
+                }
+            }
             let xoxc_plain = ws.xoxc.expose().to_owned()
             let xoxd_plain = captured.xoxd.expose().to_owned()
             let dbd_for_client: Option<std.Redacted<str>> = match ws.dbd {
@@ -1278,7 +1287,7 @@ pub fn login_auto_on_session(
                     } else {
                         .Some(auth_res.user_id.clone())
                     }
-                    let meta = WorkspaceMetadata {
+                    let base_meta = WorkspaceMetadata {
                         workspace_id: auth_res.team_id.clone(),
                         workspace_name: ws_name,
                         profile: .None,
@@ -1288,6 +1297,36 @@ pub fn login_auto_on_session(
                         workspace_url: .Some(ws.workspace_url.clone()),
                         user_agent: captured.user_agent.clone(),
                         secret_backend: .Some(backend.as_str()),
+                    }
+                    // In headless refresh mode, preserve an existing profile's secret backend
+                    // rather than silently migrating Keychain credentials to plaintext secrets.json.
+                    let effective_backend: SecretBackend = if headless {
+                        let existing_data = load_workspaces(workspaces_path)
+                        let key_opt: Option<str> = try {
+                            .Some(derive_storage_key(existing_data, base_meta, .None)?)
+                        } catch {
+                            SlackError { .. } => .None,
+                        }
+                        match key_opt {
+                            .Some(k) => match existing_data.workspaces.get_view(k) {
+                                .Some(existing_meta) => existing_meta.backend_kind(),
+                                .None => backend,
+                            },
+                            .None => backend,
+                        }
+                    } else {
+                        backend
+                    }
+                    let meta = WorkspaceMetadata {
+                        workspace_id: base_meta.workspace_id,
+                        workspace_name: base_meta.workspace_name,
+                        profile: base_meta.profile,
+                        user_id: base_meta.user_id,
+                        auth_type: base_meta.auth_type,
+                        token_type: base_meta.token_type,
+                        workspace_url: base_meta.workspace_url,
+                        user_agent: base_meta.user_agent,
+                        secret_backend: .Some(effective_backend.as_str()),
                     }
                     let creds_store = WorkspaceCredentials.Browser {
                         workspace_url: ws.workspace_url.clone(),
@@ -1303,7 +1342,7 @@ pub fn login_auto_on_session(
                             meta,
                             creds_store,
                             .None,
-                            backend,
+                            effective_backend,
                         )?)
                     } catch {
                         err => .Err(err),
@@ -1317,7 +1356,7 @@ pub fn login_auto_on_session(
                                 auth_type: stored_meta.auth_type.clone(),
                                 user_id: stored_meta.user_id.clone(),
                                 workspace_url: ws.workspace_url.clone(),
-                                secret_backend: stored_meta.secret_backend ?? backend.as_str(),
+                                secret_backend: stored_meta.secret_backend ?? effective_backend.as_str(),
                             })
                         }
                         .Err(se) => {
@@ -1431,7 +1470,7 @@ priv fn run_login_auto_with_cdp(
     backend: SecretBackend,
     workspaces_path: str,
 ) -> (Result<LoginAutoOutcome, SlackError>, bool)
-    needs { CdpSocket, std.tasks.Tasks, std.sys.Env, std.sys.Clock, http.Client, SecretStoreRouter } {
+    needs { CdpSocket, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, http.Client, SecretStoreRouter } {
     with_cdp_session<(Result<LoginAutoOutcome, SlackError>, bool)>(
         |session: CdpSession| -> (Result<LoginAutoOutcome, SlackError>, bool) {
             let outcome_res: Result<LoginAutoOutcome, SlackError> = try {
@@ -1585,7 +1624,7 @@ pub layer SessionRefreshHooks.Live(cfg_dir: Option<str>): SessionRefreshHooks
         }
     }
 
-    fn capture_headless(workspace_url: str, timeout_ms: u64) -> bool {
+    fn capture_headless(profile: str, workspace_url: str, timeout_ms: u64) -> bool {
         let .Some(origin) = slack_workspace_origin(workspace_url) else {
             return false
         }
@@ -1603,16 +1642,9 @@ pub layer SessionRefreshHooks.Live(cfg_dir: Option<str>): SessionRefreshHooks
 
         let workspaces_path = workspaces_file_path(dir)
         let data = load_workspaces(workspaces_path)
-        let backend: SecretBackend = SecretBackend.File
-        for k in data.workspaces.keys_view() {
-            if data.workspaces.get_view(k) is .Some(meta) {
-                if meta.workspace_url is .Some(wurl) {
-                    if slack_workspace_origin(wurl) == .Some(origin.clone()) {
-                        backend = meta.backend_kind()
-                        break
-                    }
-                }
-            }
+        let backend: SecretBackend = match data.workspaces.get_view(profile) {
+            .Some(meta) => meta.backend_kind(),
+            .None => return false,
         }
 
         let secs_raw = std.u64.saturating_add(timeout_ms, 999u64) / 1_000u64
@@ -2078,7 +2110,7 @@ priv fn with_cli_auto_refresh<R: ?Discard>(
                 let .Some(profile_dir) = profile_dir_opt else {
                     fail err
                 }
-                let fresh_opt = refresher.refresh_if_needed(active.profile, profile_dir, active.creds)
+                let fresh_opt = refresher.refresh_if_needed(active.profile, profile_dir, cur_client.credentials())
                 let .Some(fresh) = fresh_opt else {
                     fail err
                 }
@@ -3660,12 +3692,12 @@ priv fn handle_messages_send(
 
     if !args.file.is_empty() {
         cli_precheck_upload_files(args.file.view_of())?
-        let (payload, warning) = with_cli_auto_refresh<(MessageSendFilesJson, Option<str>)>(
+        let (resolved, cur_client) = with_cli_auto_refresh<(ResolvedTarget, SlackClient)>(
             active,
             refresher,
         ) { client =>
             try {
-                let resolved = resolve_channel_target(
+                let r = resolve_channel_target(
                     client,
                     lim,
                     active.profile,
@@ -3674,24 +3706,31 @@ priv fn handle_messages_send(
                     args.channel,
                     true,
                 )?
-                let uploaded = upload_files_external(
-                    client,
-                    lim,
-                    args.file.view_of(),
-                    .Some(resolved.channel_id.clone()),
-                    clean_msg,
-                    .None,
-                )?
-                (
-                    MessageSendFilesJson {
-                        channel_id: uploaded.channel_id ?? resolved.channel_id,
-                        files: uploaded.files,
-                    },
-                    resolved.warning,
-                )
+                (r, client.clone())
             }
         }?
-        emit_target_warning(warning)
+        let already_refreshed: bool = !same_workspace_creds(active.creds, cur_client.credentials())
+        let refresh_dir: Option<str> = if active.is_stored && !already_refreshed {
+            try { .Some(browser_profile_dir()?) } catch { SlackError { .. } => .None }
+        } else {
+            .None
+        }
+        let uploaded = upload_files_external(
+            cur_client,
+            lim,
+            args.file.view_of(),
+            .Some(resolved.channel_id.clone()),
+            clean_msg,
+            .None,
+            refresher,
+            active.profile,
+            refresh_dir,
+        )?
+        let payload = MessageSendFilesJson {
+            channel_id: uploaded.channel_id ?? resolved.channel_id,
+            files: uploaded.files,
+        }
+        emit_target_warning(resolved.warning)
         if args.json {
             return emit_json_stdout(payload)
         }
@@ -3768,43 +3807,51 @@ priv fn handle_messages_reply(
 
     if !args.file.is_empty() {
         cli_precheck_upload_files(args.file.view_of())?
-        let (payload, warning) = with_cli_auto_refresh<(MessageReplyFilesJson, Option<str>)>(
-            active,
-            refresher,
-        ) { client =>
-            try {
-                let resolved = resolve_thread_target(
-                    client,
-                    lim,
-                    active.profile,
-                    cache_path,
-                    now_secs,
-                    args.channel,
-                    args.thread_ts,
-                )?
-                let norm_thread_ts = resolved.thread_ts ?? (resolved.ts ?? "")
-                if norm_thread_ts.is_empty() {
-                    fail SlackError.invalid_input("Thread timestamp is required.")
+        let (resolved, norm_thread_ts, cur_client) =
+            with_cli_auto_refresh<(ResolvedTarget, str, SlackClient)>(
+                active,
+                refresher,
+            ) { client =>
+                try {
+                    let r = resolve_thread_target(
+                        client,
+                        lim,
+                        active.profile,
+                        cache_path,
+                        now_secs,
+                        args.channel,
+                        args.thread_ts,
+                    )?
+                    let tts: str = (r.thread_ts ?? (r.ts ?? "")).clone()
+                    if tts.is_empty() {
+                        fail SlackError.invalid_input("Thread timestamp is required.")
+                    }
+                    (r, tts, client.clone())
                 }
-                let uploaded = upload_files_external(
-                    client,
-                    lim,
-                    args.file.view_of(),
-                    .Some(resolved.channel_id.clone()),
-                    clean_msg,
-                    .Some(norm_thread_ts.clone()),
-                )?
-                (
-                    MessageReplyFilesJson {
-                        channel_id: uploaded.channel_id ?? resolved.channel_id,
-                        thread_ts: norm_thread_ts,
-                        files: uploaded.files,
-                    },
-                    resolved.warning,
-                )
-            }
-        }?
-        emit_target_warning(warning)
+            }?
+        let already_refreshed: bool = !same_workspace_creds(active.creds, cur_client.credentials())
+        let refresh_dir: Option<str> = if active.is_stored && !already_refreshed {
+            try { .Some(browser_profile_dir()?) } catch { SlackError { .. } => .None }
+        } else {
+            .None
+        }
+        let uploaded = upload_files_external(
+            cur_client,
+            lim,
+            args.file.view_of(),
+            .Some(resolved.channel_id.clone()),
+            clean_msg,
+            .Some(norm_thread_ts.clone()),
+            refresher,
+            active.profile,
+            refresh_dir,
+        )?
+        let payload = MessageReplyFilesJson {
+            channel_id: uploaded.channel_id ?? resolved.channel_id,
+            thread_ts: norm_thread_ts,
+            files: uploaded.files,
+        }
+        emit_target_warning(resolved.warning)
         if args.json {
             return emit_json_stdout(payload)
         }
@@ -4423,42 +4470,52 @@ priv fn handle_files_upload(
     let cache_path = lookup_cache_path(active.cfg_dir)
     let now_secs = cli_now_secs()
 
-    let (uploaded, warning) = with_cli_auto_refresh<(UploadFilesResult, Option<str>)>(
-        active,
-        refresher,
-    ) { client =>
-        try {
-            let (target_ch, url_tts, warn): (Option<str>, Option<str>, Option<str>) =
-                match channel_opt {
-                    .Some(ch) => {
-                        let resolved = resolve_channel_target(
-                            client,
-                            lim,
-                            active.profile,
-                            cache_path,
-                            now_secs,
-                            ch,
-                            true,
-                        )?
-                        (.Some(resolved.channel_id), resolved.thread_ts, resolved.warning)
+    let (target_ch, target_thread_ts, warning, cur_client) =
+        with_cli_auto_refresh<(Option<str>, Option<str>, Option<str>, SlackClient)>(
+            active,
+            refresher,
+        ) { client =>
+            try {
+                let (ch_id, url_tts, warn): (Option<str>, Option<str>, Option<str>) =
+                    match channel_opt {
+                        .Some(ch) => {
+                            let resolved = resolve_channel_target(
+                                client,
+                                lim,
+                                active.profile,
+                                cache_path,
+                                now_secs,
+                                ch,
+                                true,
+                            )?
+                            (.Some(resolved.channel_id), resolved.thread_ts, resolved.warning)
+                        }
+                        .None => (.None, .None, .None),
                     }
-                    .None => (.None, .None, .None),
+                let tts: Option<str> = match explicit_thread_ts {
+                    .Some(ts) => .Some(ts.clone()),
+                    .None => url_tts,
                 }
-            let target_thread_ts: Option<str> = match explicit_thread_ts {
-                .Some(ts) => .Some(ts.clone()),
-                .None => url_tts,
+                (ch_id, tts, warn, client.clone())
             }
-            let res = upload_files_external(
-                client,
-                lim,
-                args.files.view_of(),
-                target_ch,
-                clean_msg,
-                target_thread_ts,
-            )?
-            (res, warn)
-        }
-    }?
+        }?
+    let already_refreshed: bool = !same_workspace_creds(active.creds, cur_client.credentials())
+    let refresh_dir: Option<str> = if active.is_stored && !already_refreshed {
+        try { .Some(browser_profile_dir()?) } catch { SlackError { .. } => .None }
+    } else {
+        .None
+    }
+    let uploaded = upload_files_external(
+        cur_client,
+        lim,
+        args.files.view_of(),
+        target_ch,
+        clean_msg,
+        target_thread_ts,
+        refresher,
+        active.profile,
+        refresh_dir,
+    )?
     emit_target_warning(warning)
 
     if args.json {
@@ -4565,7 +4622,7 @@ priv fn handle_users_info(
     if args.user.trim().is_empty() {
         fail SlackError.invalid_input("User target must not be empty.")
     }
-    let parsed_ref = parse_target_ref(args.user, false, true)?
+    let parsed_ref = parse_target_ref(args.user, TargetExpect.UserOnly)?
     let active = resolve_active_client(args.workspace)?
     let cache_path = lookup_cache_path(active.cfg_dir)
     let now_secs = cli_now_secs()

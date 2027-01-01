@@ -742,7 +742,10 @@ priv fn render_rich_text_subblock(sub: view std.json.Value, plain_mode: bool) ->
                             if plain_mode {
                                 rendered_items.push(item_text)
                             } else if is_ordered {
-                                let num = offset + item_idx + 1u64
+                                let num = std.u64.saturating_add(
+                                    std.u64.saturating_add(offset, item_idx),
+                                    1u64,
+                                )
                                 rendered_items.push("${num}. ${item_text}")
                             } else {
                                 rendered_items.push("• ${item_text}")

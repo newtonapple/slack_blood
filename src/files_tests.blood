@@ -106,6 +106,11 @@ test "assert_slack_file_url accepts https *.slack.com and rejects http, bare sla
         "https://slack.com/files-pri/T1-F1/report.pdf",
         "https://files.slack.com.evil.com/files-pri/T1-F1/report.pdf",
         "https://evil.example/file.bin",
+        "https://user@files.slack.com/files-pri/T1-F1/report.pdf",
+        "https://user:pass@files.slack.com/files-pri/T1-F1/report.pdf",
+        "https://files.slack.com:8443/files-pri/T1-F1/report.pdf",
+        "https://files.slack.com:443/files-pri/T1-F1/report.pdf",
+        "https://files.slack.com/files-pri/T1-F1/with space.pdf",
         "not-a-url",
         "",
     ]
@@ -432,6 +437,95 @@ test "download_slack_file fetches files.info, downloads bytes, and writes via Pr
     }
 }
 
+test "download_slack_file pre-validates invalid output paths before any HTTP call" {
+    let cfg = http.ClientStubConfig {
+        default_reply: .Some(ftest_json_reply("{\"ok\":true}")?),
+    }
+    provide {
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+        PrivateFileIo.Mem,
+        http.Client.Stub(move cfg),
+    } {
+        let client = ftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        std.sys.Fs.make_dir_all("/existing-dir")?
+        std.sys.Fs.write("/not-a-dir", std.bytes.of_str("x"))?
+
+        assert (try download_slack_file(client, lim, "F1", ""))
+            is .Err(SlackError { code: .InvalidInput, .. })
+        assert (try download_slack_file(client, lim, "F1", "/existing-dir"))
+            is .Err(SlackError { code: .InvalidInput, .. })
+        assert (try download_slack_file(client, lim, "F1", "/existing-dir/"))
+            is .Err(SlackError { code: .InvalidInput, .. })
+        assert (try download_slack_file(client, lim, "F1", "/missing-parent/out.bin"))
+            is .Err(SlackError { code: .InvalidInput, .. })
+        assert (try download_slack_file(client, lim, "F1", "/not-a-dir/out.bin"))
+            is .Err(SlackError { code: .InvalidInput, .. })
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "download_file_bytes rejects userinfo/port redirects and never re-attaches auth after leaving Slack" {
+    // 1. Redirect to userinfo or non-default port on *.slack.com is rejected before following
+    let bad_port_replies: Vec<http.StubReply> = [
+        ftest_reply(302u16, [], [("Location", "https://files.slack.com:8443/files-pri/T1-F1/x.bin")])?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        FScriptedReplies(move bad_port_replies),
+    } {
+        let client = ftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let res = try download_file_bytes(client, lim, "https://files.slack.com/files-pri/T1-F1/a.bin")
+        assert res is .Err(SlackError { code: .InvalidInput, .. })
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+
+    let bad_userinfo_replies: Vec<http.StubReply> = [
+        ftest_reply(302u16, [], [("Location", "https://evil@cdn.example.com/signed.bin")])?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        FScriptedReplies(move bad_userinfo_replies),
+    } {
+        let client = ftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let res = try download_file_bytes(client, lim, "https://files.slack.com/files-pri/T1-F1/a.bin")
+        assert res is .Err(SlackError { code: .InvalidInput, .. })
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+
+    // 2. Off-Slack hop bouncing back to *.slack.com must NOT re-attach Slack credentials
+    let bounce_replies: Vec<http.StubReply> = [
+        ftest_reply(302u16, [], [("Location", "https://cdn.example.com/hop")])?,
+        ftest_reply(302u16, [], [("Location", "https://files.slack.com/files-pri/T1-F1/back.bin")])?,
+        ftest_reply(200u16, std.bytes.of_str("payload"), [("Content-Type", "application/octet-stream")])?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        FScriptedReplies(move bounce_replies),
+    } {
+        let client = ftest_standard_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let (bytes, _) = download_file_bytes(client, lim, "https://files.slack.com/files-pri/T1-F1/start.bin")?
+        assert bytes == std.bytes.of_str("payload")
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert reqs[0u64].headers.get("Authorization") == .Some("Bearer xoxb-file-secret-tok")
+        assert reqs[1u64].headers.get("Authorization") == .None
+        assert reqs[2u64].headers.get("Authorization") == .None
+    }
+}
+
 test "files_list sends channel, count, and page parameters" {
     let cfg = http.ClientStubConfig {
         default_reply: .Some(ftest_json_reply("{\"ok\":true,\"files\":[]}")?),
@@ -460,25 +554,34 @@ test "upload_files_external validates empty list, missing, empty, and directory 
     let cfg = http.ClientStubConfig {
         default_reply: .Some(ftest_json_reply("{\"ok\":true}")?),
     }
-    provide { std.sys.Clock.Test, std.sys.MemFs, http.Client.Stub(move cfg) } {
+    provide {
+        std.sys.Env.Empty,
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+        RefreshLockIo.Mem,
+        SessionRefreshHooks.Disabled,
+        http.Client.Stub(move cfg),
+    } {
         let client = ftest_standard_client()?
         let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
 
         std.sys.Fs.write("/ok.txt", std.bytes.of_str("non-empty"))?
         std.sys.Fs.write("/empty.txt", [])?
         std.sys.Fs.make_dir_all("/a-dir")?
 
-        assert (try upload_files_external(client, lim, [], .Some("C1"), .None, .None))
+        assert (try upload_files_external(client, lim, [], .Some("C1"), .None, .None, refresher))
             is .Err(SlackError { code: .InvalidInput, .. })
-        assert (try upload_files_external(client, lim, ["/missing.txt"], .Some("C1"), .None, .None))
+        assert (try upload_files_external(client, lim, ["/missing.txt"], .Some("C1"), .None, .None, refresher))
             is .Err(SlackError { code: .InvalidInput, .. })
-        assert (try upload_files_external(client, lim, ["/empty.txt"], .Some("C1"), .None, .None))
+        assert (try upload_files_external(client, lim, ["/empty.txt"], .Some("C1"), .None, .None, refresher))
             is .Err(SlackError { code: .InvalidInput, .. })
-        assert (try upload_files_external(client, lim, ["/a-dir"], .Some("C1"), .None, .None))
+        assert (try upload_files_external(client, lim, ["/a-dir"], .Some("C1"), .None, .None, refresher))
             is .Err(SlackError { code: .InvalidInput, .. })
         // Second file invalid must reject whole batch before Step 1 of first file!
-        assert (try upload_files_external(client, lim, ["/ok.txt", "/empty.txt"], .Some("C1"), .None, .None))
+        assert (try upload_files_external(client, lim, ["/ok.txt", "/empty.txt"], .Some("C1"), .None, .None, refresher))
             is .Err(SlackError { code: .InvalidInput, .. })
 
         assert http.ClientStubCtrl.request_count() == 0u64
@@ -494,14 +597,19 @@ test "upload_files_external runs 3-step upload with zero Slack auth headers on S
         ftest_json_reply("{\"ok\":true,\"files\":[{\"id\":\"F101\",\"title\":\"one.txt\"},{\"id\":\"F102\",\"title\":\"two.bin\"}]}")?,
     ]
     provide {
+        std.sys.Env.Empty,
         std.sys.Clock.Test,
         std.sys.MemFs,
+        RefreshLockIo.Mem,
+        SessionRefreshHooks.Disabled,
         http.Client.Stub(http.ClientStubConfig.empty()),
         FScriptedReplies(move replies),
     } {
         let client = ftest_browser_client_with_scope(.Some(.Files))?
         let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
 
         std.sys.Fs.make_dir_all("/work")?
         std.sys.Fs.write("/work/one.txt", std.bytes.of_str("hello"))?
@@ -514,6 +622,7 @@ test "upload_files_external runs 3-step upload with zero Slack auth headers on S
             .Some("C777"),
             .Some("Here are the files"),
             .Some("1712345600.000100"),
+            refresher,
         )?
 
         assert res == UploadFilesResult {
@@ -566,18 +675,23 @@ test "upload_files_external aborts before Step 3 when Step 2 upload fails" {
         ftest_json_reply("{\"ok\":true,\"files\":[]}")?,
     ]
     provide {
+        std.sys.Env.Empty,
         std.sys.Clock.Test,
         std.sys.MemFs,
+        RefreshLockIo.Mem,
+        SessionRefreshHooks.Disabled,
         http.Client.Stub(http.ClientStubConfig.empty()),
         FScriptedReplies(move replies),
     } {
         let client = ftest_standard_client()?
         let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
 
         std.sys.Fs.write("/report.csv", std.bytes.of_str("a,b\n1,2\n"))?
 
-        let res = try upload_files_external(client, lim, ["/report.csv"], .Some("C1"), .None, .None)
+        let res = try upload_files_external(client, lim, ["/report.csv"], .Some("C1"), .None, .None, refresher)
         match res {
             .Ok(_) => assert false,
             .Err(err) => {
@@ -594,18 +708,103 @@ test "upload_files_external aborts before Step 3 when Step 2 upload fails" {
         ftest_json_reply("{\"ok\":true,\"upload_url\":\"http://uploads.s3.amazonaws.com/insecure\",\"file_id\":\"F102\"}")?,
     ]
     provide {
+        std.sys.Env.Empty,
         std.sys.Clock.Test,
         std.sys.MemFs,
+        RefreshLockIo.Mem,
+        SessionRefreshHooks.Disabled,
         http.Client.Stub(http.ClientStubConfig.empty()),
         FScriptedReplies(move bad_url_replies),
     } {
         let client = ftest_standard_client()?
         let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
 
         std.sys.Fs.write("/report.csv", std.bytes.of_str("a,b\n1,2\n"))?
-        let res = try upload_files_external(client, lim, ["/report.csv"], .Some("C1"), .None, .None)
+        let res = try upload_files_external(client, lim, ["/report.csv"], .Some("C1"), .None, .None, refresher)
         assert res is .Err(SlackError { code: .InvalidInput, .. })
         assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "upload_files_external refreshes mid-batch 401 without re-uploading earlier files" {
+    let stale_creds = WorkspaceCredentials.Browser {
+        workspace_url: "https://acme.slack.com",
+        xoxc: std.Redacted.new<str>("xoxc-stale-up"),
+        xoxd: std.Redacted.new<str>("xoxd-stale-up"),
+        dbd: .None,
+        dbd_scope: .None,
+        user_agent: .Some("Mozilla/5.0 FileTest"),
+    }
+    let fresh_creds = WorkspaceCredentials.Browser {
+        workspace_url: "https://acme.slack.com",
+        xoxc: std.Redacted.new<str>("xoxc-fresh-up"),
+        xoxd: std.Redacted.new<str>("xoxd-fresh-up"),
+        dbd: .None,
+        dbd_scope: .None,
+        user_agent: .Some("Mozilla/5.0 FileTest"),
+    }
+    let replies: Vec<http.StubReply> = [
+        // File 1 succeeds (Step 1 + Step 2)
+        ftest_json_reply("{\"ok\":true,\"upload_url\":\"https://uploads.s3.amazonaws.com/f1\",\"file_id\":\"F1\"}")?,
+        ftest_reply(200u16, std.bytes.of_str("OK"), [])?,
+        // File 2 Step 1 hits HTTP 401 -> refreshes once and retries ONLY File 2 Step 1
+        ftest_reply(401u16, std.bytes.of_str("{\"ok\":false}"), [("Content-Type", "application/json")])?,
+        ftest_json_reply("{\"ok\":true,\"upload_url\":\"https://uploads.s3.amazonaws.com/f2\",\"file_id\":\"F2\"}")?,
+        ftest_reply(200u16, std.bytes.of_str("OK"), [])?,
+        // Step 3 completes both files using the refreshed credentials
+        ftest_json_reply("{\"ok\":true,\"files\":[{\"id\":\"F1\",\"title\":\"a.txt\"},{\"id\":\"F2\",\"title\":\"b.txt\"}]}")?,
+    ]
+    let state = std.sync.Shared.new_mutex<MockRefreshState>(MockRefreshState {
+        stored: .Some(stale_creds.clone()),
+        renewed_on_capture: .Some(fresh_creds.clone()),
+        capture_succeeds: true,
+        wall_ns: 1_000_000_000_000i64,
+        lookup_calls: 0u64,
+        capture_calls: 0u64,
+        last_capture_url: "",
+        last_capture_timeout_ms: 0u64,
+    })
+    let state_for_layer = std.sync.Shared.share<std.sync.Mutex<MockRefreshState>>(state)
+    defer sr_release_mock_state(move state)
+
+    provide {
+        std.sys.Env.Empty,
+        std.sys.Clock.Test,
+        std.sys.MemFs(),
+        RefreshLockIo.Mem,
+        MockSessionRefreshHooks(move state_for_layer),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        FScriptedReplies(move replies),
+    } {
+        sr_setup_owned_profile("/cfg/browser-profile")?
+        std.sys.Fs.write("/a.txt", std.bytes.of_str("one"))?
+        std.sys.Fs.write("/b.txt", std.bytes.of_str("two"))?
+
+        let client = SlackClient.new(stale_creds, "Acme", RetryConfig { max_retries: 0u64 })?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+        let refresher = SessionRefresher.new()
+        defer SessionRefresher.release(move refresher)
+
+        let res = upload_files_external(
+            client,
+            lim,
+            ["/a.txt", "/b.txt"],
+            .Some("C1"),
+            .None,
+            .None,
+            refresher,
+            "T1",
+            .Some("/cfg/browser-profile"),
+        )?
+        assert res.files.len() == 2u64
+        // Exactly 6 HTTP requests: F1(1+2), F2(401 + retry + 2), Step3 — F1 never re-uploaded!
+        assert http.ClientStubCtrl.request_count() == 6u64
+        let reqs = http.ClientStubCtrl.requests()
+        assert ftest_body_text(reqs[3u64])?.contains("token=xoxc-fresh-up")
+        assert ftest_body_text(reqs[5u64])?.contains("token=xoxc-fresh-up")
     }
 }

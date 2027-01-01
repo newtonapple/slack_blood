@@ -261,3 +261,11 @@ test "format_message_body prefers rich_text blocks, falls back to text, resolves
     let formatted2 = format_message_body(msg_text_only, users, channels)
     assert formatted2 == "Hello @alice see Runbook (https://docs.example.com)"
 }
+
+test "render_rich_text_blocks saturates ordered list offset at u64::MAX without trapping" {
+    let blocks = parse_json_or_fail(
+        "[{\"type\":\"rich_text\",\"elements\":[{\"type\":\"rich_text_list\",\"style\":\"ordered\",\"offset\":18446744073709551615,\"elements\":[{\"type\":\"rich_text_section\",\"elements\":[{\"type\":\"text\",\"text\":\"first\"}]},{\"type\":\"rich_text_section\",\"elements\":[{\"type\":\"text\",\"text\":\"second\"}]}]}]}]",
+    )?
+    let rendered = render_rich_text_blocks(blocks, false)
+    assert rendered == "18446744073709551615. first\n18446744073709551615. second"
+}

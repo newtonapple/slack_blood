@@ -175,24 +175,24 @@ test "workspace_mismatch_warning and resolve_file_id handle matching and mismatc
 }
 
 test "parse_target_ref classifies URLs, direct IDs, prefixed IDs, emails, and names" {
-    assert parse_target_ref("C0123456789", true, false)? == .ChannelId("C0123456789")
-    assert parse_target_ref("#C0123456789", true, false)? == .ChannelId("C0123456789")
-    assert parse_target_ref("@U0123456789", false, true)? == .UserId("U0123456789")
-    assert parse_target_ref("@W0123456789", true, true)? == .UserId("W0123456789")
-    assert parse_target_ref("<https://acme.slack.com/archives/G0123456789>", true, false)?
+    assert parse_target_ref("C0123456789", TargetExpect.ChannelOnly)? == .ChannelId("C0123456789")
+    assert parse_target_ref("#C0123456789", TargetExpect.ChannelOnly)? == .ChannelId("C0123456789")
+    assert parse_target_ref("@U0123456789", TargetExpect.UserOnly)? == .UserId("U0123456789")
+    assert parse_target_ref("@W0123456789", TargetExpect.ChannelOrUser)? == .UserId("W0123456789")
+    assert parse_target_ref("<https://acme.slack.com/archives/G0123456789>", TargetExpect.ChannelOnly)?
         == .ChannelId("G0123456789")
-    assert parse_target_ref("https://acme.slack.com/team/U0123456789", false, true)?
+    assert parse_target_ref("https://acme.slack.com/team/U0123456789", TargetExpect.UserOnly)?
         == .UserId("U0123456789")
-    assert parse_target_ref("#general", true, false)? == .ChannelName("general")
-    assert parse_target_ref("@alice", false, true)? == .UserHandle("alice")
-    assert parse_target_ref("alice@example.com", false, true)? == .UserEmail("alice@example.com")
-    assert parse_target_ref("general", true, false)? == .ChannelName("general")
-    assert parse_target_ref("alice", false, true)? == .UserHandle("alice")
+    assert parse_target_ref("#general", TargetExpect.ChannelOnly)? == .ChannelName("general")
+    assert parse_target_ref("@alice", TargetExpect.UserOnly)? == .UserHandle("alice")
+    assert parse_target_ref("alice@example.com", TargetExpect.UserOnly)? == .UserEmail("alice@example.com")
+    assert parse_target_ref("general", TargetExpect.ChannelOnly)? == .ChannelName("general")
+    assert parse_target_ref("alice", TargetExpect.UserOnly)? == .UserHandle("alice")
 
     // Disallowed kind rejects cleanly
-    let bad_u: Result<TargetRef, SlackError> = try { parse_target_ref("@alice", true, false)? }
+    let bad_u: Result<TargetRef, SlackError> = try { parse_target_ref("@alice", TargetExpect.ChannelOnly)? }
     assert bad_u is .Err(SlackError { code: .InvalidInput, .. })
-    let bad_c: Result<TargetRef, SlackError> = try { parse_target_ref("#general", false, true)? }
+    let bad_c: Result<TargetRef, SlackError> = try { parse_target_ref("#general", TargetExpect.UserOnly)? }
     assert bad_c is .Err(SlackError { code: .InvalidInput, .. })
 }
 

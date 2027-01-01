@@ -292,78 +292,6 @@ priv struct WfDraftDestinationThread {
     broadcast: bool,
 }
 
-priv fn wf_render_rich_text_leaf(el: view std.json.Value) -> str {
-    let kind: str = wf_json_str(el, "type") ?? ""
-    match kind {
-        "text" => wf_json_str(el, "text") ?? "",
-        "emoji" => match wf_json_nonempty_str(el, "name") {
-            .Some(name) => ":${name}:",
-            .None => "",
-        },
-        "link" => match wf_json_nonempty_str(el, "text") {
-            .Some(label) => label,
-            .None => wf_json_str(el, "url") ?? "",
-        },
-        "user" => match wf_json_nonempty_str(el, "user_id") {
-            .Some(uid) => "<@${uid}>",
-            .None => "",
-        },
-        "channel" => match wf_json_nonempty_str(el, "channel_id") {
-            .Some(cid) => "<#${cid}>",
-            .None => "",
-        },
-        "usergroup" => match wf_json_nonempty_str(el, "usergroup_id") {
-            .Some(ugid) => "<!subteam^${ugid}>",
-            .None => "",
-        },
-        "broadcast" => match wf_json_nonempty_str(el, "range") {
-            .Some(r) => "<!${r}>",
-            .None => "",
-        },
-        "date" => wf_json_str(el, "fallback") ?? "",
-        _ => wf_json_str(el, "text") ?? "",
-    }
-}
-
-priv fn wf_render_rich_text_element(el: view std.json.Value) -> str {
-    let kind: str = wf_json_str(el, "type") ?? ""
-    match kind {
-        "rich_text_section" | "rich_text_quote" | "rich_text_preformatted" => {
-            let .Some(children) = el.get_view("elements") else {
-                return ""
-            }
-            if !children.is_array() {
-                return ""
-            }
-            let out: str = ""
-            let n: u64 = children.len()
-            for i in 0u64..n {
-                if children.at_view(i) is .Some(child) {
-                    out.push(wf_render_rich_text_leaf(child))
-                }
-            }
-            out
-        }
-        "rich_text_list" => {
-            let .Some(children) = el.get_view("elements") else {
-                return ""
-            }
-            if !children.is_array() {
-                return ""
-            }
-            let parts: Vec<str> = []
-            let n: u64 = children.len()
-            for i in 0u64..n {
-                if children.at_view(i) is .Some(child) {
-                    parts.push(wf_render_rich_text_element(child))
-                }
-            }
-            std.text.join(parts, "\n")
-        }
-        _ => wf_render_rich_text_leaf(el),
-    }
-}
-
 priv fn wf_extract_blocks_text(blocks_val: view std.json.Value) -> str {
     if !blocks_val.is_array() {
         return ""
@@ -376,32 +304,10 @@ priv fn wf_extract_blocks_text(blocks_val: view std.json.Value) -> str {
         }
         let btype: str = wf_json_str(blk, "type") ?? ""
         if btype == "rich_text" {
-            let .Some(els) = blk.get_view("elements") else {
-                continue
+            let rendered = render_single_rich_text_block(blk, true)
+            if !rendered.is_empty() {
+                block_texts.push(rendered)
             }
-            if !els.is_array() {
-                continue
-            }
-            let en: u64 = els.len()
-            let acc: str = ""
-            let prev_type: str = ""
-            for j in 0u64..en {
-                let .Some(el) = els.at_view(j) else {
-                    continue
-                }
-                let el_type: str = wf_json_str(el, "type") ?? ""
-                let part: str = wf_render_rich_text_element(el)
-                let needs_break: bool = el_type != "rich_text_section"
-                    || (!prev_type.is_empty() && prev_type != "rich_text_section")
-                if !acc.is_empty() && !part.is_empty() && needs_break {
-                    if !acc.ends_with("\n") && !part.starts_with("\n") {
-                        acc.push("\n")
-                    }
-                }
-                acc.push(part)
-                prev_type = el_type
-            }
-            block_texts.push(acc)
         } else if blk.get_view("text") is .Some(tv) {
             if tv.as_str() is .Some(s) {
                 block_texts.push(s)
@@ -1359,8 +1265,10 @@ pub fn list_users(
     let out: Vec<std.json.Value> = []
     let seen_cursors: Set<str> = Set.new<str>()
     let cursor_opt: Option<str> = .None
+    let pages: u64 = 0u64
 
-    loop {
+    while pages < MAX_LOOKUP_PAGES {
+        pages = pages + 1u64
         let params: Vec<SlackParam> = [
             SlackParam.Text { name: "limit", value: "200" },
         ]

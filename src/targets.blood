@@ -427,18 +427,29 @@ pub enum TargetRef {
     UserEmail(str),
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub enum TargetExpect {
+    ChannelOnly,
+    UserOnly,
+    ChannelOrUser,
+}
+
 /// Parses a user-supplied target reference (URL, ID, `#C...`, `@U...`, email, `#channel`, `@user`, or bare name).
 pub fn parse_target_ref(
     raw: str,
-    allow_channel: bool,
-    allow_user: bool,
+    expect: TargetExpect,
 ) -> TargetRef fails { SlackError } {
     let cleaned = clean_slack_ref(raw)
     if cleaned.is_empty() {
         fail SlackError.invalid_input("Target reference must not be empty.")
     }
-    if !allow_channel && !allow_user {
-        fail SlackError.invalid_input("Target reference cannot be parsed when no target kind is allowed.")
+    let allow_channel: bool = match expect {
+        .ChannelOnly | .ChannelOrUser => true,
+        .UserOnly => false,
+    }
+    let allow_user: bool = match expect {
+        .UserOnly | .ChannelOrUser => true,
+        .ChannelOnly => false,
     }
 
     if is_slack_link(cleaned) {
@@ -748,7 +759,7 @@ pub fn cache_find_channel_by_name(
 }
 
 /// Finds a cached channel name by channel ID.
-pub fn cache_find_channel_name_by_id(
+priv fn cache_find_channel_name_by_id(
     cache: LookupCacheFile,
     profile: str,
     id: str,
@@ -1168,24 +1179,7 @@ priv fn open_dm_channel(
     lim: SlackRateLimiter,
     user_id: str,
 ) -> str needs { http.Client, std.sys.Clock } fails { SlackError } {
-    let params: Vec<SlackParam> = [
-        SlackParam.Text { name: "users", value: user_id.clone() },
-    ]
-    let resp = client.request_with_limiter(lim, "conversations.open", params)?
-    let dm_id = match resp.get_view("channel") {
-        .Some(ch) => match ch.get_view("id") {
-            .Some(v) => v.as_str() ?? "",
-            .None => "",
-        },
-        .None => "",
-    }
-    if dm_id.is_empty() {
-        fail SlackError {
-            code: .Unknown,
-            message: "Slack conversations.open did not return a channel ID for user '${user_id}'.",
-        }
-    }
-    dm_id
+    open_conversation(client, lim, [user_id.clone()])?
 }
 
 priv fn lookup_user_by_email_live(
@@ -1339,7 +1333,12 @@ pub fn resolve_channel_target(
     }
 
     let explicit_channel = cleaned.byte(0u64) == 35u8
-    let parsed_ref = parse_target_ref(cleaned, true, open_dm_for_user)?
+    let expect = if open_dm_for_user {
+        TargetExpect.ChannelOrUser
+    } else {
+        TargetExpect.ChannelOnly
+    }
+    let parsed_ref = parse_target_ref(cleaned, expect)?
     match parsed_ref {
         .ChannelId(cid) => ResolvedTarget { channel_id: cid },
         .UserId(uid) => {
@@ -1454,7 +1453,7 @@ pub fn resolve_user_target(
     now_secs: i64,
     raw: str,
 ) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, PrivateFileIo } fails { SlackError } {
-    let parsed_ref = parse_target_ref(raw, false, true)?
+    let parsed_ref = parse_target_ref(raw, TargetExpect.UserOnly)?
     match parsed_ref {
         .UserId(uid) => uid,
         .UserEmail(email) => {

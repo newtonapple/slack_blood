@@ -40,17 +40,30 @@ pub struct SessionRefreshConfig {
     pub capture_timeout_ms: u64 = DEFAULT_REFRESH_CAPTURE_TIMEOUT_MS,
 }
 
-@derive(Copy, std.Eq, std.Show)
-pub enum LockAcquireOutcome {
-    Acquired,
-    Exists,
+@derive(Copy, std.Eq)
+pub struct RefreshLockToken {
+    pub file_id: Option<std.sys.FileId>,
+    pub mtime_ns: i64,
 }
 
-/// Low-level seam for atomic `0600` cross-process refresh lockfile operations.
+pub linear enum RefreshLockHandle {
+    Fd(std.os.Fd),
+    Mem(RefreshLockToken),
+}
+
+pub linear enum LockAcquireOutcome {
+    Acquired(RefreshLockHandle),
+    Held,
+}
+
+/// Low-level seam for cross-process refresh lockfile operations.
+/// `Live` holds an open `0600` descriptor under non-blocking OS `flock` (kernel-released
+/// on close or process exit, immune to stale-lock TOCTOU races). `Mem` simulates
+/// exclusive file creation with identity-checked stale-lock recovery and release under `MemFs`.
 pub shareable service RefreshLockIo {
-    fn try_create_exclusive_0600(path: str) -> LockAcquireOutcome fails { std.sys.IoError };
-    fn mtime_ns(path: str) -> Option<i64>;
-    fn remove_quiet(path: str);
+    fn try_acquire_lock(path: str) -> LockAcquireOutcome fails { std.sys.IoError };
+    fn try_recover_stale(path: str, wall_now_ns: i64, stale_ms: u64) -> bool;
+    fn release_lock(path: str, move handle: RefreshLockHandle);
 }
 
 priv fn remove_lockfile_best_effort(path: str) -> bool needs { std.sys.Fs } {
@@ -62,29 +75,60 @@ priv fn remove_lockfile_best_effort(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn lock_token_for_path(path: str) -> Option<RefreshLockToken> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        .Some(RefreshLockToken {
+            file_id: st.file_id(),
+            mtime_ns: st.modified.ns,
+        })
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
 pub layer RefreshLockIo.Live: RefreshLockIo needs { std.sys.Fs, std.os.Libc } {
-    fn try_create_exclusive_0600(path: str) -> LockAcquireOutcome fails { std.sys.IoError } {
-        let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL
+    fn try_acquire_lock(path: str) -> LockAcquireOutcome fails { std.sys.IoError } {
+        // Refuse pre-existing symlinks or directories at the lockfile path.
+        let existing_kind: Option<std.sys.FileKind> = try {
+            let st = std.sys.Fs.lstat(path)?
+            .Some(st.kind)
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .None,
+            std.sys.IoError { kind, path: err_path } => {
+                fail std.sys.IoError { kind, path: err_path }
+            }
+        }
+        if existing_kind is .Some(kind) && kind != .File {
+            fail std.sys.IoError { kind: .Denied, path: path.clone() }
+        }
+
         let fd_res: Result<std.os.Fd, std.os.Errno> = try {
-            .Ok(std.os.open(path, flags, 0o600u32)?)
+            .Ok(std.os.lock_file(path)?)
         } catch {
             std.os.Errno { code } => .Err(std.os.Errno { code }),
         }
         match move fd_res {
             .Ok(fd) => {
-                try {
-                    std.os.close(move fd)?
+                let chmod_res: Result<(), std.sys.IoError> = try {
+                    std.sys.set_file_mode(fd, 0o600u32)?
+                    .Ok(())
                 } catch {
-                    std.os.Errno { code } => {
-                        let _ = remove_lockfile_best_effort(path)
-                        fail std.sys.io_of(code, path)
+                    std.sys.IoError { kind, path: err_path } => {
+                        .Err(std.sys.IoError { kind, path: err_path })
                     }
                 }
-                LockAcquireOutcome.Acquired
+                match chmod_res {
+                    .Ok(()) => LockAcquireOutcome.Acquired(RefreshLockHandle.Fd(move fd)),
+                    .Err(err) => {
+                        std.os.close_quiet(move fd)
+                        fail err
+                    }
+                }
             }
             .Err(std.os.Errno { code }) => {
-                if code == std.os.EEXIST {
-                    LockAcquireOutcome.Exists
+                if code == std.os.EAGAIN {
+                    LockAcquireOutcome.Held
                 } else {
                     fail std.sys.io_of(code, path)
                 }
@@ -92,22 +136,21 @@ pub layer RefreshLockIo.Live: RefreshLockIo needs { std.sys.Fs, std.os.Libc } {
         }
     }
 
-    fn mtime_ns(path: str) -> Option<i64> {
-        try {
-            let st = std.sys.Fs.lstat(path)?
-            .Some(st.modified.ns)
-        } catch {
-            std.sys.IoError { .. } => .None,
-        }
+    fn try_recover_stale(_path: str, _wall_now_ns: i64, _stale_ms: u64) -> bool {
+        // OS advisory flock is automatically released by the kernel on close or process exit.
+        false
     }
 
-    fn remove_quiet(path: str) {
-        let _ = remove_lockfile_best_effort(path)
+    fn release_lock(_path: str, move handle: RefreshLockHandle) {
+        match move handle {
+            .Fd(fd) => std.os.close_quiet(move fd),
+            .Mem(_) => {}
+        }
     }
 }
 
 pub layer RefreshLockIo.Mem: RefreshLockIo needs { std.sys.Fs } {
-    fn try_create_exclusive_0600(path: str) -> LockAcquireOutcome fails { std.sys.IoError } {
+    fn try_acquire_lock(path: str) -> LockAcquireOutcome fails { std.sys.IoError } {
         let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
             .Ok(std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?)
         } catch {
@@ -118,11 +161,15 @@ pub layer RefreshLockIo.Mem: RefreshLockIo needs { std.sys.Fs } {
         match move fd_res {
             .Ok(fd) => {
                 std.sys.Fs.close_quiet(move fd)
-                LockAcquireOutcome.Acquired
+                let token = lock_token_for_path(path) ?? RefreshLockToken {
+                    file_id: .None,
+                    mtime_ns: 0i64,
+                }
+                LockAcquireOutcome.Acquired(RefreshLockHandle.Mem(token))
             }
             .Err(err) => {
                 if err.kind == std.sys.IoKind.Exists {
-                    LockAcquireOutcome.Exists
+                    LockAcquireOutcome.Held
                 } else {
                     fail err
                 }
@@ -130,17 +177,30 @@ pub layer RefreshLockIo.Mem: RefreshLockIo needs { std.sys.Fs } {
         }
     }
 
-    fn mtime_ns(path: str) -> Option<i64> {
-        try {
-            let st = std.sys.Fs.lstat(path)?
-            .Some(st.modified.ns)
-        } catch {
-            std.sys.IoError { .. } => .None,
+    fn try_recover_stale(path: str, wall_now_ns: i64, stale_ms: u64) -> bool {
+        let .Some(observed) = lock_token_for_path(path) else {
+            return false
+        }
+        if !is_refresh_lock_stale(wall_now_ns, observed.mtime_ns, stale_ms) {
+            return false
+        }
+        // Verify lockfile identity still matches before unlinking so we do not remove a replacement.
+        if lock_token_for_path(path) == .Some(observed) {
+            remove_lockfile_best_effort(path)
+        } else {
+            false
         }
     }
 
-    fn remove_quiet(path: str) {
-        let _ = remove_lockfile_best_effort(path)
+    fn release_lock(path: str, move handle: RefreshLockHandle) {
+        match move handle {
+            .Fd(fd) => std.sys.Fs.close_quiet(move fd),
+            .Mem(expected) => {
+                if lock_token_for_path(path) == .Some(expected) {
+                    let _ = remove_lockfile_best_effort(path)
+                }
+            }
+        }
     }
 }
 
@@ -148,7 +208,7 @@ pub layer RefreshLockIo.Mem: RefreshLockIo needs { std.sys.Fs } {
 /// and wall-clock timestamps for stale-lock age checks.
 pub shareable service SessionRefreshHooks {
     fn lookup_credentials(profile: str) -> Option<WorkspaceCredentials>;
-    fn capture_headless(workspace_url: str, timeout_ms: u64) -> bool;
+    fn capture_headless(profile: str, workspace_url: str, timeout_ms: u64) -> bool;
     fn now_wall_ns() -> i64;
 }
 
@@ -157,7 +217,7 @@ pub layer SessionRefreshHooks.Disabled: SessionRefreshHooks {
         .None
     }
 
-    fn capture_headless(_workspace_url: str, _timeout_ms: u64) -> bool {
+    fn capture_headless(_profile: str, _workspace_url: str, _timeout_ms: u64) -> bool {
         false
     }
 
@@ -166,14 +226,15 @@ pub layer SessionRefreshHooks.Disabled: SessionRefreshHooks {
     }
 }
 
-/// Linear guard owning a cross-process refresh lockfile; release removes it on every exit path.
+/// Linear guard owning a cross-process refresh lockfile; release unlocks it on every exit path.
 pub linear struct RefreshLockGuard {
     pub path: str,
+    priv handle: RefreshLockHandle,
 }
 
 pub fn RefreshLockGuard.release(move guard: RefreshLockGuard) needs { RefreshLockIo } {
-    let RefreshLockGuard { path } = move guard
-    RefreshLockIo.remove_quiet(path)
+    let RefreshLockGuard { path, handle } = move guard
+    RefreshLockIo.release_lock(path, move handle)
 }
 
 priv fn refresh_lock_parent_dir(path: str) -> Option<str> {
@@ -221,20 +282,17 @@ pub fn acquire_refresh_lock(
     let stale_removals: u64 = 0u64
 
     loop {
-        match RefreshLockIo.try_create_exclusive_0600(lock_path)? {
-            .Acquired => return .Some(RefreshLockGuard { path: lock_path.clone() }),
-            .Exists => {
-                let removed_stale: bool = if RefreshLockIo.mtime_ns(lock_path) is .Some(mtime) {
-                    let wall_now: i64 = SessionRefreshHooks.now_wall_ns()
-                    if is_refresh_lock_stale(wall_now, mtime, config.lock_stale_ms) {
-                        RefreshLockIo.remove_quiet(lock_path)
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
+        match RefreshLockIo.try_acquire_lock(lock_path)? {
+            .Acquired(handle) => {
+                return .Some(RefreshLockGuard {
+                    path: lock_path.clone(),
+                    handle: move handle,
+                })
+            }
+            .Held => {
+                let wall_now: i64 = SessionRefreshHooks.now_wall_ns()
+                let removed_stale: bool =
+                    RefreshLockIo.try_recover_stale(lock_path, wall_now, config.lock_stale_ms)
                 if removed_stale {
                     if stale_removals < MAX_IMMEDIATE_STALE_REMOVALS {
                         stale_removals = stale_removals + 1u64
@@ -276,7 +334,7 @@ pub fn SessionRefresher.new(
     }
 }
 
-pub fn SessionRefresher.share(r: SessionRefresher) -> SessionRefresher {
+priv fn session_refresher_share(r: SessionRefresher) -> SessionRefresher {
     SessionRefresher {
         sf: std.sync.SingleFlight.share<str, Option<WorkspaceCredentials>, str>(r.sf),
         config: r.config,
@@ -314,7 +372,7 @@ priv fn run_locked_session_refresh(
         }
     }
 
-    if !SessionRefreshHooks.capture_headless(origin, config.capture_timeout_ms) {
+    if !SessionRefreshHooks.capture_headless(profile, origin, config.capture_timeout_ms) {
         return .Ok(.None)
     }
 
@@ -389,10 +447,7 @@ pub fn request_with_auto_refresh(
                 fail err
             }
             let fresh_opt: Option<WorkspaceCredentials> =
-                match SessionRefreshHooks.lookup_credentials(profile) {
-                    .Some(stale) => refresher.refresh_if_needed(profile, profile_dir, stale),
-                    .None => .None,
-                }
+                refresher.refresh_if_needed(profile, profile_dir, client.credentials())
             let .Some(fresh) = fresh_opt else {
                 fail err
             }

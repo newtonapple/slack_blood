@@ -2200,7 +2200,7 @@ priv layer CliTestRefreshHooks(
         )
     }
 
-    fn capture_headless(_workspace_url: str, _timeout_ms: u64) -> bool {
+    fn capture_headless(_profile: str, _workspace_url: str, _timeout_ms: u64) -> bool {
         std.sync.Shared.with_mutex<CliTestRefreshState, bool>(
             state,
             |mut s: CliTestRefreshState| -> bool {
@@ -2434,8 +2434,19 @@ test "cli: SessionRefreshHooks.Live validates origin, preserves keychain backend
                 .Some("fileco"),
             )?
         }
-        // Add a keychain profile entry in workspaces.json to test backend preservation
+        // Add BOTH a file-backed and keychain-backed profile sharing the SAME origin to verify
+        // lookup resolves by exact profile key rather than scanning by origin!
         let ws_data = load_workspaces(workspaces_file_path("/cfg_live_hooks"))
+        ws_data.workspaces.insert(
+            "aa_file_same_origin",
+            WorkspaceMetadata {
+                workspace_id: "TBRW00001",
+                workspace_name: "BrwCo",
+                auth_type: AuthType.Browser.as_str(),
+                workspace_url: .Some("https://brw.slack.com"),
+                secret_backend: .Some("file"),
+            },
+        )
         ws_data.workspaces.insert(
             "kc",
             WorkspaceMetadata {
@@ -2452,17 +2463,18 @@ test "cli: SessionRefreshHooks.Live validates origin, preserves keychain backend
         let looked_up = SessionRefreshHooks.lookup_credentials("fileco")
         assert looked_up is .Some(WorkspaceCredentials.Browser { .. })
 
-        // 2. Invalid / non-origin URLs rejected before spawning subprocess
-        assert !SessionRefreshHooks.capture_headless("http://evil.example.com", 30_000u64)
-        assert !SessionRefreshHooks.capture_headless("https://brw.slack.com/client/TBRW00001", 30_000u64)
+        // 2. Invalid / non-origin URLs and unknown profiles rejected before spawning subprocess
+        assert !SessionRefreshHooks.capture_headless("kc", "http://evil.example.com", 30_000u64)
+        assert !SessionRefreshHooks.capture_headless("kc", "https://brw.slack.com/client/TBRW00001", 30_000u64)
+        assert !SessionRefreshHooks.capture_headless("missing_profile", "https://brw.slack.com", 30_000u64)
         let calls_after_bad: u64 = std.sync.Shared.with_mutex<CliFakeProcState, u64>(
             pcheck,
             |mut s: CliFakeProcState| -> u64 { s.calls },
         )
         assert calls_after_bad == 0u64
 
-        // 3. Valid URL normalizes origin, preserves keychain backend, and sets timeout budget
-        assert SessionRefreshHooks.capture_headless("https://BRW.slack.com/", 30_000u64)
+        // 3. Valid URL normalizes origin, preserves exact profile's keychain backend (not aa_file_same_origin's file backend), and sets timeout budget
+        assert SessionRefreshHooks.capture_headless("kc", "https://BRW.slack.com/", 30_000u64)
         let (prog, args_out, t_ns): (str, Vec<str>, u64) =
             std.sync.Shared.with_mutex<CliFakeProcState, (str, Vec<str>, u64)>(
                 pcheck,
@@ -2486,7 +2498,242 @@ test "cli: SessionRefreshHooks.Live validates origin, preserves keychain backend
                 s.next_stdout = r#"{"saved":[],"warnings":[]}"#
             },
         )
-        assert !SessionRefreshHooks.capture_headless("https://brw.slack.com", 10_000u64)
+        assert !SessionRefreshHooks.capture_headless("kc", "https://brw.slack.com", 10_000u64)
+    }
+}
+
+priv layer CliTestBackendAwareMemoryStore(b: SecretBackend): SecretStore needs { SecretStore } {
+    fn backend() -> SecretBackend {
+        b
+    }
+
+    fn get(key: str) -> Option<std.Redacted<str>> fails { SecretError } {
+        SecretStore.get(key)?
+    }
+
+    fn set(key: str, value: std.Redacted<str>) fails { SecretError } {
+        SecretStore.set(key, value)?
+    }
+
+    fn delete(key: str) fails { SecretError } {
+        SecretStore.delete(key)?
+    }
+}
+
+priv layer CliTestBackendAwareRouter: SecretStoreRouter needs { std.sys.Fs, PrivateFileIo, SecretStore } {
+    fn store_workspace(
+        workspaces_path: str,
+        meta: WorkspaceMetadata,
+        creds: WorkspaceCredentials,
+        explicit_profile: Option<str>,
+        backend: SecretBackend,
+    ) -> (str, WorkspaceMetadata) fails { SlackError } {
+        provide { CliTestBackendAwareMemoryStore(backend) } {
+            put_workspace(workspaces_path, meta, creds, explicit_profile)?
+        }
+    }
+
+    fn load_workspace_creds(
+        profile: str,
+        meta: WorkspaceMetadata,
+    ) -> WorkspaceCredentials fails { SlackError } {
+        load_creds_ambient(profile, meta)?
+    }
+
+    fn clear_workspaces(workspaces_path: str) -> u64 fails { SlackError } {
+        clear_all_workspaces(workspaces_path)?
+    }
+}
+
+test "cli: headless login_auto_on_session scopes to target origin and preserves existing keychain backend" {
+    // Chrome exposes BOTH fileco (file) and kcco (keychain).
+    // 1. Headless refresh targeting https://fileco.slack.com with --secret-backend file must ONLY refresh fileco and never touch kcco.
+    let replies1: Vec<http.StubReply> = [
+        cli_json_reply("{\"ok\":true,\"team_id\":\"TFILE\",\"team\":\"FileCo\",\"user\":\"alice\",\"user_id\":\"U1\"}")?,
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide {
+            std.sys.Env.Test,
+            std.sys.MemFs,
+            PrivateFileIo.Mem,
+            SecretStore.Memory,
+            SecretStoreRouter.Ambient,
+            CdpSocket.Stub(),
+            http.Client.Stub(http.ClientStubConfig {}),
+            CliScriptedReplies(move replies1),
+        } {
+            std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg-hl-scope")
+            let ws_path = workspaces_file_path("/cfg-hl-scope")
+            let initial = WorkspacesFile {
+                default_workspace: .Some("TKC"),
+                workspaces: Map.new<str, WorkspaceMetadata>(),
+            }
+            initial.workspaces.insert(
+                "TKC",
+                WorkspaceMetadata {
+                    workspace_id: "TKC",
+                    workspace_name: "KeychainCo",
+                    user_id: .Some("U2"),
+                    auth_type: AuthType.Browser.as_str(),
+                    workspace_url: .Some("https://kcco.slack.com"),
+                    secret_backend: .Some("keychain"),
+                },
+            )
+            save_workspaces(ws_path, initial)?
+
+            let lim = unthrottled_rate_limiter()
+            defer SlackRateLimiter.close(move lim)
+
+            let outcome = with_cdp_session<LoginAutoOutcome>(|session: CdpSession| -> LoginAutoOutcome {
+                scope {
+                    let mock_browser = fork {
+                        loop {
+                            let .Some(frame) = CdpStubCtrl.recv_outbound(5_000u64) else { break }
+                            let id = cli_cdp_id(frame)
+                            let method = cli_cdp_method(frame)
+                            if method == "Runtime.evaluate" {
+                                let expr = cli_cdp_expr(frame)
+                                if expr.contains("localConfig_v2") {
+                                    let cfg_val = "{\\\"teams\\\":{\\\"T1\\\":{\\\"id\\\":\\\"TKC\\\",\\\"name\\\":\\\"KeychainCo\\\",\\\"url\\\":\\\"https://kcco.slack.com/\\\",\\\"token\\\":\\\"xoxc-kc-new\\\"},\\\"T2\\\":{\\\"id\\\":\\\"TFILE\\\",\\\"name\\\":\\\"FileCo\\\",\\\"url\\\":\\\"https://fileco.slack.com/\\\",\\\"token\\\":\\\"xoxc-file-new\\\"}}}"
+                                    CdpStubCtrl.push_incoming("{\"id\":${id},\"result\":{\"result\":{\"type\":\"string\",\"value\":\"${cfg_val}\"}}}")
+                                } else {
+                                    CdpStubCtrl.push_incoming("{\"id\":${id},\"result\":{\"result\":{\"type\":\"string\",\"value\":\"Mozilla/5.0\"}}}")
+                                }
+                            } else if method == "Storage.getCookies" {
+                                CdpStubCtrl.push_incoming("{\"id\":${id},\"result\":{\"cookies\":[{\"name\":\"d\",\"value\":\"xoxd-new\",\"domain\":\".slack.com\",\"path\":\"/\"}]}}")
+                            } else if method == "Browser.close" {
+                                CdpStubCtrl.push_incoming("{\"id\":${id},\"result\":{}}")
+                                break
+                            } else {
+                                CdpStubCtrl.push_incoming("{\"id\":${id},\"result\":{}}")
+                            }
+                        }
+                    }
+                    let res: Result<LoginAutoOutcome, SlackError> = try {
+                        .Ok(login_auto_on_session(
+                            session,
+                            lim,
+                            "https://fileco.slack.com",
+                            true,
+                            10_000u64,
+                            SecretBackend.File,
+                            ws_path,
+                            5u64,
+                            20u64,
+                        )?)
+                    } catch {
+                        err => .Err(err),
+                    }
+                    let _ = request_browser_close(session)
+                    std.tasks.Task.join_ok<()>(move mock_browser)
+                    res?
+                }
+            })
+            // Only fileco was refreshed (1 HTTP auth.test call); TKC stayed keychain untouched!
+            assert outcome.saved.len() == 1u64
+            assert outcome.saved[0u64].workspace_id == "TFILE"
+            assert http.ClientStubCtrl.request_count() == 1u64
+            let after1 = load_workspaces(ws_path)
+            if after1.workspaces.get_view("TKC") is .Some(kc_meta) {
+                assert kc_meta.secret_backend == .Some("keychain")
+            } else {
+                assert false
+            }
+        }
+    }
+
+    // 2. Even with SLACK_CLIENT_URL (all workspaces) in headless mode + --secret-backend file,
+    // an existing keychain profile preserves secret_backend == "keychain"!
+    let replies2: Vec<http.StubReply> = [
+        cli_json_reply("{\"ok\":true,\"team_id\":\"TKC\",\"team\":\"KeychainCo\",\"user\":\"bob\",\"user_id\":\"U2\"}")?,
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide {
+            std.sys.Env.Test,
+            std.sys.MemFs,
+            PrivateFileIo.Mem,
+            SecretStore.Memory,
+            CliTestBackendAwareRouter,
+            CdpSocket.Stub(),
+            http.Client.Stub(http.ClientStubConfig {}),
+            CliScriptedReplies(move replies2),
+        } {
+            std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg-hl-preserve")
+            let ws_path = workspaces_file_path("/cfg-hl-preserve")
+            let initial = WorkspacesFile {
+                default_workspace: .Some("TKC"),
+                workspaces: Map.new<str, WorkspaceMetadata>(),
+            }
+            initial.workspaces.insert(
+                "TKC",
+                WorkspaceMetadata {
+                    workspace_id: "TKC",
+                    workspace_name: "KeychainCo",
+                    user_id: .Some("U2"),
+                    auth_type: AuthType.Browser.as_str(),
+                    workspace_url: .Some("https://kcco.slack.com"),
+                    secret_backend: .Some("keychain"),
+                },
+            )
+            save_workspaces(ws_path, initial)?
+
+            let lim = unthrottled_rate_limiter()
+            defer SlackRateLimiter.close(move lim)
+
+            let outcome = with_cdp_session<LoginAutoOutcome>(|session: CdpSession| -> LoginAutoOutcome {
+                scope {
+                    let mock_browser = fork {
+                        loop {
+                            let .Some(frame) = CdpStubCtrl.recv_outbound(5_000u64) else { break }
+                            let id = cli_cdp_id(frame)
+                            let method = cli_cdp_method(frame)
+                            if method == "Runtime.evaluate" {
+                                let expr = cli_cdp_expr(frame)
+                                if expr.contains("localConfig_v2") {
+                                    let cfg_val = "{\\\"teams\\\":{\\\"T1\\\":{\\\"id\\\":\\\"TKC\\\",\\\"name\\\":\\\"KeychainCo\\\",\\\"url\\\":\\\"https://kcco.slack.com/\\\",\\\"token\\\":\\\"xoxc-kc-renewed\\\"}}}"
+                                    CdpStubCtrl.push_incoming("{\"id\":${id},\"result\":{\"result\":{\"type\":\"string\",\"value\":\"${cfg_val}\"}}}")
+                                } else {
+                                    CdpStubCtrl.push_incoming("{\"id\":${id},\"result\":{\"result\":{\"type\":\"string\",\"value\":\"Mozilla/5.0\"}}}")
+                                }
+                            } else if method == "Storage.getCookies" {
+                                CdpStubCtrl.push_incoming("{\"id\":${id},\"result\":{\"cookies\":[{\"name\":\"d\",\"value\":\"xoxd-new\",\"domain\":\".slack.com\",\"path\":\"/\"}]}}")
+                            } else if method == "Browser.close" {
+                                CdpStubCtrl.push_incoming("{\"id\":${id},\"result\":{}}")
+                                break
+                            } else {
+                                CdpStubCtrl.push_incoming("{\"id\":${id},\"result\":{}}")
+                            }
+                        }
+                    }
+                    let res: Result<LoginAutoOutcome, SlackError> = try {
+                        .Ok(login_auto_on_session(
+                            session,
+                            lim,
+                            SLACK_CLIENT_URL,
+                            true,
+                            10_000u64,
+                            SecretBackend.File,
+                            ws_path,
+                            5u64,
+                            20u64,
+                        )?)
+                    } catch {
+                        err => .Err(err),
+                    }
+                    let _ = request_browser_close(session)
+                    std.tasks.Task.join_ok<()>(move mock_browser)
+                    res?
+                }
+            })
+            assert outcome.saved.len() == 1u64
+            assert outcome.saved[0u64].secret_backend == "keychain"
+            let after2 = load_workspaces(ws_path)
+            if after2.workspaces.get_view("TKC") is .Some(kc_meta) {
+                assert kc_meta.secret_backend == .Some("keychain")
+            } else {
+                assert false
+            }
+        }
     }
 }
 
