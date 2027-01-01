@@ -921,9 +921,12 @@ test "cli: SecretStoreRouter.Live routes file credentials through secrets.json a
         std.sys.Process.Test,
         std.sys.Stdio.Capture,
         std.sys.Clock.Test,
+        std.sys.Random.Fixed,
         PrivateFileIo.Mem,
         SecretStoreRouter.Live,
         AutoLoginRunner.Unavailable,
+        RefreshLockIo.Mem,
+        SessionRefreshHooks.Disabled,
         http.Client.Stub(http.ClientStubConfig {}),
         CliScriptedReplies(move replies),
     } {
@@ -1029,7 +1032,7 @@ test "cli: conversations history reverses to oldest-first, computes next_oldest 
             [
                 "conversations",
                 "history",
-                "C123",
+                "C00000123",
                 "--oldest",
                 "1700000001.000000",
                 "--exclude-replies",
@@ -1040,7 +1043,7 @@ test "cli: conversations history reverses to oldest-first, computes next_oldest 
         )
         assert rc == 0u8
         let j = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
-        assert (j.get_view("channel_id") is .Some(v) && v.as_str() == .Some("C123"))
+        assert (j.get_view("channel_id") is .Some(v) && v.as_str() == .Some("C00000123"))
         assert (j.get_view("message_count") is .Some(v) && v.as_u64() == .Some(1u64))
         assert (j.get_view("next_oldest") is .Some(v) && v.as_str() == .Some("1700000004.000000"))
         assert (j.get_view("has_more") is .Some(v) && v.as_bool() == .Some(true))
@@ -1090,7 +1093,7 @@ test "cli: conversations thread normalizes p-form ts, filters strict > oldest, a
             [
                 "conversations",
                 "thread",
-                "C123",
+                "C00000123",
                 "p1712345678123456",
                 "--oldest",
                 "1712345678.123456",
@@ -1151,13 +1154,13 @@ test "cli: messages get fetches message and enriches author" {
         let lim = unthrottled_rate_limiter()
         defer SlackRateLimiter.close(move lim)
 
-        let rc = run_cli_with_store(["messages", "get", "C99", "p1712345678123456", "--json"], lim)
+        let rc = run_cli_with_store(["messages", "get", "C00000099", "p1712345678123456", "--json"], lim)
         assert rc == 0u8
         let reqs = http.ClientStubCtrl.requests()
         assert reqs[0u64].url == "https://acme.slack.com/api/messages.list"
 
         let j = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
-        assert (j.get_view("channel_id") is .Some(v) && v.as_str() == .Some("C99"))
+        assert (j.get_view("channel_id") is .Some(v) && v.as_str() == .Some("C00000099"))
         if j.get_view("message") is .Some(m) {
             assert (m.get_view("text") is .Some(v) && v.as_str() == .Some("hello world"))
         } else {
@@ -1174,15 +1177,15 @@ test "cli: messages get fetches message and enriches author" {
 test "cli: messages send, reply (--broadcast), edit (parse=none), delete (--yes + idempotency), and react" {
     let replies: Vec<http.StubReply> = [
         // 1. messages send: postMessage + getPermalink
-        cli_json_reply("{\"ok\":true,\"channel\":\"C1\",\"ts\":\"1712345600.000001\"}")?,
-        cli_json_reply("{\"ok\":true,\"permalink\":\"https://acme.slack.com/archives/C1/p1712345600000001\"}")?,
+        cli_json_reply("{\"ok\":true,\"channel\":\"C00000001\",\"ts\":\"1712345600.000001\"}")?,
+        cli_json_reply("{\"ok\":true,\"permalink\":\"https://acme.slack.com/archives/C00000001/p1712345600000001\"}")?,
         // 2. messages reply --broadcast: postMessage + failing getPermalink (best-effort omitted)
-        cli_json_reply("{\"ok\":true,\"channel\":\"C1\",\"ts\":\"1712345601.000002\"}")?,
+        cli_json_reply("{\"ok\":true,\"channel\":\"C00000001\",\"ts\":\"1712345601.000002\"}")?,
         cli_json_reply("{\"ok\":false,\"error\":\"channel_not_found\"}")?,
         // 3. messages edit: chat.update
-        cli_json_reply("{\"ok\":true,\"channel\":\"C1\",\"ts\":\"1712345600.000001\"}")?,
+        cli_json_reply("{\"ok\":true,\"channel\":\"C00000001\",\"ts\":\"1712345600.000001\"}")?,
         // 4. messages delete --yes: ok
-        cli_json_reply("{\"ok\":true,\"channel\":\"C1\",\"ts\":\"1712345600.000001\"}")?,
+        cli_json_reply("{\"ok\":true,\"channel\":\"C00000001\",\"ts\":\"1712345600.000001\"}")?,
         // 5. messages delete --yes: message_not_found -> idempotent exit 0
         cli_json_reply("{\"ok\":false,\"error\":\"message_not_found\"}")?,
         // 6. messages react --emoji :thumbsup:
@@ -1205,7 +1208,7 @@ test "cli: messages send, reply (--broadcast), edit (parse=none), delete (--yes 
 
         // 0. messages delete WITHOUT --yes fails confirmation_required with ZERO HTTP requests
         let rc_no_yes = run_cli_with_store(
-            ["messages", "delete", "C1", "1712345600.000001", "--json"],
+            ["messages", "delete", "C00000001", "1712345600.000001", "--json"],
             lim,
         )
         assert rc_no_yes == 1u8
@@ -1219,17 +1222,17 @@ test "cli: messages send, reply (--broadcast), edit (parse=none), delete (--yes 
 
         // 1. messages send -m
         std.sys.Stdio.Capture.clear_stdout()
-        let rc_send = run_cli_with_store(["messages", "send", "C1", "-m", "Hello Slack", "--json"], lim)
+        let rc_send = run_cli_with_store(["messages", "send", "C00000001", "-m", "Hello Slack", "--json"], lim)
         assert rc_send == 0u8
         let j_send = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
-        assert (j_send.get_view("channel_id") is .Some(v) && v.as_str() == .Some("C1"))
+        assert (j_send.get_view("channel_id") is .Some(v) && v.as_str() == .Some("C00000001"))
         assert (j_send.get_view("ts") is .Some(v) && v.as_str() == .Some("1712345600.000001"))
-        assert (j_send.get_view("permalink") is .Some(v) && v.as_str() == .Some("https://acme.slack.com/archives/C1/p1712345600000001"))
+        assert (j_send.get_view("permalink") is .Some(v) && v.as_str() == .Some("https://acme.slack.com/archives/C00000001/p1712345600000001"))
 
         // 2. messages reply --broadcast (permalink lookup fails -> omitted, still exit 0)
         std.sys.Stdio.Capture.clear_stdout()
         let rc_reply = run_cli_with_store(
-            ["messages", "reply", "C1", "p1712345600000001", "-m", "Thread reply", "--broadcast", "--json"],
+            ["messages", "reply", "C00000001", "p1712345600000001", "-m", "Thread reply", "--broadcast", "--json"],
             lim,
         )
         assert rc_reply == 0u8
@@ -1245,7 +1248,7 @@ test "cli: messages send, reply (--broadcast), edit (parse=none), delete (--yes 
         // 3. messages edit sends parse=none
         std.sys.Stdio.Capture.clear_stdout()
         let rc_edit = run_cli_with_store(
-            ["messages", "edit", "C1", "1712345600.000001", "-m", "See <https://example.com|docs>", "--json"],
+            ["messages", "edit", "C00000001", "1712345600.000001", "-m", "See <https://example.com|docs>", "--json"],
             lim,
         )
         assert rc_edit == 0u8
@@ -1257,7 +1260,7 @@ test "cli: messages send, reply (--broadcast), edit (parse=none), delete (--yes 
         // 4. messages delete --yes
         std.sys.Stdio.Capture.clear_stdout()
         let rc_del1 = run_cli_with_store(
-            ["messages", "delete", "C1", "1712345600.000001", "--yes", "--json"],
+            ["messages", "delete", "C00000001", "1712345600.000001", "--yes", "--json"],
             lim,
         )
         assert rc_del1 == 0u8
@@ -1268,7 +1271,7 @@ test "cli: messages send, reply (--broadcast), edit (parse=none), delete (--yes 
         // 5. messages delete --yes idempotent on message_not_found
         std.sys.Stdio.Capture.clear_stdout()
         let rc_del2 = run_cli_with_store(
-            ["messages", "delete", "C1", "1712345600.000001", "--yes", "--json"],
+            ["messages", "delete", "C00000001", "1712345600.000001", "--yes", "--json"],
             lim,
         )
         assert rc_del2 == 0u8
@@ -1279,7 +1282,7 @@ test "cli: messages send, reply (--broadcast), edit (parse=none), delete (--yes 
         // 6. messages react strips :colons:
         std.sys.Stdio.Capture.clear_stdout()
         let rc_react = run_cli_with_store(
-            ["messages", "react", "C1", "1712345600.000001", "--emoji", ":thumbsup:", "--json"],
+            ["messages", "react", "C00000001", "1712345600.000001", "--emoji", ":thumbsup:", "--json"],
             lim,
         )
         assert rc_react == 0u8
@@ -1447,10 +1450,13 @@ test "cli: human text formatters, bot --exclude-self, auth login-auto CLI output
         std.sys.MemFs,
         std.sys.Stdio.Capture,
         std.sys.Clock.Test,
+        std.sys.Random.Fixed,
         PrivateFileIo.Mem,
         SecretStore.Memory,
         SecretStoreRouter.Ambient,
         StubAutoLoginRunner(move stub_outcome),
+        RefreshLockIo.Mem,
+        SessionRefreshHooks.Disabled,
         http.Client.Stub(http.ClientStubConfig {}),
         CliScriptedReplies(move replies),
     } {
@@ -1464,7 +1470,7 @@ test "cli: human text formatters, bot --exclude-self, auth login-auto CLI output
         defer SlackRateLimiter.close(move lim)
 
         // 1. Bot --exclude-self resolves bot_id via auth.test and filters bot's own message
-        let rc_hist = run_cli_with_router(["conversations", "history", "C1", "--exclude-self"], lim)
+        let rc_hist = run_cli_with_router(["conversations", "history", "C00000001", "--exclude-self"], lim)
         assert rc_hist == 0u8
         let hist_out = std.sys.Stdio.Capture.stdout_text()?
         assert hist_out.contains("@grace: hi bot")
@@ -1502,7 +1508,7 @@ test "cli: human text formatters, bot --exclude-self, auth login-auto CLI output
 
         // 5. Human-readable error output includes Error: + Hint: and redacts tokens
         std.sys.Stdio.Capture.clear_stderr()
-        let rc_err = run_cli_with_router(["messages", "delete", "C1", "1700000001.000000"], lim)
+        let rc_err = run_cli_with_router(["messages", "delete", "C00000001", "1700000001.000000"], lim)
         assert rc_err == 1u8
         let err_txt = std.sys.Stdio.Capture.stderr_text()?
         assert err_txt.contains("Error:")
@@ -1525,10 +1531,13 @@ test "cli: search messages fails fast on bot token without calling Slack" {
         std.sys.Stdio.Capture,
         std.sys.Clock.Test,
         std.sys.Process.Test,
+        std.sys.Random.Fixed,
         PrivateFileIo.Mem,
         SecretStore.Memory,
         SecretStoreRouter.Ambient,
         AutoLoginRunner.Unavailable,
+        RefreshLockIo.Mem,
+        SessionRefreshHooks.Disabled,
         http.Client.Stub(http.ClientStubConfig {}),
     } {
         std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg-bot-guard")
@@ -1558,6 +1567,972 @@ test "cli: search messages fails fast on bot token without calling Slack" {
         if err_json.get_view("error") is .Some(e) {
             assert e.get_view("code") is .Some(std.json.Value.Str { value: "unsupported_auth_type" })
             assert e.get_view("retryable") is .Some(std.json.Value.Bool { value: false })
+        } else {
+            assert false
+        }
+    }
+}
+
+// ============================================================================
+// 9. Phase 2 CLI --help Trees
+// ============================================================================
+
+test "cli: Phase 2 --help covers root, files, users, mcp, conversations, and messages" {
+    let cfg = http.ClientStubConfig { default_reply: .None }
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        http.Client.Stub(move cfg),
+    } {
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        assert run_cli_with_store(["--help"], lim) == 0u8
+        let root_help = std.sys.Stdio.Capture.stdout_text()?
+        assert root_help.contains("files")
+        assert root_help.contains("users")
+        assert root_help.contains("mcp")
+        assert root_help.contains("conversations")
+        assert root_help.contains("messages")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli_with_store(["files", "--help"], lim) == 0u8
+        let files_help = std.sys.Stdio.Capture.stdout_text()?
+        assert files_help.contains("list")
+        assert files_help.contains("info")
+        assert files_help.contains("download")
+        assert files_help.contains("upload")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli_with_store(["users", "--help"], lim) == 0u8
+        let users_help = std.sys.Stdio.Capture.stdout_text()?
+        assert users_help.contains("list")
+        assert users_help.contains("info")
+        assert users_help.contains("whoami")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli_with_store(["conversations", "--help"], lim) == 0u8
+        let conv_help = std.sys.Stdio.Capture.stdout_text()?
+        assert conv_help.contains("unread")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli_with_store(["messages", "--help"], lim) == 0u8
+        let msg_help = std.sys.Stdio.Capture.stdout_text()?
+        assert msg_help.contains("draft")
+        assert msg_help.contains("list-drafts")
+        assert msg_help.contains("delete-draft")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli_with_store(["mcp", "--help"], lim) == 0u8
+        let mcp_help = std.sys.Stdio.Capture.stdout_text()?
+        assert mcp_help.contains("MCP")
+    }
+}
+
+// ============================================================================
+// 10. conversations unread (summary, --messages, standard-auth guard)
+// ============================================================================
+
+test "cli: conversations unread summary + --messages (browser auth + threads_unavailable) and standard-auth guard" {
+    let replies: Vec<http.StubReply> = [
+        // 1. Browser unread summary: client.counts + conversations.info(C01234567)
+        cli_json_reply(r#"{"ok":true,"channels":[{"id":"C01234567","mention_count":2,"has_unreads":true,"last_read":"1700000000.000000","latest":"1700000005.000000"}],"ims":[],"mpims":[],"threads":{"has_unreads":true,"mention_count":1}}"#)?,
+        cli_json_reply(r#"{"ok":true,"channel":{"id":"C01234567","name":"eng","is_private":false}}"#)?,
+        // 2. Browser unread --messages JSON: client.counts + conversations.info + conversations.history + subscriptions.thread.getView (fails -> threads_unavailable) + users.info
+        cli_json_reply(r#"{"ok":true,"channels":[{"id":"C01234567","mention_count":1,"has_unreads":true,"last_read":"1700000000.000000","latest":"1700000005.000000"}],"ims":[],"mpims":[],"threads":{"has_unreads":true,"mention_count":1}}"#)?,
+        cli_json_reply(r#"{"ok":true,"channel":{"id":"C01234567","name":"eng","is_private":false}}"#)?,
+        cli_json_reply(r#"{"ok":true,"has_more":false,"messages":[{"ts":"1700000005.000000","user":"U01234567","text":"ping <@U09876543>"}]}"#)?,
+        cli_json_reply(r#"{"ok":false,"error":"method_deprecated"}"#)?,
+        cli_json_reply(r#"{"ok":true,"user":{"id":"U01234567","name":"alice","real_name":"Alice"}}"#)?,
+        cli_json_reply(r#"{"ok":true,"user":{"id":"U09876543","name":"bob","real_name":"Bob"}}"#)?,
+        // 3. Browser unread --messages human text: same sequence
+        cli_json_reply(r#"{"ok":true,"channels":[{"id":"C01234567","mention_count":1,"has_unreads":true,"last_read":"1700000000.000000","latest":"1700000005.000000"}],"ims":[],"mpims":[],"threads":{"has_unreads":false,"mention_count":0}}"#)?,
+        cli_json_reply(r#"{"ok":true,"channel":{"id":"C01234567","name":"eng","is_private":false}}"#)?,
+        cli_json_reply(r#"{"ok":true,"has_more":false,"messages":[{"ts":"1700000005.000000","user":"U01234567","text":"ping <@U09876543>"}]}"#)?,
+        cli_json_reply(r#"{"ok":true,"user":{"id":"U01234567","name":"alice","real_name":"Alice"}}"#)?,
+        cli_json_reply(r#"{"ok":true,"user":{"id":"U09876543","name":"bob","real_name":"Bob"}}"#)?,
+    ]
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        http.Client.Stub(http.ClientStubConfig {}),
+        CliScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_unread")
+        let _ = cli_seed_browser_workspace(
+            "/cfg_unread",
+            .Some("brw"),
+            "TBRW00001",
+            "BrwCo",
+            .Some("U01234567"),
+            "https://brw.slack.com",
+            "xoxc-u1",
+            "xoxd-u1",
+        )?
+        let _ = cli_seed_standard_workspace(
+            "/cfg_unread",
+            .Some("std"),
+            "TSTD00001",
+            "StdCo",
+            .Some("U01234567"),
+            "xoxb-u1",
+            .Bot,
+        )?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        // 0. Standard auth rejected for --messages with ZERO HTTP calls
+        let rc_std = run_cli_with_store(
+            ["conversations", "unread", "--messages", "--workspace", "std", "--json"],
+            lim,
+        )
+        assert rc_std == 1u8
+        assert http.ClientStubCtrl.requests().len() == 0u64
+        let std_err = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stderr_text()?.trim())?
+        assert std_err.get_view("error") is .Some(eo)
+            && eo.get_view("code") is .Some(c)
+            && c.as_str() == .Some("unsupported_auth_type")
+
+        // 1. Summary JSON
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_sum = run_cli_with_store(["conversations", "unread", "--workspace", "brw", "--json"], lim)
+        assert rc_sum == 0u8
+        let j_sum = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_sum.get_view("unread_channels") is .Some(arr) && arr.len() == 1u64
+        assert j_sum.get_view("threads") is .Some(th)
+            && th.get_view("has_unreads") is .Some(hu)
+            && hu.as_bool() == .Some(true)
+
+        // 2. Detailed --messages JSON + threads_unavailable warning on stderr (stdout stays clean JSON)
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_det = run_cli_with_store(
+            ["conversations", "unread", "--messages", "--workspace", "brw", "--json"],
+            lim,
+        )
+        assert rc_det == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Warning:")
+        let j_det = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_det.get_view("unread_channels") is .Some(uc) && uc.len() == 1u64
+        assert j_det.get_view("users") is .Some(us) && us.len() == 2u64
+        assert j_det.get_view("threads") is .Some(td)
+            && td.get_view("unavailable") is .Some(unav)
+            && unav.as_bool() == .Some(true)
+
+        // 3. Detailed --messages human text resolves <@U09876543> via format_message_body
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_txt = run_cli_with_store(
+            ["conversations", "unread", "--messages", "--workspace", "brw"],
+            lim,
+        )
+        assert rc_txt == 0u8
+        let txt_out = std.sys.Stdio.Capture.stdout_text()?
+        assert txt_out.contains("#eng")
+        assert txt_out.contains("@alice: ping @bob")
+    }
+}
+
+// ============================================================================
+// 11. messages draft, list-drafts, delete-draft
+// ============================================================================
+
+test "cli: messages draft, list-drafts, and delete-draft enforce browser auth, --yes gate, and rich_text" {
+    let replies: Vec<http.StubReply> = [
+        // 1. messages draft: drafts.create
+        cli_json_reply(r#"{"ok":true,"draft":{"id":"Dr01234567"}}"#)?,
+        // 2. messages list-drafts: drafts.list
+        cli_json_reply(r#"{"ok":true,"drafts":[{"id":"Dr01234567","destinations":[{"channel_id":"C01234567"}],"date_created":1700000000,"file_ids":[],"blocks":[{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"WIP notes"}]}]}]}]}"#)?,
+        // 3. messages delete-draft --yes: drafts.delete
+        cli_json_reply(r#"{"ok":true}"#)?,
+    ]
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        http.Client.Stub(http.ClientStubConfig {}),
+        CliScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_drafts")
+        let _ = cli_seed_browser_workspace(
+            "/cfg_drafts",
+            .Some("brw"),
+            "TBRW00001",
+            "BrwCo",
+            .Some("U01234567"),
+            "https://brw.slack.com",
+            "xoxc-d1",
+            "xoxd-d1",
+        )?
+        let _ = cli_seed_standard_workspace(
+            "/cfg_drafts",
+            .Some("std"),
+            "TSTD00001",
+            "StdCo",
+            .Some("U01234567"),
+            "xoxp-d1",
+            .User,
+        )?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        // Standard auth rejected for all 3 draft commands with ZERO HTTP calls
+        assert run_cli_with_store(["messages", "draft", "C01234567", "-m", "hi", "--workspace", "std", "--json"], lim) == 1u8
+        assert run_cli_with_store(["messages", "list-drafts", "--workspace", "std", "--json"], lim) == 1u8
+        assert run_cli_with_store(["messages", "delete-draft", "Dr01234567", "--yes", "--workspace", "std", "--json"], lim) == 1u8
+        // delete-draft without --yes rejected with confirmation_required and ZERO HTTP calls
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli_with_store(["messages", "delete-draft", "Dr01234567", "--workspace", "brw", "--json"], lim) == 1u8
+        let no_yes_err = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stderr_text()?.trim())?
+        assert no_yes_err.get_view("error") is .Some(eo)
+            && eo.get_view("code") is .Some(c)
+            && c.as_str() == .Some("confirmation_required")
+        assert http.ClientStubCtrl.requests().len() == 0u64
+
+        // 1. messages draft creates rich_text blocks
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_cr = run_cli_with_store(
+            ["messages", "draft", "C01234567", "-m", "*WIP* notes", "--workspace", "brw", "--json"],
+            lim,
+        )
+        assert rc_cr == 0u8
+        let j_cr = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_cr.get_view("draft_id") is .Some(v) && v.as_str() == .Some("Dr01234567")
+        let req0_body = cli_req_body(http.ClientStubCtrl.requests()[0u64])?
+        assert req0_body.contains("rich_text")
+        assert req0_body.contains("bold")
+
+        // 2. messages list-drafts
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_ls = run_cli_with_store(["messages", "list-drafts", "--workspace", "brw", "--json"], lim)
+        assert rc_ls == 0u8
+        let j_ls = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_ls.get_view("draft_count") is .Some(v) && v.as_u64() == .Some(1u64)
+
+        // 3. messages delete-draft --yes
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_del = run_cli_with_store(
+            ["messages", "delete-draft", "Dr01234567", "--yes", "--workspace", "brw", "--json"],
+            lim,
+        )
+        assert rc_del == 0u8
+        let j_del = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_del.get_view("deleted") is .Some(v) && v.as_bool() == .Some(true)
+        assert cli_req_body(http.ClientStubCtrl.requests()[2u64])?.contains("client_last_updated_ts")
+    }
+}
+
+// ============================================================================
+// 12. files list/info/download/upload and messages send/reply --file
+// ============================================================================
+
+priv fn cli_bytes_reply(body: str, content_type: str, status: u16 = 200u16) -> http.StubReply
+    fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Type", content_type)?
+    http.StubReply.Ok {
+        status,
+        headers,
+        body: std.bytes.of_str(body),
+    }
+}
+
+test "cli: files list/info/download/upload and messages send/reply --file" {
+    let replies: Vec<http.StubReply> = [
+        // 1. files list --channel #engineering: conversations.list + files.list
+        cli_json_reply(r#"{"ok":true,"channels":[{"id":"C01234567","name":"engineering"}]}"#)?,
+        cli_json_reply(r#"{"ok":true,"files":[{"id":"F01234567","name":"spec.txt","mimetype":"text/plain","size":12}],"paging":{"total":1,"page":1,"pages":1}}"#)?,
+        // 2. files info <other-workspace URL>: files.info
+        cli_json_reply(r#"{"ok":true,"file":{"id":"F01234567","name":"spec.txt","mimetype":"text/plain","size":12,"url_private_download":"https://files.slack.com/files-pri/T1-F01234567/download/spec.txt"}}"#)?,
+        // 3. files download F01234567 -o /tmp/out.txt: files.info + GET download URL
+        cli_json_reply(r#"{"ok":true,"file":{"id":"F01234567","name":"spec.txt","mimetype":"text/plain","size":12,"url_private_download":"https://files.slack.com/files-pri/T1-F01234567/download/spec.txt"}}"#)?,
+        cli_bytes_reply("hello file!\n", "text/plain")?,
+        // 4. files upload /tmp/up.txt --channel C01234567: getUploadURLExternal + POST raw + completeUploadExternal
+        cli_json_reply(r#"{"ok":true,"upload_url":"https://files.slack.com/upload/v1/abc","file_id":"F09999999"}"#)?,
+        cli_bytes_reply("ok", "text/plain")?,
+        cli_json_reply(r#"{"ok":true,"files":[{"id":"F09999999","title":"up.txt"}]}"#)?,
+        // 5. messages send #engineering --file /tmp/up.txt --file /tmp/up2.txt -m "check this" (repeatable --file + cached channel!)
+        cli_json_reply(r#"{"ok":true,"upload_url":"https://files.slack.com/upload/v1/def1","file_id":"F08888881"}"#)?,
+        cli_bytes_reply("ok", "text/plain")?,
+        cli_json_reply(r#"{"ok":true,"upload_url":"https://files.slack.com/upload/v1/def2","file_id":"F08888882"}"#)?,
+        cli_bytes_reply("ok", "text/plain")?,
+        cli_json_reply(r#"{"ok":true,"files":[{"id":"F08888881","title":"up.txt"},{"id":"F08888882","title":"up2.txt"}]}"#)?,
+        // 6. messages reply <permalink> --file /tmp/up.txt (with ?thread_ts= so no replies lookup needed)
+        cli_json_reply(r#"{"ok":true,"upload_url":"https://files.slack.com/upload/v1/ghi","file_id":"F07777777"}"#)?,
+        cli_bytes_reply("ok", "text/plain")?,
+        cli_json_reply(r#"{"ok":true,"files":[{"id":"F07777777","title":"up.txt"}]}"#)?,
+    ]
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        http.Client.Stub(http.ClientStubConfig {}),
+        CliScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_files")
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.write_text("/tmp/up.txt", "upload payload")?
+        std.sys.write_text("/tmp/up2.txt", "second payload")?
+        let _ = cli_seed_browser_workspace(
+            "/cfg_files",
+            .None,
+            "TACME0001",
+            "Acme",
+            .Some("U01234567"),
+            "https://acme.slack.com",
+            "xoxc-f1",
+            "xoxd-f1",
+        )?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        // 0. messages send with neither -m nor --file fails with ZERO HTTP calls
+        let rc_neither = run_cli_with_store(["messages", "send", "C01234567", "--json"], lim)
+        assert rc_neither == 1u8
+        assert http.ClientStubCtrl.requests().len() == 0u64
+
+        // 1. files list --channel #engineering
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_ls = run_cli_with_store(["files", "list", "--channel", "#engineering", "--json"], lim)
+        assert rc_ls == 0u8
+        let j_ls = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_ls.get_view("file_count") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert cli_req_body(http.ClientStubCtrl.requests()[1u64])?.contains("C01234567")
+
+        // 2. files info with cross-workspace file URL emits warning to stderr, keeps JSON stdout clean
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_info = run_cli_with_store(
+            ["files", "info", "https://otherws.slack.com/files/U01234567/F01234567/spec.txt", "--json"],
+            lim,
+        )
+        assert rc_info == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("otherws")
+        let j_info = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_info.get_view("file_id") is .Some(v) && v.as_str() == .Some("F01234567")
+
+        // 3. files download writes file contents
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_dl = run_cli_with_store(
+            ["files", "download", "F01234567", "-o", "/tmp/out.txt", "--json"],
+            lim,
+        )
+        assert rc_dl == 0u8
+        let j_dl = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_dl.get_view("bytes_written") is .Some(v) && v.as_u64() == .Some(12u64)
+        assert std.sys.Fs.read_text("/tmp/out.txt")? == "hello file!\n"
+
+        // 4. files upload
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_up = run_cli_with_store(
+            ["files", "upload", "/tmp/up.txt", "--channel", "C01234567", "-m", "artifact", "--json"],
+            lim,
+        )
+        assert rc_up == 0u8
+        let j_up = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_up.get_view("channel_id") is .Some(v) && v.as_str() == .Some("C01234567")
+        assert j_up.get_view("files") is .Some(fa) && fa.len() == 1u64
+
+        // 5. messages send --file (repeatable) -m
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_sf = run_cli_with_store(
+            [
+                "messages",
+                "send",
+                "#engineering",
+                "--file",
+                "/tmp/up.txt",
+                "--file",
+                "/tmp/up2.txt",
+                "-m",
+                "check this",
+                "--json",
+            ],
+            lim,
+        )
+        assert rc_sf == 0u8
+        let j_sf = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_sf.get_view("channel_id") is .Some(v) && v.as_str() == .Some("C01234567")
+        assert j_sf.get_view("files") is .Some(fa) && fa.len() == 2u64
+
+        // 6. messages reply <permalink> --file
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_rf = run_cli_with_store(
+            [
+                "messages",
+                "reply",
+                "https://acme.slack.com/archives/C01234567/p1712345678123456?thread_ts=1712345600.000001",
+                "--file",
+                "/tmp/up.txt",
+                "--json",
+            ],
+            lim,
+        )
+        assert rc_rf == 0u8
+        let j_rf = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_rf.get_view("channel_id") is .Some(v) && v.as_str() == .Some("C01234567")
+        assert j_rf.get_view("thread_ts") is .Some(v) && v.as_str() == .Some("1712345600.000001")
+        assert j_rf.get_view("files") is .Some(fa) && fa.len() == 1u64
+    }
+}
+
+// ============================================================================
+// 13. users list, users info (ID, @handle, email), users whoami
+// ============================================================================
+
+test "cli: users list (--status), users info (ID, @handle, email), and users whoami" {
+    let replies: Vec<http.StubReply> = [
+        // 1. users list --status active
+        cli_json_reply(r#"{"ok":true,"members":[{"id":"U01234567","name":"alice","real_name":"Alice","deleted":false},{"id":"U02222222","name":"former","real_name":"Former","deleted":true}]}"#)?,
+        // 2. users info U01234567
+        cli_json_reply(r#"{"ok":true,"user":{"id":"U01234567","name":"alice","real_name":"Alice","deleted":false,"profile":{"email":"alice@example.com"}}}"#)?,
+        // 3. users info @alice (hits cache from users list -> only users.info!)
+        cli_json_reply(r#"{"ok":true,"user":{"id":"U01234567","name":"alice","real_name":"Alice","deleted":false}}"#)?,
+        // 4. users info alice@example.com (calls users.lookupByEmail)
+        cli_json_reply(r#"{"ok":true,"user":{"id":"U01234567","name":"alice","real_name":"Alice","deleted":false,"profile":{"email":"alice@example.com"}}}"#)?,
+        // 5. users whoami (auth.test)
+        cli_json_reply(r#"{"ok":true,"team_id":"TACME0001","team":"Acme","user":"alice","user_id":"U01234567"}"#)?,
+    ]
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        http.Client.Stub(http.ClientStubConfig {}),
+        CliScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_users")
+        let _ = cli_seed_standard_workspace(
+            "/cfg_users",
+            .Some("acme"),
+            "TACME0001",
+            "Acme",
+            .Some("U01234567"),
+            "xoxp-usr-tok",
+            .User,
+        )?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        // 1. users list --status active
+        let rc_ls = run_cli_with_store(["users", "list", "--status", "active", "--json"], lim)
+        assert rc_ls == 0u8
+        let j_ls = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_ls.get_view("user_count") is .Some(v) && v.as_u64() == .Some(1u64)
+
+        // 2. users info by ID
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_id = run_cli_with_store(["users", "info", "U01234567", "--json"], lim)
+        assert rc_id == 0u8
+        let j_id = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_id.get_view("account_status") is .Some(v) && v.as_str() == .Some("active")
+
+        // 3. users info by @handle
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_h = run_cli_with_store(["users", "info", "@alice"], lim)
+        assert rc_h == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("@alice")
+
+        // 4. users info by email
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_em = run_cli_with_store(["users", "info", "alice@example.com", "--json"], lim)
+        assert rc_em == 0u8
+        let j_em = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_em.get_view("user") is .Some(u)
+            && u.get_view("id") is .Some(idv)
+            && idv.as_str() == .Some("U01234567")
+
+        // 5. users whoami
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_w = run_cli_with_store(["users", "whoami", "--json"], lim)
+        assert rc_w == 0u8
+        let j_w = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_w.get_view("workspace_id") is .Some(v) && v.as_str() == .Some("TACME0001")
+        assert j_w.get_view("status") is .Some(v) && v.as_str() == .Some("ok")
+    }
+}
+
+// ============================================================================
+// 14. Permalink URLs, #channel / @user Targets, and <@U...> Mention Rendering
+// ============================================================================
+
+test "cli: permalink URLs, #channel/@user target resolution, and <@U...> mention formatting in human text" {
+    let replies: Vec<http.StubReply> = [
+        // 1. messages get <permalink> (human text with <@U09876543> mention)
+        cli_json_reply(r#"{"ok":true,"messages":[{"ts":"1712345678.123456","user":"U01234567","text":"hey <@U09876543> check deploy"}]}"#)?,
+        cli_json_reply(r#"{"ok":true,"user":{"id":"U01234567","name":"alice"}}"#)?,
+        cli_json_reply(r#"{"ok":true,"user":{"id":"U09876543","name":"bob"}}"#)?,
+        // 2. conversations thread <permalink> (may_be_reply lookup + conversations.replies; users already cached!)
+        cli_json_reply(r#"{"ok":true,"messages":[{"ts":"1712345679.000001","thread_ts":"1712345678.123456"}]}"#)?,
+        cli_json_reply(r#"{"ok":true,"has_more":false,"messages":[{"ts":"1712345678.123456","thread_ts":"1712345678.123456","user":"U01234567","text":"root"},{"ts":"1712345679.000001","thread_ts":"1712345678.123456","user":"U09876543","text":"reply to <@U01234567>"}]}"#)?,
+        // 3. conversations history #general: conversations.list + conversations.history
+        cli_json_reply(r#"{"ok":true,"channels":[{"id":"C01234567","name":"general"}]}"#)?,
+        cli_json_reply(r#"{"ok":true,"has_more":false,"messages":[{"ts":"1712345680.000001","user":"U01234567","text":"hi <@U09876543>"}]}"#)?,
+        // 4. messages send @bob: conversations.open(U09876543 from cache!) + chat.postMessage + chat.getPermalink
+        cli_json_reply(r#"{"ok":true,"channel":{"id":"D09876543"}}"#)?,
+        cli_json_reply(r#"{"ok":true,"channel":"D09876543","ts":"1712345681.000001"}"#)?,
+        cli_json_reply(r#"{"ok":true,"permalink":"https://acme.slack.com/archives/D09876543/p1712345681000001"}"#)?,
+        // 5. messages edit/react/delete <permalink>
+        cli_json_reply(r#"{"ok":true,"channel":"C01234567","ts":"1712345678.123456"}"#)?,
+        cli_json_reply(r#"{"ok":true}"#)?,
+        cli_json_reply(r#"{"ok":true,"channel":"C01234567","ts":"1712345678.123456"}"#)?,
+    ]
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        http.Client.Stub(http.ClientStubConfig {}),
+        CliScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_targets")
+        let _ = cli_seed_browser_workspace(
+            "/cfg_targets",
+            .Some("acme"),
+            "TACME0001",
+            "Acme",
+            .Some("U01234567"),
+            "https://acme.slack.com",
+            "xoxc-t1",
+            "xoxd-t1",
+        )?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        // 1. messages get <permalink> renders <@U09876543> -> @bob
+        let rc_get = run_cli_with_store(
+            ["messages", "get", "https://acme.slack.com/archives/C01234567/p1712345678123456"],
+            lim,
+        )
+        assert rc_get == 0u8
+        let get_out = std.sys.Stdio.Capture.stdout_text()?
+        assert get_out.contains("@alice: hey @bob check deploy")
+
+        // 2. conversations thread <reply permalink> discovers parent thread_ts and renders mentions
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_th = run_cli_with_store(
+            ["conversations", "thread", "https://acme.slack.com/archives/C01234567/p1712345679000001"],
+            lim,
+        )
+        assert rc_th == 0u8
+        let th_out = std.sys.Stdio.Capture.stdout_text()?
+        assert th_out.contains("@bob: reply to @alice")
+
+        // 3. conversations history #general resolves channel name and renders mentions
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_hist = run_cli_with_store(["conversations", "history", "#general"], lim)
+        assert rc_hist == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("@alice: hi @bob")
+
+        // 4. messages send @bob opens DM via conversations.open and posts
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_dm = run_cli_with_store(["messages", "send", "@bob", "-m", "DM hello", "--json"], lim)
+        assert rc_dm == 0u8
+        let j_dm = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_dm.get_view("channel_id") is .Some(v) && v.as_str() == .Some("D09876543")
+
+        // 5. messages edit / react / delete with single Slack message permalink URL
+        let link_url = "https://acme.slack.com/archives/C01234567/p1712345678123456"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli_with_store(["messages", "edit", link_url.clone(), "-m", "updated", "--json"], lim) == 0u8
+        let j_ed = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_ed.get_view("channel_id") is .Some(v) && v.as_str() == .Some("C01234567")
+        assert j_ed.get_view("ts") is .Some(v) && v.as_str() == .Some("1712345678.123456")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli_with_store(["messages", "react", link_url.clone(), "--emoji", "rocket", "--json"], lim) == 0u8
+        let j_re = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_re.get_view("emoji") is .Some(v) && v.as_str() == .Some("rocket")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli_with_store(["messages", "delete", link_url, "--yes", "--json"], lim) == 0u8
+        let j_dl = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j_dl.get_view("deleted") is .Some(v) && v.as_bool() == .Some(true)
+    }
+}
+
+// ============================================================================
+// 15. Automatic 401 Headless Session Refresh & SessionRefreshHooks.Live
+// ============================================================================
+
+priv struct CliTestRefreshState {
+    stored: Option<WorkspaceCredentials>,
+    renewed_on_capture: Option<WorkspaceCredentials>,
+    capture_succeeds: bool,
+    wall_ns: i64,
+    capture_calls: u64,
+}
+
+priv fn cli_release_refresh_state(
+    move s: std.sync.Shared<std.sync.Mutex<CliTestRefreshState>>,
+) {
+    std.sync.Shared.release_mutex<CliTestRefreshState>(move s)
+}
+
+priv layer CliTestRefreshHooks(
+    move state: std.sync.Shared<std.sync.Mutex<CliTestRefreshState>>,
+): SessionRefreshHooks {
+    defer cli_release_refresh_state(move state)
+
+    fn lookup_credentials(_profile: str) -> Option<WorkspaceCredentials> {
+        std.sync.Shared.with_mutex<CliTestRefreshState, Option<WorkspaceCredentials>>(
+            state,
+            |mut s: CliTestRefreshState| -> Option<WorkspaceCredentials> { s.stored.clone() },
+        )
+    }
+
+    fn capture_headless(_workspace_url: str, _timeout_ms: u64) -> bool {
+        std.sync.Shared.with_mutex<CliTestRefreshState, bool>(
+            state,
+            |mut s: CliTestRefreshState| -> bool {
+                s.capture_calls += 1u64
+                if s.capture_succeeds {
+                    if s.renewed_on_capture is .Some(fresh) {
+                        s.stored = .Some(fresh.clone())
+                    }
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+    }
+
+    fn now_wall_ns() -> i64 {
+        std.sync.Shared.with_mutex<CliTestRefreshState, i64>(
+            state,
+            |mut s: CliTestRefreshState| -> i64 { s.wall_ns },
+        )
+    }
+}
+
+test "cli: 401 session_rejected auto-refreshes once and succeeds, while second 401 fails without looping" {
+    let stale_creds = WorkspaceCredentials.Browser {
+        workspace_url: "https://brw.slack.com",
+        xoxc: std.Redacted.new("xoxc-stale-111"),
+        xoxd: std.Redacted.new("xoxd-stale-222"),
+        dbd: .None,
+        dbd_scope: .None,
+        user_agent: .Some("Mozilla/5.0 TestAgent"),
+    }
+    let fresh_creds = WorkspaceCredentials.Browser {
+        workspace_url: "https://brw.slack.com",
+        xoxc: std.Redacted.new("xoxc-fresh-999"),
+        xoxd: std.Redacted.new("xoxd-fresh-888"),
+        dbd: .None,
+        dbd_scope: .None,
+        user_agent: .Some("Mozilla/5.0 TestAgent"),
+    }
+    let replies: Vec<http.StubReply> = [
+        // Attempt 1 (conversations list): 401 -> refresh -> retry 200
+        cli_json_reply(r#"{"ok":false,"error":"invalid_auth"}"#, 401u16)?,
+        cli_json_reply(r#"{"ok":true,"channels":[{"id":"C01234567","name":"general"}]}"#)?,
+        // Attempt 2 (messages send): 401 -> refresh -> retry STILL 401 -> fail immediately!
+        cli_json_reply(r#"{"ok":false,"error":"invalid_auth"}"#, 401u16)?,
+        cli_json_reply(r#"{"ok":false,"error":"invalid_auth"}"#, 401u16)?,
+    ]
+    let state = std.sync.Shared.new_mutex<CliTestRefreshState>(CliTestRefreshState {
+        stored: .Some(stale_creds),
+        renewed_on_capture: .Some(fresh_creds),
+        capture_succeeds: true,
+        wall_ns: 1_700_000_000_000_000_000i64,
+        capture_calls: 0u64,
+    })
+    let state_check = std.sync.Shared.share<std.sync.Mutex<CliTestRefreshState>>(state)
+    defer cli_release_refresh_state(move state_check)
+
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        SecretStoreRouter.Ambient,
+        AutoLoginRunner.Unavailable,
+        RefreshLockIo.Mem,
+        CliTestRefreshHooks(move state),
+        http.Client.Stub(http.ClientStubConfig {}),
+        CliScriptedReplies(move replies),
+    } {
+        std.sys.Env.Test.set(CONFIG_DIR_ENV, "/cfg_ar")
+        let prof_dir = browser_profile_dir()?
+        claim_profile_dir(prof_dir)?
+        let _ = cli_seed_browser_workspace(
+            "/cfg_ar",
+            .Some("brw"),
+            "TBRW00001",
+            "BrwCo",
+            .Some("U01234567"),
+            "https://brw.slack.com",
+            "xoxc-stale-111",
+            "xoxd-stale-222",
+        )?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        // 1. Single retry succeeds with fresh credentials
+        let rc1 = run_cli_with_router(["conversations", "list", "--json"], lim)
+        assert rc1 == 0u8
+        let j1 = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert j1.get_view("conversation_count") is .Some(v) && v.as_u64() == .Some(1u64)
+        let reqs1 = http.ClientStubCtrl.requests()
+        assert reqs1.len() == 2u64
+        assert cli_req_body(reqs1[1u64])?.contains("xoxc-fresh-999")
+
+        // Reset stored back to stale so attempt 2 triggers refresh again
+        std.sync.Shared.with_mutex<CliTestRefreshState, ()>(
+            state_check,
+            |mut s: CliTestRefreshState| -> () {
+                s.stored = .Some(WorkspaceCredentials.Browser {
+                    workspace_url: "https://brw.slack.com",
+                    xoxc: std.Redacted.new("xoxc-stale-111"),
+                    xoxd: std.Redacted.new("xoxd-stale-222"),
+                    dbd: .None,
+                    dbd_scope: .None,
+                    user_agent: .Some("Mozilla/5.0 TestAgent"),
+                })
+                s.capture_calls = 0u64
+            },
+        )
+
+        // 2. Second 401 fails without infinite retry loop (exactly 2 HTTP requests, 1 capture)
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc2 = run_cli_with_router(
+            ["messages", "send", "C01234567", "-m", "hello", "--json"],
+            lim,
+        )
+        assert rc2 == 1u8
+        let captures2: u64 = std.sync.Shared.with_mutex<CliTestRefreshState, u64>(
+            state_check,
+            |mut s: CliTestRefreshState| -> u64 { s.capture_calls },
+        )
+        assert captures2 == 1u64
+        assert http.ClientStubCtrl.requests().len() == 4u64
+        let err2 = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stderr_text()?.trim())?
+        assert err2.get_view("error") is .Some(eo)
+            && eo.get_view("code") is .Some(c)
+            && c.as_str() == .Some("auth_failed")
+    }
+}
+
+priv struct CliFakeProcState {
+    calls: u64,
+    last_program: str,
+    last_args: Vec<str>,
+    last_timeout_ns: u64,
+    next_stdout: str,
+    next_code: u8,
+    next_timed_out: bool,
+}
+
+priv fn cli_release_proc_state(move s: std.sync.Shared<std.sync.Mutex<CliFakeProcState>>) {
+    std.sync.Shared.release_mutex<CliFakeProcState>(move s)
+}
+
+priv layer CliFakeRefreshProcess(
+    move state: std.sync.Shared<std.sync.Mutex<CliFakeProcState>>,
+): std.sys.Process {
+    defer cli_release_proc_state(move state)
+
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<CliFakeProcState, std.sys.Output>(
+            state,
+            |mut s: CliFakeProcState| -> std.sys.Output {
+                s.calls += 1u64
+                s.last_program = cmd.program.clone()
+                s.last_args = cmd.args.clone()
+                s.last_timeout_ns = cmd.timeout_ns
+                std.sys.Output {
+                    status: std.sys.Exit.Code { code: s.next_code },
+                    stdout: s.next_stdout.clone(),
+                    stderr: "",
+                    timed_out: s.next_timed_out,
+                    elapsed_ms: 10u64,
+                }
+            },
+        )
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        "/usr/local/bin/slack-blood"
+    }
+
+    fn pid() -> u32 {
+        42u32
+    }
+
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() {}
+
+    fn exit(_code: u8) {}
+}
+
+test "cli: SessionRefreshHooks.Live validates origin, preserves keychain backend, and parses subprocess outcome" {
+    let pstate = std.sync.Shared.new_mutex<CliFakeProcState>(CliFakeProcState {
+        calls: 0u64,
+        last_program: "",
+        last_args: [],
+        last_timeout_ns: 0u64,
+        next_stdout: r#"{"saved":[{"profile":"brw","workspace_id":"TBRW00001","workspace_name":"BrwCo","auth_type":"browser","workspace_url":"https://brw.slack.com","secret_backend":"keychain"}],"warnings":[]}"#,
+        next_code: 0u8,
+        next_timed_out: false,
+    })
+    let pcheck = std.sync.Shared.share<std.sync.Mutex<CliFakeProcState>>(pstate)
+    defer cli_release_proc_state(move pcheck)
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Test,
+        PrivateFileIo.Mem,
+        CliFakeRefreshProcess(move pstate),
+        SessionRefreshHooks.Live(.Some("/cfg_live_hooks")),
+    } {
+        // Seed a file-backed profile + a keychain-backed metadata entry
+        let sec_path = secrets_file_path("/cfg_live_hooks")
+        provide { SecretStore.File(move sec_path) } {
+            let _ = put_workspace(
+                workspaces_file_path("/cfg_live_hooks"),
+                WorkspaceMetadata {
+                    workspace_id: "TFILE0001",
+                    workspace_name: "FileCo",
+                    auth_type: AuthType.Browser.as_str(),
+                    workspace_url: .Some("https://fileco.slack.com"),
+                    secret_backend: .Some("file"),
+                },
+                WorkspaceCredentials.Browser {
+                    workspace_url: "https://fileco.slack.com",
+                    xoxc: std.Redacted.new("xoxc-file-1"),
+                    xoxd: std.Redacted.new("xoxd-file-2"),
+                    dbd: .None,
+                    dbd_scope: .None,
+                    user_agent: .None,
+                },
+                .Some("fileco"),
+            )?
+        }
+        // Add a keychain profile entry in workspaces.json to test backend preservation
+        let ws_data = load_workspaces(workspaces_file_path("/cfg_live_hooks"))
+        ws_data.workspaces.insert(
+            "kc",
+            WorkspaceMetadata {
+                workspace_id: "TBRW00001",
+                workspace_name: "BrwCo",
+                auth_type: AuthType.Browser.as_str(),
+                workspace_url: .Some("https://brw.slack.com"),
+                secret_backend: .Some("keychain"),
+            },
+        )
+        save_workspaces(workspaces_file_path("/cfg_live_hooks"), ws_data)?
+
+        // 1. lookup_credentials reads from SecretStore.File
+        let looked_up = SessionRefreshHooks.lookup_credentials("fileco")
+        assert looked_up is .Some(WorkspaceCredentials.Browser { .. })
+
+        // 2. Invalid / non-origin URLs rejected before spawning subprocess
+        assert !SessionRefreshHooks.capture_headless("http://evil.example.com", 30_000u64)
+        assert !SessionRefreshHooks.capture_headless("https://brw.slack.com/client/TBRW00001", 30_000u64)
+        let calls_after_bad: u64 = std.sync.Shared.with_mutex<CliFakeProcState, u64>(
+            pcheck,
+            |mut s: CliFakeProcState| -> u64 { s.calls },
+        )
+        assert calls_after_bad == 0u64
+
+        // 3. Valid URL normalizes origin, preserves keychain backend, and sets timeout budget
+        assert SessionRefreshHooks.capture_headless("https://BRW.slack.com/", 30_000u64)
+        let (prog, args_out, t_ns): (str, Vec<str>, u64) =
+            std.sync.Shared.with_mutex<CliFakeProcState, (str, Vec<str>, u64)>(
+                pcheck,
+                |mut s: CliFakeProcState| -> (str, Vec<str>, u64) {
+                    (s.last_program.clone(), s.last_args.clone(), s.last_timeout_ns)
+                },
+            )
+        assert prog == "/usr/local/bin/slack-blood"
+        assert t_ns == 45_000_000_000u64
+        let joined = std.text.join(args_out, " ")
+        assert joined.contains("auth login-auto --headless")
+        assert joined.contains("--workspace-url https://brw.slack.com")
+        assert joined.contains("--secret-backend keychain")
+        assert joined.contains("--timeout 30")
+        assert joined.contains("--json")
+
+        // 4. Empty saved array returns false
+        std.sync.Shared.with_mutex<CliFakeProcState, ()>(
+            pcheck,
+            |mut s: CliFakeProcState| -> () {
+                s.next_stdout = r#"{"saved":[],"warnings":[]}"#
+            },
+        )
+        assert !SessionRefreshHooks.capture_headless("https://brw.slack.com", 10_000u64)
+    }
+}
+
+// ============================================================================
+// 16. slack-blood mcp Subcommand over Stdio JSON-RPC
+// ============================================================================
+
+test "cli: slack-blood mcp handles JSON-RPC initialize and tools/list via Stdio.Capture" {
+    let cfg = http.ClientStubConfig { default_reply: .None }
+    provide {
+        std.sys.Env.Test,
+        std.sys.MemFs,
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Test,
+        PrivateFileIo.Mem,
+        SecretStore.Memory,
+        http.Client.Stub(move cfg),
+    } {
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"cli-test\",\"version\":\"0.1.0\"}}}\n",
+        )
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+        )
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n",
+        )
+
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let rc = run_cli_with_store(["mcp"], lim)
+        assert rc == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 2u64
+        let init_resp = std.json.decode<std.json.Value>(lines[0u64])?
+        assert init_resp.get_view("id") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert init_resp.get_view("result") is .Some(_)
+
+        let list_resp = std.json.decode<std.json.Value>(lines[1u64])?
+        assert list_resp.get_view("id") is .Some(v) && v.as_u64() == .Some(2u64)
+        if list_resp.get_view("result") is .Some(res) && res.get_view("tools") is .Some(tools) {
+            assert tools.is_array()
+            assert tools.len() == 20u64
         } else {
             assert false
         }

@@ -22,6 +22,7 @@ pub fn main() -> u8 {
         tls.awslc.Live,
         std.os.Libc,
         PrivateFileIo.Live,
+        RefreshLockIo.Live,
     } {
         std.sys.Process.ignore_sigpipe()
         let args = collect_argv()
