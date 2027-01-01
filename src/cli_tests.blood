@@ -1639,22 +1639,17 @@ test "cli: Phase 2 --help covers root, files, users, mcp, conversations, and mes
 
 test "cli: conversations unread summary + --messages (browser auth + threads_unavailable) and standard-auth guard" {
     let replies: Vec<http.StubReply> = [
-        // 1. Browser unread summary: client.counts + conversations.info(C01234567)
+        // 1. Browser unread summary: client.counts + conversations.info(C01234567) -> caches C01234567=eng
         cli_json_reply(r#"{"ok":true,"channels":[{"id":"C01234567","mention_count":2,"has_unreads":true,"last_read":"1700000000.000000","latest":"1700000005.000000"}],"ims":[],"mpims":[],"threads":{"has_unreads":true,"mention_count":1}}"#)?,
         cli_json_reply(r#"{"ok":true,"channel":{"id":"C01234567","name":"eng","is_private":false}}"#)?,
-        // 2. Browser unread --messages JSON: client.counts + conversations.info + conversations.history + subscriptions.thread.getView (fails -> threads_unavailable) + users.info
+        // 2. Browser unread --messages JSON: reuses cached C01234567 (0 conversations.info calls!), calls history + thread.getView (fails) + users.info(author U01234567 only, caching alice)
         cli_json_reply(r#"{"ok":true,"channels":[{"id":"C01234567","mention_count":1,"has_unreads":true,"last_read":"1700000000.000000","latest":"1700000005.000000"}],"ims":[],"mpims":[],"threads":{"has_unreads":true,"mention_count":1}}"#)?,
-        cli_json_reply(r#"{"ok":true,"channel":{"id":"C01234567","name":"eng","is_private":false}}"#)?,
         cli_json_reply(r#"{"ok":true,"has_more":false,"messages":[{"ts":"1700000005.000000","user":"U01234567","text":"ping <@U09876543>"}]}"#)?,
         cli_json_reply(r#"{"ok":false,"error":"method_deprecated"}"#)?,
         cli_json_reply(r#"{"ok":true,"user":{"id":"U01234567","name":"alice","real_name":"Alice"}}"#)?,
-        cli_json_reply(r#"{"ok":true,"user":{"id":"U09876543","name":"bob","real_name":"Bob"}}"#)?,
-        // 3. Browser unread --messages human text: same sequence
+        // 3. Browser unread --messages human text: reuses BOTH cached channel and cached users (only client.counts + conversations.history!)
         cli_json_reply(r#"{"ok":true,"channels":[{"id":"C01234567","mention_count":1,"has_unreads":true,"last_read":"1700000000.000000","latest":"1700000005.000000"}],"ims":[],"mpims":[],"threads":{"has_unreads":false,"mention_count":0}}"#)?,
-        cli_json_reply(r#"{"ok":true,"channel":{"id":"C01234567","name":"eng","is_private":false}}"#)?,
         cli_json_reply(r#"{"ok":true,"has_more":false,"messages":[{"ts":"1700000005.000000","user":"U01234567","text":"ping <@U09876543>"}]}"#)?,
-        cli_json_reply(r#"{"ok":true,"user":{"id":"U01234567","name":"alice","real_name":"Alice"}}"#)?,
-        cli_json_reply(r#"{"ok":true,"user":{"id":"U09876543","name":"bob","real_name":"Bob"}}"#)?,
     ]
     provide {
         std.sys.Env.Test,
@@ -1723,12 +1718,24 @@ test "cli: conversations unread summary + --messages (browser auth + threads_una
         assert std.sys.Stdio.Capture.stderr_text()?.contains("Warning:")
         let j_det = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
         assert j_det.get_view("unread_channels") is .Some(uc) && uc.len() == 1u64
-        assert j_det.get_view("users") is .Some(us) && us.len() == 2u64
+        assert j_det.get_view("users") is .Some(us) && us.len() == 1u64
         assert j_det.get_view("threads") is .Some(td)
             && td.get_view("unavailable") is .Some(unav)
             && unav.as_bool() == .Some(true)
 
-        // 3. Detailed --messages human text resolves <@U09876543> via format_message_body
+        // Seed mentioned user U09876543 in cache.json -> human text resolves <@U09876543> with 0 extra HTTP calls!
+        let cpath = lookup_cache_path("/cfg_unread")
+        let now_s = cli_now_secs()
+        let cache = load_lookup_cache(cpath, now_s)
+        cache_upsert_users(
+            mut cache,
+            "brw",
+            [CachedUser { id: "U09876543", name: "bob", real_name: "Bob", updated_at: now_s }],
+            now_s,
+        )
+        save_lookup_cache(cpath, cache, now_s)
+
+        // 3. Detailed --messages human text resolves <@U09876543> via LookupCache with zero user/channel API calls
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.clear_stderr()
         let rc_txt = run_cli_with_store(
@@ -1739,6 +1746,8 @@ test "cli: conversations unread summary + --messages (browser auth + threads_una
         let txt_out = std.sys.Stdio.Capture.stdout_text()?
         assert txt_out.contains("#eng")
         assert txt_out.contains("@alice: ping @bob")
+        // Total HTTP requests across all 3 runs: 2 (summary) + 4 (--messages json) + 2 (--messages text) = 8
+        assert http.ClientStubCtrl.requests().len() == 8u64
     }
 }
 

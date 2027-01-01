@@ -675,7 +675,16 @@ priv fn wf_lookup_im_user_display(
     client: SlackClient,
     lim: SlackRateLimiter,
     user_id: str,
+    cached_users: Map<str, CachedUser>,
 ) -> str needs { http.Client, std.sys.Clock } {
+    if cached_users.get_view(user_id) is .Some(cu) {
+        if !cu.real_name.is_empty() {
+            return cu.real_name.clone()
+        }
+        if !cu.name.is_empty() {
+            return cu.name.clone()
+        }
+    }
     let res = try client.users_info(lim, user_id)
     match res {
         .Ok(resp) => match resp.get_view("user") {
@@ -693,7 +702,25 @@ priv fn wf_enrich_unread_entry(
     client: SlackClient,
     lim: SlackRateLimiter,
     entry: WfRawUnreadEntry,
+    cached_channels: Map<str, str>,
+    cached_users: Map<str, CachedUser>,
 ) -> UnreadChannel needs { http.Client, std.sys.Clock } {
+    if !entry.default_is_im {
+        if cached_channels.get_view(entry.id) is .Some(cached_name) && !cached_name.is_empty() {
+            return UnreadChannel {
+                id: entry.id.clone(),
+                name: cached_name.to_owned(),
+                mention_count: entry.mention_count,
+                has_unreads: entry.has_unreads,
+                unread_count: .None,
+                is_im: false,
+                is_mpim: entry.default_is_mpim,
+                is_private: entry.id.starts_with("G"),
+                last_read: entry.last_read.clone(),
+                latest: entry.latest.clone(),
+            }
+        }
+    }
     let info_res = try conversation_info(client, lim, entry.id)
     let is_im: bool = entry.default_is_im
     let is_mpim: bool = entry.default_is_mpim
@@ -713,7 +740,7 @@ priv fn wf_enrich_unread_entry(
             if is_im {
                 match wf_json_nonempty_str(ch, "user") {
                     .Some(uid) => {
-                        name = wf_lookup_im_user_display(client, lim, uid)
+                        name = wf_lookup_im_user_display(client, lim, uid, cached_users)
                     }
                     .None => {
                         name = wf_json_nonempty_str(ch, "name") ?? entry.id.clone()
@@ -739,6 +766,23 @@ priv fn wf_enrich_unread_entry(
     }
 }
 
+priv fn wf_collect_filtered_counts(
+    resp: view std.json.Value,
+    filt: WfTypesFilter,
+) -> Vec<WfRawUnreadEntry> {
+    let raw_entries: Vec<WfRawUnreadEntry> = []
+    if filt.keep_all || filt.channels {
+        wf_collect_counts_bucket(mut raw_entries, resp, "channels", false, false)
+    }
+    if filt.keep_all || filt.groups {
+        wf_collect_counts_bucket(mut raw_entries, resp, "mpims", false, true)
+    }
+    if filt.keep_all || filt.dms {
+        wf_collect_counts_bucket(mut raw_entries, resp, "ims", true, false)
+    }
+    raw_entries
+}
+
 priv fn wf_parse_threads_summary(resp: view std.json.Value) -> Option<UnreadThreadsSummary> {
     let .Some(t) = resp.get_view("threads") else {
         return .None
@@ -756,19 +800,24 @@ pub fn fetch_unread_summary(
     client: SlackClient,
     lim: SlackRateLimiter,
     types_csv: str = "channels,dms,groups",
+    cached_channels: Map<str, str> = Map.new<str, str>(),
+    cached_users: Map<str, CachedUser> = Map.new<str, CachedUser>(),
 ) -> UnreadSummaryResult needs { http.Client, std.sys.Clock } fails { SlackError } {
     let filt: WfTypesFilter = wf_parse_types_filter(types_csv)
     match client.auth_type() {
         .Browser => {
             let resp = client.request_with_limiter(lim, "client.counts", [])?
-            let raw_entries: Vec<WfRawUnreadEntry> = []
-            wf_collect_counts_bucket(mut raw_entries, resp, "channels", false, false)
-            wf_collect_counts_bucket(mut raw_entries, resp, "mpims", false, true)
-            wf_collect_counts_bucket(mut raw_entries, resp, "ims", true, false)
+            let raw_entries = wf_collect_filtered_counts(resp, filt)
 
             let channels: Vec<UnreadChannel> = []
             for i in 0u64..raw_entries.len() {
-                let enriched = wf_enrich_unread_entry(client, lim, raw_entries[i])
+                let enriched = wf_enrich_unread_entry(
+                    client,
+                    lim,
+                    raw_entries[i],
+                    cached_channels,
+                    cached_users,
+                )
                 if wf_matches_type_filter(enriched, filt) {
                     channels.push(enriched)
                 }
@@ -1113,23 +1162,156 @@ priv fn wf_fetch_unread_threads(
     }
 }
 
-priv fn wf_record_author(mut seen: Set<str>, mut order: Vec<str>, msg: view std.json.Value) {
+priv fn wf_compact_user_json(
+    id: str,
+    name: Option<str>,
+    real_name: Option<str>,
+    email: Option<str>,
+) -> std.json.Value {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", id)
+    if name is .Some(n) && !n.is_empty() {
+        w.field_str("name", n)
+    }
+    if real_name is .Some(rn) && !rn.is_empty() {
+        w.field_str("real_name", rn)
+    }
+    if email is .Some(em) && !em.is_empty() {
+        w.field_str("email", em)
+    }
+    w.end_object()
+    try {
+        std.json.Value.parse(w.finish())?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}
+
+priv fn wf_compact_raw_user(u: view std.json.Value, fallback_id: str) -> std.json.Value {
+    let id = wf_json_nonempty_str(u, "id") ?? fallback_id
+    let name = wf_json_nonempty_str(u, "name")
+    let top_real = wf_json_nonempty_str(u, "real_name")
+    let (prof_real, prof_display, prof_email): (Option<str>, Option<str>, Option<str>) =
+        match u.get_view("profile") {
+            .Some(prof) => (
+                wf_json_nonempty_str(prof, "real_name"),
+                wf_json_nonempty_str(prof, "display_name"),
+                wf_json_nonempty_str(prof, "email"),
+            ),
+            .None => (.None, .None, .None),
+        }
+    let real_name: Option<str> = match top_real {
+        .Some(v) => .Some(v),
+        .None => match prof_real {
+            .Some(v) => .Some(v),
+            .None => prof_display,
+        },
+    }
+    let email: Option<str> = match prof_email {
+        .Some(v) => .Some(v),
+        .None => wf_json_nonempty_str(u, "email"),
+    }
+    wf_compact_user_json(id, name, real_name, email)
+}
+
+priv fn wf_record_author_and_profile(
+    mut seen: Set<str>,
+    mut order: Vec<str>,
+    mut embedded: Map<str, std.json.Value>,
+    msg: view std.json.Value,
+) {
     if wf_json_nonempty_str(msg, "user") is .Some(uid) {
         if !seen.contains(uid) {
             seen.insert(uid.clone())
-            order.push(uid)
+            order.push(uid.clone())
+        }
+        if !embedded.contains(uid) {
+            if msg.get_view("user_profile") is .Some(up) && up.is_object() {
+                let uname = wf_json_nonempty_str(up, "name")
+                let real_n: Option<str> = match wf_json_nonempty_str(up, "real_name") {
+                    .Some(rn) => .Some(rn),
+                    .None => wf_json_nonempty_str(up, "display_name"),
+                }
+                if uname is .Some(_) || real_n is .Some(_) {
+                    embedded.insert(uid.clone(), wf_compact_user_json(uid, uname, real_n, .None))
+                }
+            }
         }
     }
 }
 
+priv fn wf_project_unread_message(msg: view std.json.Value) -> std.json.Value {
+    let keep: Vec<str> = [
+        "ts",
+        "thread_ts",
+        "user",
+        "text",
+        "type",
+        "reply_count",
+        "reactions",
+        "bot_id",
+        "blocks",
+        "attachments",
+        "files",
+    ]
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for i in 0u64..keep.len() {
+        let key = keep[i]
+        if msg.get_view(key) is .Some(val) {
+            w.field<std.json.Value>(key, val.to_owned())
+        }
+    }
+    w.end_object()
+    try {
+        std.json.Value.parse(w.finish())?
+    } catch {
+        std.json.Bad { .. } => msg.to_owned(),
+    }
+}
+
+priv fn wf_sort_raw_unread_for_selection(mut entries: Vec<WfRawUnreadEntry>) {
+    entries.sort_by(|a: WfRawUnreadEntry, b: WfRawUnreadEntry| -> std.Ordering {
+        if a.mention_count > b.mention_count {
+            return std.Ordering.Less
+        }
+        if a.mention_count < b.mention_count {
+            return std.Ordering.Greater
+        }
+        // Tie-break by newest unread message timestamp descending, then ID ascending.
+        match (a.latest, b.latest) {
+            (.Some(la), .Some(lb)) => {
+                let cmp = compare_slack_ts(la, lb)
+                if cmp > 0i32 {
+                    return std.Ordering.Less
+                }
+                if cmp < 0i32 {
+                    return std.Ordering.Greater
+                }
+            }
+            (.Some(_), .None) => return std.Ordering.Less,
+            (.None, .Some(_)) => return std.Ordering.Greater,
+            (.None, .None) => {}
+        }
+        wf_compare_str_ascii_ci(a.id, b.id)
+    })
+}
+
 /// Fetches detailed unread messages across top unread conversations plus unread followed threads
 /// and best-effort author metadata (browser authentication required).
+///
+/// Ranks and caps to `max_conversations` before calling `conversations.info`, reuses cached
+/// channel/user lookups and embedded `user_profile` blocks when present, and projects messages
+/// and users to compact upstream fields.
 pub fn fetch_unread_detailed(
     client: SlackClient,
     lim: SlackRateLimiter,
     types_csv: str = "channels,dms,groups",
     max_conversations: u64 = 10u64,
     limit: u64 = 20u64,
+    cached_channels: Map<str, str> = Map.new<str, str>(),
+    cached_users: Map<str, CachedUser> = Map.new<str, CachedUser>(),
 ) -> UnreadDetailedResult needs { http.Client, std.sys.Clock } fails { SlackError } {
     require_browser_auth(client, "`conversations unread --messages`")?
     if max_conversations < 1u64 {
@@ -1139,23 +1321,26 @@ pub fn fetch_unread_detailed(
         fail SlackError.invalid_input("limit must be between 1 and 999.")
     }
 
-    let summary = fetch_unread_summary(client, lim, types_csv)?
-    let candidates: Vec<UnreadChannel> = summary.unread_channels
-    // Stable sort by mention_count descending preserves tie-break ordering.
-    candidates.sort_by(|a: UnreadChannel, b: UnreadChannel| -> std.Ordering {
-        if a.mention_count > b.mention_count {
-            std.Ordering.Less
-        } else if a.mention_count < b.mention_count {
-            std.Ordering.Greater
-        } else {
-            std.Ordering.Equal
-        }
-    })
+    let filt: WfTypesFilter = wf_parse_types_filter(types_csv)
+    let counts_resp = client.request_with_limiter(lim, "client.counts", [])?
+    let threads_summary = wf_parse_threads_summary(counts_resp)
+    let raw_entries = wf_collect_filtered_counts(counts_resp, filt)
+    wf_sort_raw_unread_for_selection(mut raw_entries)
 
-    let selected_count: u64 = std.num.min<u64>(candidates.len(), max_conversations)
+    let selected_count: u64 = std.num.min<u64>(raw_entries.len(), max_conversations)
+    let author_seen: Set<str> = Set.new<str>()
+    let author_ids: Vec<str> = []
+    let embedded_profiles = Map.new<str, std.json.Value>()
+
     let channels_out: Vec<UnreadChannelWithMessages> = []
     for i in 0u64..selected_count {
-        let ch: UnreadChannel = candidates[i].clone()
+        let ch: UnreadChannel = wf_enrich_unread_entry(
+            client,
+            lim,
+            raw_entries[i],
+            cached_channels,
+            cached_users,
+        )
         let usable_last_read: Option<str> = match ch.last_read {
             .Some(lr) => if is_usable_unread_cursor(lr) { .Some(lr.clone()) } else { .None },
             .None => .None,
@@ -1178,46 +1363,63 @@ pub fn fetch_unread_detailed(
             limit,
             resp_has_more,
         )
+        let projected_msgs: Vec<std.json.Value> = []
+        for j in 0u64..cut_msgs.len() {
+            wf_record_author_and_profile(mut author_seen, mut author_ids, mut embedded_profiles, cut_msgs[j])
+            projected_msgs.push(wf_project_unread_message(cut_msgs[j]))
+        }
         channels_out.push(UnreadChannelWithMessages {
             channel: ch,
-            messages: cut_msgs,
+            messages: projected_msgs,
             has_more,
         })
     }
 
-    let thread_res = wf_fetch_unread_threads(client, lim, summary.threads, limit)
+    let thread_res = wf_fetch_unread_threads(client, lim, threads_summary, limit)
 
-    // Collect unique author IDs across channel messages and unread thread roots/replies.
-    let author_seen: Set<str> = Set.new<str>()
-    let author_ids: Vec<str> = []
-    for i in 0u64..channels_out.len() {
-        let msgs = channels_out[i].messages
-        for j in 0u64..msgs.len() {
-            wf_record_author(mut author_seen, mut author_ids, msgs[j])
-        }
-    }
+    let projected_threads: Vec<UnreadThreadItem> = []
     for i in 0u64..thread_res.items.len() {
         let item = thread_res.items[i]
-        wf_record_author(mut author_seen, mut author_ids, item.root)
+        wf_record_author_and_profile(mut author_seen, mut author_ids, mut embedded_profiles, item.root)
+        let proj_replies: Vec<std.json.Value> = []
         for j in 0u64..item.unread_replies.len() {
-            wf_record_author(mut author_seen, mut author_ids, item.unread_replies[j])
+            wf_record_author_and_profile(mut author_seen, mut author_ids, mut embedded_profiles, item.unread_replies[j])
+            proj_replies.push(wf_project_unread_message(item.unread_replies[j]))
         }
+        projected_threads.push(UnreadThreadItem {
+            channel_id: item.channel_id.clone(),
+            thread_ts: item.thread_ts.clone(),
+            root: wf_project_unread_message(item.root),
+            unread_replies: proj_replies,
+            has_more: item.has_more,
+        })
     }
 
     let users_out: Vec<std.json.Value> = []
     for i in 0u64..author_ids.len() {
-        let ures = try client.users_info(lim, author_ids[i])
+        let uid = author_ids[i]
+        if cached_users.get_view(uid) is .Some(cu) && (!cu.name.is_empty() || !cu.real_name.is_empty()) {
+            let n_opt: Option<str> = if cu.name.is_empty() { .None } else { .Some(cu.name.clone()) }
+            let rn_opt: Option<str> = if cu.real_name.is_empty() { .None } else { .Some(cu.real_name.clone()) }
+            users_out.push(wf_compact_user_json(cu.id.clone(), n_opt, rn_opt, .None))
+            continue
+        }
+        if embedded_profiles.get_view(uid) is .Some(ep) {
+            users_out.push(ep.to_owned())
+            continue
+        }
+        let ures = try client.users_info(lim, uid)
         if ures is .Ok(uresp) {
             if uresp.get_view("user") is .Some(u) && u.is_object() {
-                users_out.push(u.to_owned())
+                users_out.push(wf_compact_raw_user(u, uid))
             }
         }
     }
 
     UnreadDetailedResult {
         channels: channels_out,
-        threads_summary: summary.threads,
-        thread_items: thread_res.items,
+        threads_summary,
+        thread_items: projected_threads,
         threads_has_more: thread_res.has_more,
         threads_unavailable: thread_res.unavailable,
         users: users_out,

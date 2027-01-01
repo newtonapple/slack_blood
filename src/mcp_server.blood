@@ -348,7 +348,11 @@ priv fn mcp_extract_user_fields(u: view std.json.Value) -> (Option<str>, Option<
             .None => prof_display,
         },
     }
-    (name, real_name, prof_email)
+    let email: Option<str> = match prof_email {
+        .Some(v) => .Some(v),
+        .None => mcp_json_nonempty_str(u, "email"),
+    }
+    (name, real_name, email)
 }
 
 priv fn mcp_best_user_label(name: Option<str>, real_name: Option<str>) -> Option<str> {
@@ -1553,6 +1557,81 @@ priv fn mcp_format_unread_detailed(
     }
 }
 
+priv fn mcp_unread_cache_maps(
+    cache: LookupCacheFile,
+    profile: str,
+) -> (Map<str, str>, Map<str, CachedUser>) {
+    let ch_map = Map.new<str, str>()
+    let u_map = Map.new<str, CachedUser>()
+    if cache.profiles.get_view(profile) is .Some(prof) {
+        for i in 0u64..prof.channels.len() {
+            let ch = prof.channels[i]
+            if !ch.id.is_empty() && !ch.name.is_empty() {
+                ch_map.insert(ch.id.clone(), ch.name.clone())
+            }
+        }
+        for i in 0u64..prof.users.len() {
+            let u = prof.users[i]
+            if !u.id.is_empty() {
+                u_map.insert(u.id.clone(), u.clone())
+            }
+        }
+    }
+    (ch_map, u_map)
+}
+
+priv fn mcp_cache_unread_channels_best_effort(
+    profile: str,
+    cache_path: str,
+    now_secs: i64,
+    channels: [UnreadChannel],
+) needs { std.sys.Fs, PrivateFileIo } {
+    let items: Vec<CachedChannel> = []
+    for i in 0u64..channels.len() {
+        let ch = channels[i]
+        if !ch.is_im && !ch.id.is_empty() && !ch.name.is_empty() && ch.name != ch.id {
+            items.push(CachedChannel {
+                id: ch.id.clone(),
+                name: ch.name.clone(),
+                updated_at: now_secs,
+            })
+        }
+    }
+    if items.is_empty() {
+        return
+    }
+    let cache = load_lookup_cache(cache_path, now_secs)
+    cache_upsert_channels(mut cache, profile, items, now_secs)
+    save_lookup_cache(cache_path, cache, now_secs)
+}
+
+priv fn mcp_cache_unread_users_best_effort(
+    profile: str,
+    cache_path: str,
+    now_secs: i64,
+    users: [std.json.Value],
+) needs { std.sys.Fs, PrivateFileIo } {
+    let items: Vec<CachedUser> = []
+    for i in 0u64..users.len() {
+        let u = users[i]
+        if mcp_json_nonempty_str(u, "id") is .Some(uid) {
+            let (name_opt, real_opt, _) = mcp_extract_user_fields(u)
+            items.push(CachedUser {
+                id: uid,
+                name: name_opt ?? "",
+                real_name: real_opt ?? "",
+                updated_at: now_secs,
+            })
+        }
+    }
+    if items.is_empty() {
+        return
+    }
+    let cache = load_lookup_cache(cache_path, now_secs)
+    cache_upsert_users(mut cache, profile, items, now_secs)
+    save_lookup_cache(cache_path, cache, now_secs)
+}
+
 priv fn mcp_tool_conversations_unread(
     args: ConversationsUnreadToolArgs,
     lim: SlackRateLimiter,
@@ -1562,6 +1641,7 @@ priv fn mcp_tool_conversations_unread(
         std.sys.Env,
         std.sys.Fs,
         std.sys.Clock,
+        PrivateFileIo,
         SecretStoreRouter,
         RefreshLockIo,
         SessionRefreshHooks,
@@ -1573,6 +1653,10 @@ priv fn mcp_tool_conversations_unread(
     let max_conversations: u64 = args.max_conversations ?? 10u64
     let limit: u64 = args.limit ?? 20u64
     let ws = mcp_resolve_workspace(args.workspace)?
+    let cache_path = lookup_cache_path(ws.cfg_dir)
+    let now_secs = mcp_now_secs()
+    let initial_cache = load_lookup_cache(cache_path, now_secs)
+    let (cached_channels, cached_users) = mcp_unread_cache_maps(initial_cache, ws.profile)
 
     if include_messages {
         require_browser_auth(ws.client, "`slack_conversations_unread` with `include_messages=true`")?
@@ -1582,22 +1666,50 @@ priv fn mcp_tool_conversations_unread(
         if limit < 1u64 || limit > 999u64 {
             fail SlackError.invalid_input("limit must be between 1 and 999.")
         }
-        let cache_path = lookup_cache_path(ws.cfg_dir)
-        let now_secs = mcp_now_secs()
         let detailed = mcp_with_auto_refresh<UnreadDetailedResult>(ws, refresher) { client =>
             try {
-                let raw = fetch_unread_detailed(client, lim, types_csv, max_conversations, limit)?
+                let raw = fetch_unread_detailed(
+                    client,
+                    lim,
+                    types_csv,
+                    max_conversations,
+                    limit,
+                    cached_channels,
+                    cached_users,
+                )?
                 mcp_format_unread_detailed(raw, ws.profile, cache_path, now_secs)
             }
         }?
+        let resolved_channels: Vec<UnreadChannel> = []
+        for i in 0u64..detailed.channels.len() {
+            resolved_channels.push(detailed.channels[i].channel.clone())
+        }
+        mcp_cache_unread_channels_best_effort(
+            ws.profile,
+            cache_path,
+            now_secs,
+            resolved_channels.view_of(),
+        )
+        mcp_cache_unread_users_best_effort(
+            ws.profile,
+            cache_path,
+            now_secs,
+            detailed.users.view_of(),
+        )
         return mcp_ok_json(detailed)
     }
 
     let summary = mcp_with_auto_refresh<UnreadSummaryResult>(ws, refresher) { client =>
         try {
-            fetch_unread_summary(client, lim, types_csv)?
+            fetch_unread_summary(client, lim, types_csv, cached_channels, cached_users)?
         }
     }?
+    mcp_cache_unread_channels_best_effort(
+        ws.profile,
+        cache_path,
+        now_secs,
+        summary.unread_channels.view_of(),
+    )
     mcp_ok_json(summary)
 }
 

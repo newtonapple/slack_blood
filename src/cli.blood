@@ -744,7 +744,7 @@ priv struct UnreadDetailedJson {
     pub unread_channels: Vec<UnreadChannelWithMessages>,
     @std.Json(omit_empty)
     pub threads: Option<UnreadThreadsDetailedJson> = .None,
-    pub users: Vec<std.json.Value>,
+    pub users: Vec<UserSummaryJson>,
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -2261,7 +2261,11 @@ priv fn cli_extract_user_fields(u: view std.json.Value) -> (Option<str>, Option<
             .None => prof_display,
         },
     }
-    (name, real_name, prof_email)
+    let email: Option<str> = match prof_email {
+        .Some(v) => .Some(v),
+        .None => j_non_empty_str(u, "email"),
+    }
+    (name, real_name, email)
 }
 
 priv fn cli_best_user_label(name: Option<str>, real_name: Option<str>) -> Option<str> {
@@ -3337,6 +3341,54 @@ priv fn format_unread_channel_label(ch: UnreadChannel) -> str {
     }
 }
 
+priv fn cli_unread_cache_maps(
+    cache: LookupCacheFile,
+    profile: str,
+) -> (Map<str, str>, Map<str, CachedUser>) {
+    let ch_map = Map.new<str, str>()
+    let u_map = Map.new<str, CachedUser>()
+    if cache.profiles.get_view(profile) is .Some(prof) {
+        for i in 0u64..prof.channels.len() {
+            let ch = prof.channels[i]
+            if !ch.id.is_empty() && !ch.name.is_empty() {
+                ch_map.insert(ch.id.clone(), ch.name.clone())
+            }
+        }
+        for i in 0u64..prof.users.len() {
+            let u = prof.users[i]
+            if !u.id.is_empty() {
+                u_map.insert(u.id.clone(), u.clone())
+            }
+        }
+    }
+    (ch_map, u_map)
+}
+
+priv fn cli_cache_unread_channels_best_effort(
+    profile: str,
+    cache_path: str,
+    now_secs: i64,
+    channels: [UnreadChannel],
+) needs { std.sys.Fs, PrivateFileIo } {
+    let items: Vec<CachedChannel> = []
+    for i in 0u64..channels.len() {
+        let ch = channels[i]
+        if !ch.is_im && !ch.id.is_empty() && !ch.name.is_empty() && ch.name != ch.id {
+            items.push(CachedChannel {
+                id: ch.id.clone(),
+                name: ch.name.clone(),
+                updated_at: now_secs,
+            })
+        }
+    }
+    if items.is_empty() {
+        return
+    }
+    let cache = load_lookup_cache(cache_path, now_secs)
+    cache_upsert_channels(mut cache, profile, items, now_secs)
+    save_lookup_cache(cache_path, cache, now_secs)
+}
+
 priv fn handle_conversations_unread(
     args: ConversationsUnreadArgs,
     lim: SlackRateLimiter,
@@ -3347,6 +3399,7 @@ priv fn handle_conversations_unread(
         std.sys.Fs,
         std.sys.Stdio,
         std.sys.Clock,
+        PrivateFileIo,
         http.Client,
         SecretStoreRouter,
         RefreshLockIo,
@@ -3354,6 +3407,10 @@ priv fn handle_conversations_unread(
     }
     fails { SlackError } {
     let active = resolve_active_client(args.workspace)?
+    let cache_path = lookup_cache_path(active.cfg_dir)
+    let now_secs = cli_now_secs()
+    let initial_cache = load_lookup_cache(cache_path, now_secs)
+    let (cached_channels, cached_users) = cli_unread_cache_maps(initial_cache, active.profile)
 
     if args.messages {
         require_browser_auth(active.client, "`conversations unread --messages`")?
@@ -3363,72 +3420,56 @@ priv fn handle_conversations_unread(
         if args.limit < 1u64 || args.limit > 999u64 {
             fail SlackError.invalid_input("--limit must be between 1 and 999.")
         }
-        let cache_path = lookup_cache_path(active.cfg_dir)
-        let now_secs = cli_now_secs()
 
         let detailed = with_cli_auto_refresh<UnreadDetailedResult>(active, refresher) { client =>
             try {
-                let raw = fetch_unread_detailed(
+                fetch_unread_detailed(
                     client,
                     lim,
                     args.types,
                     args.max_conversations,
                     args.limit,
+                    cached_channels,
+                    cached_users,
                 )?
-                // Enrich any mentioned <@U...> users not already fetched as authors.
-                let all_msgs: Vec<std.json.Value> = []
-                for i in 0u64..raw.channels.len() {
-                    let cmsgs = raw.channels[i].messages
-                    for j in 0u64..cmsgs.len() {
-                        all_msgs.push(cmsgs[j].clone())
-                    }
-                }
-                for i in 0u64..raw.thread_items.len() {
-                    all_msgs.push(raw.thread_items[i].root.clone())
-                    let treplies = raw.thread_items[i].unread_replies
-                    for j in 0u64..treplies.len() {
-                        all_msgs.push(treplies[j].clone())
-                    }
-                }
-                let known_ids = Set.new<str>()
-                for i in 0u64..raw.users.len() {
-                    if j_non_empty_str(raw.users[i], "id") is .Some(uid) {
-                        known_ids.insert(uid)
-                    }
-                }
-                let needed_ids = cli_collect_message_user_ids(all_msgs.view_of())
-                let all_users: Vec<std.json.Value> = raw.users.clone()
-                for i in 0u64..needed_ids.len() {
-                    let uid = needed_ids[i]
-                    if !known_ids.contains(uid) {
-                        known_ids.insert(uid.clone())
-                        let ures: Result<std.json.Value, SlackError> = try {
-                            .Ok(client.users_info(lim, uid)?)
-                        } catch {
-                            err => .Err(err),
-                        }
-                        if ures is .Ok(uresp) {
-                            if uresp.get_view("user") is .Some(u) && u.is_object() {
-                                all_users.push(u.to_owned())
-                            }
-                        }
-                    }
-                }
-                UnreadDetailedResult {
-                    channels: raw.channels,
-                    threads_summary: raw.threads_summary,
-                    thread_items: raw.thread_items,
-                    threads_has_more: raw.threads_has_more,
-                    threads_unavailable: raw.threads_unavailable,
-                    users: all_users,
-                }
             }
         }?
+
+        let resolved_channels: Vec<UnreadChannel> = []
+        for i in 0u64..detailed.channels.len() {
+            resolved_channels.push(detailed.channels[i].channel.clone())
+        }
+        cli_cache_unread_channels_best_effort(
+            active.profile,
+            cache_path,
+            now_secs,
+            resolved_channels.view_of(),
+        )
+        cli_cache_users_best_effort(
+            active.profile,
+            cache_path,
+            now_secs,
+            detailed.users.view_of(),
+        )
 
         if detailed.threads_unavailable {
             std.sys.Stdio.eprintln(
                 "Warning: Unread thread details are unavailable (subscriptions.thread.getView failed).",
             )
+        }
+
+        let user_summaries: Vec<UserSummaryJson> = []
+        for i in 0u64..detailed.users.len() {
+            let u = detailed.users[i]
+            if j_non_empty_str(u, "id") is .Some(uid) {
+                let (name_opt, real_opt, email_opt) = cli_extract_user_fields(u)
+                user_summaries.push(UserSummaryJson {
+                    id: uid,
+                    name: name_opt,
+                    real_name: real_opt,
+                    email: email_opt,
+                })
+            }
         }
 
         if args.json {
@@ -3459,7 +3500,7 @@ priv fn handle_conversations_unread(
             return emit_json_stdout(UnreadDetailedJson {
                 unread_channels: detailed.channels,
                 threads: threads_opt,
-                users: detailed.users,
+                users: user_summaries,
             })
         }
 
@@ -3469,20 +3510,10 @@ priv fn handle_conversations_unread(
 
         let cache = load_lookup_cache(cache_path, now_secs)
         let (users_map, channels_map) = cli_load_lookup_maps(cache, active.profile)
-        let user_summaries: Vec<UserSummaryJson> = []
-        for i in 0u64..detailed.users.len() {
-            let u = detailed.users[i]
-            if j_non_empty_str(u, "id") is .Some(uid) {
-                let (name_opt, real_opt, email_opt) = cli_extract_user_fields(u)
-                user_summaries.push(UserSummaryJson {
-                    id: uid.clone(),
-                    name: name_opt.clone(),
-                    real_name: real_opt.clone(),
-                    email: email_opt,
-                })
-                if cli_best_user_label(name_opt, real_opt) is .Some(label) {
-                    users_map.insert(uid, label)
-                }
+        for i in 0u64..user_summaries.len() {
+            let us = user_summaries[i]
+            if cli_best_user_label(us.name, us.real_name) is .Some(label) {
+                users_map.insert(us.id.clone(), label)
             }
         }
         for i in 0u64..detailed.channels.len() {
@@ -3535,9 +3566,15 @@ priv fn handle_conversations_unread(
 
     let summary = with_cli_auto_refresh<UnreadSummaryResult>(active, refresher) { client =>
         try {
-            fetch_unread_summary(client, lim, args.types)?
+            fetch_unread_summary(client, lim, args.types, cached_channels, cached_users)?
         }
     }?
+    cli_cache_unread_channels_best_effort(
+        active.profile,
+        cache_path,
+        now_secs,
+        summary.unread_channels.view_of(),
+    )
 
     if args.json {
         return emit_json_stdout(summary)

@@ -404,12 +404,10 @@ test "fetch_unread_detailed sorts by mentions, omits all-zero oldest, cuts stric
 
     let replies: Vec<http.StubReply> = [
         wftest_ok_json(counts)?,
-        // 3x conversations.info in fetch_unread_summary
-        wftest_ok_json("{\"ok\":true,\"channel\":{\"id\":\"C_LOW\",\"name\":\"low\"}}")?,
+        // Only the top 2 selected channels (C_HIGH, C_ZERO) get conversations.info; C_LOW is never fetched!
         wftest_ok_json("{\"ok\":true,\"channel\":{\"id\":\"C_HIGH\",\"name\":\"high\"}}")?,
-        wftest_ok_json("{\"ok\":true,\"channel\":{\"id\":\"C_ZERO\",\"name\":\"zero\"}}")?,
-        // 2x conversations.history (C_HIGH then C_ZERO)
         wftest_ok_json(hist_high)?,
+        wftest_ok_json("{\"ok\":true,\"channel\":{\"id\":\"C_ZERO\",\"name\":\"zero\"}}")?,
         wftest_ok_json(hist_zero)?,
         // 2x subscriptions.thread.getView
         wftest_ok_json(tv_page1)?,
@@ -466,20 +464,21 @@ test "fetch_unread_detailed sorts by mentions, omits all-zero oldest, cuts stric
         assert res.users[0u64].get_view("id") == .Some(std.json.Value.Str { value: "U1" })
         assert res.users[1u64].get_view("id") == .Some(std.json.Value.Str { value: "U4" })
 
-        // Verify wire calls: oldest sent for C_HIGH, omitted for C_ZERO, and thread page 2 used latest_reply not max_ts
+        // Verify wire calls: C_LOW never fetched, oldest sent for C_HIGH, omitted for C_ZERO, and thread page 2 used latest_reply not max_ts
         let reqs = http.ClientStubCtrl.requests()
-        let hist0_body = wftest_body_text(reqs[4u64])?
+        assert reqs.len() == 10u64
+        let hist0_body = wftest_body_text(reqs[2u64])?
         assert wftest_form_param(hist0_body, "channel")? == .Some("C_HIGH")
         assert wftest_form_param(hist0_body, "oldest")? == .Some("1712345600.000000")
 
-        let hist1_body = wftest_body_text(reqs[5u64])?
+        let hist1_body = wftest_body_text(reqs[4u64])?
         assert wftest_form_param(hist1_body, "channel")? == .Some("C_ZERO")
         assert wftest_form_param(hist1_body, "oldest")? == .None
 
-        let tv1_body = wftest_body_text(reqs[6u64])?
+        let tv1_body = wftest_body_text(reqs[5u64])?
         assert wftest_form_param(tv1_body, "current_ts")? == .None
 
-        let tv2_body = wftest_body_text(reqs[7u64])?
+        let tv2_body = wftest_body_text(reqs[6u64])?
         assert wftest_form_param(tv2_body, "current_ts")? == .Some("1712341111.000000")
     }
 }
@@ -654,5 +653,61 @@ test "lookup_user_by_email, open_conversation, and conversation_info send expect
         // Empty user list rejected before HTTP call
         assert (try open_conversation(client, lim, [])) is .Err(SlackError { code: .InvalidInput, .. })
         assert http.ClientStubCtrl.request_count() == 4u64
+    }
+}
+
+test "fetch_unread pre-filters types buckets and reuses cached channels, cached users, and embedded user_profile" {
+    // 1. types_csv="dms" must NOT call conversations.info for unread channels in client.counts
+    let counts_only_channels = "{\"ok\":true,\"channels\":[{\"id\":\"C1\",\"has_unreads\":true,\"mention_count\":1},{\"id\":\"C2\",\"has_unreads\":true,\"mention_count\":0}],\"mpims\":[],\"ims\":[],\"threads\":{\"has_unreads\":false,\"mention_count\":0}}"
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig { default_reply: .Some(wftest_ok_json(counts_only_channels)?) }),
+    } {
+        let client = wftest_browser_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let sum = fetch_unread_summary(client, lim, "dms")?
+        assert sum.unread_channels.is_empty()
+        // Only 1 HTTP call (client.counts); zero conversations.info calls for channels!
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+
+    // 2. fetch_unread_detailed reuses cached channel name, cached user, and embedded msg.user_profile
+    // with ZERO conversations.info and ZERO users.info calls, and strips user_profile from output.
+    let counts = "{\"ok\":true,\"channels\":[{\"id\":\"C100\",\"has_unreads\":true,\"mention_count\":1,\"last_read\":\"1712345000.000000\",\"latest\":\"1712345100.000000\"}],\"mpims\":[],\"ims\":[],\"threads\":{\"has_unreads\":false,\"mention_count\":0}}"
+    let hist = "{\"ok\":true,\"has_more\":false,\"messages\":[{\"ts\":\"1712345010.000000\",\"user\":\"U_CACHED\",\"text\":\"from cache\"},{\"ts\":\"1712345100.000000\",\"user\":\"U_EMB\",\"text\":\"from profile\",\"user_profile\":{\"name\":\"carol\",\"real_name\":\"Carol Danvers\",\"image_72\":\"https://huge.avatar\"}}]}"
+    let replies: Vec<http.StubReply> = [
+        wftest_ok_json(counts)?,
+        wftest_ok_json(hist)?,
+    ]
+    provide {
+        std.sys.Clock.Test,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        WfScriptedReplies(move replies),
+    } {
+        let client = wftest_browser_client()?
+        let lim = unthrottled_rate_limiter()
+        defer SlackRateLimiter.close(move lim)
+
+        let ch_cache = Map.new<str, str>()
+        ch_cache.insert("C100", "engineering")
+        let u_cache = Map.new<str, CachedUser>()
+        u_cache.insert(
+            "U_CACHED",
+            CachedUser { id: "U_CACHED", name: "bob", real_name: "Bob Ross", updated_at: 100i64 },
+        )
+
+        let res = fetch_unread_detailed(client, lim, "channels", 5u64, 10u64, ch_cache, u_cache)?
+        // Only 2 HTTP calls total: client.counts + conversations.history!
+        assert http.ClientStubCtrl.request_count() == 2u64
+        assert res.channels.len() == 1u64
+        assert res.channels[0u64].channel.name == "engineering"
+        assert res.channels[0u64].messages.len() == 2u64
+        // Raw user_profile bloat stripped from projected message
+        assert res.channels[0u64].messages[1u64].get_view("user_profile") is .None
+        assert res.users.len() == 2u64
+        assert res.users[0u64].get_view("name") == .Some(std.json.Value.Str { value: "bob" })
+        assert res.users[1u64].get_view("name") == .Some(std.json.Value.Str { value: "carol" })
     }
 }
