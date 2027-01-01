@@ -16,7 +16,7 @@ This is a Blood (`0.0.29`) package (`package.blood` + `src/*.blood`, namespace `
 - `docs/authentication.md` — credential model (`WorkspaceCredentials` / `WorkspaceMetadata`), 4-tier workspace selection, `SecretStore` (`file` vs macOS `keychain`), CDP capture flow, `dbd_download_scope`, and `--headless=new` auto-refresh.
 - `docs/benchmarks.md` — reproducible offline benchmark harness and `slack-blood` vs `slackcli` comparison.
 - `src/` — all source and unit test files (`*_tests.blood` live alongside their module in `namespace slack_blood`):
-  - Core & security: `types.blood`, `errors.blood`, `redaction.blood`, `multipart.blood`, `secrets.blood`, `workspaces.blood`
+  - Core & security: `types.blood`, `errors.blood`, `redaction.blood`, `multipart.blood`, `secrets.blood`, `workspaces.blood`, `tls_roots.blood`
   - Browser CDP auth & refresh: `cdp.blood`, `browser_launcher.blood`, `browser_auth.blood`, `session_refresh.blood`
   - Slack API & workflows: `slack_client.blood`, `targets.blood`, `mrkdwn.blood`, `workflows.blood`, `files.blood`, `json_fields.blood`, `guide.blood`
   - Entrypoints: `cli.blood`, `mcp_server.blood`, `main.blood`

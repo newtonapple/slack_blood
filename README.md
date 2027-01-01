@@ -236,6 +236,8 @@ All 16 read/list/search/unread/watch tools accept the optional `fields` string p
 | `SLACK_BLOOD_BROWSER` | Explicit Chromium/Chrome/Edge/Brave binary path (no fallback scan if set) |
 | `SLACK_BLOOD_BROWSER_PROFILE` | Override owned Chromium profile directory |
 | `SLACK_BLOOD_AUTO_REFRESH` | Set to `0`, `false`, `off`, or `no` to disable automatic headless token refresh |
+| `SSL_CERT_FILE` | Optional custom CA PEM bundle path for TLS verification (e.g., corporate proxy CAs) |
+| `SLACK_BLOOD_TLS_ROOTS` | Set to `system` to force OS Keychain TLS root lookup instead of fast PEM bundle reads |
 
 ---
 
@@ -253,13 +255,17 @@ Measured locally on **Apple M3 Max (`Darwin arm64`)** comparing release builds o
 | Peak RSS memory (`auth list --json`) | **3.12 MiB** | 47.78 MiB | **15.3x lower** |
 | `slack-blood guide overview` (median) | **5.91 ms** | — | built-in |
 | `slack-blood mcp` init + `tools/list` (30 tools) | **5.28 ms** | — | built-in |
-| Live HTTPS peak RSS (`auth whoami`, `search`, `unread`) | **18–20 MiB** | 53–56 MiB | **~2.9x lower** |
-| Live `conversations unread --types dms --json` | **398.8 ms** | 13,666.8 ms | **34.3x faster** |
-| Live `conversations unread --messages` (5 ch, cold / warm) | **4.43 s / 1.45 s** (69 KB) | 16.88 s (246 KB) | **3.8x / 11.7x faster** (**3.5x smaller**) |
-| Live `conversations unread --messages --stream` (TTFE) | **589.7 ms** | 16,880.8 ms (batch) | **28.6x faster first channel** |
-| Live 4-call agent sequence (`mcp` vs 4x CLI) | **925.7 ms** (19.9 MiB) | 14,369.6 ms | **15.5x faster** |
+| Live HTTPS peak RSS (all read-only commands) | **14.0–15.6 MiB** | 53.5–56.3 MiB | **3.6–3.9x lower** |
+| Live `auth whoami` / `users info` (median) | **201.2 / 200.2 ms** | 229.6 / 237.2 ms | **1.14–1.18x faster** |
+| Live `users list --limit 25` (+ `--fields`) | **238.7 / 232.0 ms** | 360.0 / 374.6 ms | **1.51–1.61x faster** |
+| Live `conversations history`/`read -l 20` | **222.9 ms** | 401.9 ms | **1.80x faster** |
+| Live `search messages --fields` / `messages list-drafts` | **252.0 / 256.7 ms** | 292.5 / 297.0 ms | **1.16x faster** |
+| Live `conversations unread --types dms --json` | **260.9 ms** | 13,675.1 ms | **52.4x faster** |
+| Live `conversations unread --messages` (5 ch, cold / warm) | **4.23 s / 1.20 s** (69 KB) | 16.91 s (246 KB) | **4.0x / 14.0x faster** (**3.5x smaller**) |
+| Live `conversations unread --messages --stream` (TTFE) | **351.2 ms** | 16,906.1 ms (batch) | **48.1x faster first channel** |
+| Live 4-call agent sequence (`mcp` vs 4x CLI) | **782.0 ms** (15.6 MiB) | 14,415.9 ms | **18.4x faster** |
 
-On single-shot CLI HTTPS calls (`auth whoami`, `users info`, `search`, `list-drafts`), `slackcli` is currently ~50–190 ms faster per invocation because Bun bundles CA certificates in-binary and requests gzip compression, while `slack-blood` loads macOS system TLS roots per process and uses ~2.9x less RAM. Over a persistent `slack-blood mcp` session, TLS setup is paid once (~184 ms per warm Slack API call), matching or beating `slackcli` even on single-endpoint sequences. See [docs/benchmarks.md](docs/benchmarks.md) for the full offline and live comparison tables.
+`slack-blood` uses fast OS PEM CA loading (`FastTlsRoots`), automatic HTTP response decompression (`http.Client.Decompress`), right-sized `users.list` pages, and non-blocking `cache.json` updates (`RenameOnly`, skipping fresh unchanged entries), beating `slackcli` on all 15 benchmarked live commands while using ~3.8x less RAM. See [docs/benchmarks.md](docs/benchmarks.md) for the full offline and live tables.
 
 ---
 

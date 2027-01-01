@@ -68,54 +68,50 @@ Measured against a live Enterprise Grid Slack workspace (browser auth, strictly 
 
 ### 5. Single-Request Read-Only Commands (1 warmup + 5 interleaved runs)
 
-| Command | `slack-blood` median (RSS) | `slackcli` median (RSS) | Speed Ratio | RSS Reduction | JSON Bytes (`blood` / `cli`) |
+| Command | `slack-blood` median (Peak RSS) | `slackcli` median (Peak RSS) | Speedup | RSS Reduction | JSON Bytes (`blood` / `cli`) |
 |---|---:|---:|---:|---:|---:|
-| `auth whoami --json` | 374.8 ms (**17.94 MiB**) | **327.9 ms** (53.41 MiB) | 0.87x | **2.98x lower** | 213 B / 213 B |
-| `users info <self> --json` | 526.1 ms (**18.22 MiB**) | **321.0 ms** (53.70 MiB) | 0.61x | **2.95x lower** | 4,277 B / 3,923 B |
-| `users list --limit 25 --json` | 619.4 ms (**20.80 MiB**) | **455.3 ms** (55.84 MiB) | 0.74x | **2.68x lower** | 57,876 B / 5,458 B |
-| `users list --limit 25 --json --fields id,name,real_name` | 661.7 ms (**20.70 MiB**) | **427.8 ms** (55.61 MiB) | 0.65x | **2.69x lower** | **1,929 B** / 2,497 B |
-| `conversations history`/`read <ch> --limit 20 --json` | 525.5 ms (**18.44 MiB**) | **519.7 ms** (54.00 MiB) | 0.99x | **2.93x lower** | 6,283 B / 4,120 B |
-| `conversations history`/`read <ch> --limit 20 --json --fields ts,user,text` | 524.9 ms (**18.44 MiB**) | **523.1 ms** (54.02 MiB) | 1.00x | **2.93x lower** | **767 B** / 806 B |
-| `search messages --from <user> --limit 10 --json` | 509.1 ms (**18.41 MiB**) | **366.6 ms** (53.94 MiB) | 0.72x | **2.93x lower** | 23,100 B / 23,100 B |
-| `search messages --from <user> --limit 10 --json --fields ts,channel.name,text` | 422.0 ms (**18.52 MiB**) | **308.0 ms** (53.80 MiB) | 0.73x | **2.90x lower** | 4,390 B / 4,390 B |
-| `search people <query> --limit 5 --json` (3 runs) | 404.4 ms (**18.39 MiB**) | **261.3 ms** (53.50 MiB) | 0.65x | **2.91x lower** | 3,578 B / 3,578 B |
-| `search channels <query> --limit 5 --json` (3 runs) | 426.1 ms (**18.11 MiB**) | **294.8 ms** (53.64 MiB) | 0.69x | **2.96x lower** | 2,394 B / 2,394 B |
-| `messages list-drafts --json` | 539.9 ms (**19.03 MiB**) | **346.8 ms** (54.34 MiB) | 0.64x | **2.86x lower** | 18,728 B / 18,728 B |
+| `auth whoami --json` | **201.2 ms** (**13.98 MiB**) | 229.6 ms (53.45 MiB) | **1.14x faster** | **3.82x lower** | 213 B / 213 B |
+| `users info <self> --json` | **200.2 ms** (**14.27 MiB**) | 237.2 ms (53.56 MiB) | **1.18x faster** | **3.75x lower** | 4,277 B / 3,923 B |
+| `users list --limit 25 --json` | **238.7 ms** (**14.89 MiB**) | 360.0 ms (55.27 MiB) | **1.51x faster** | **3.71x lower** | 57,876 B / 5,458 B |
+| `users list --limit 25 --json --fields id,name,real_name` | **232.0 ms** (**14.94 MiB**) | 374.6 ms (55.55 MiB) | **1.61x faster** | **3.72x lower** | **1,929 B** / 2,497 B |
+| `conversations history`/`read <ch> --limit 20 --json` | **222.9 ms** (**14.28 MiB**) | 401.9 ms (53.88 MiB) | **1.80x faster** | **3.77x lower** | 6,282 B / 4,118 B |
+| `conversations history`/`read <ch> --limit 20 --json --fields ts,user,text` | **221.9 ms** (**14.33 MiB**) | 382.8 ms (54.09 MiB) | **1.72x faster** | **3.77x lower** | **767 B** / 806 B |
+| `search messages --from <user> --limit 10 --json` | **274.6 ms** (**14.31 MiB**) | 287.8 ms (54.28 MiB) | **1.05x faster** | **3.79x lower** | 23,098 B / 23,098 B |
+| `search messages --from <user> --limit 10 --json --fields ts,channel.name,text` | **252.0 ms** (**14.45 MiB**) | 292.5 ms (54.00 MiB) | **1.16x faster** | **3.74x lower** | 4,390 B / 4,390 B |
+| `search people <query> --limit 5 --json` | **232.8 ms** (**14.11 MiB**) | 254.6 ms (53.70 MiB) | **1.09x faster** | **3.81x lower** | 3,578 B / 3,578 B |
+| `search channels <query> --limit 5 --json` | **253.5 ms** (**14.11 MiB**) | 288.3 ms (53.69 MiB) | **1.14x faster** | **3.80x lower** | 2,394 B / 2,394 B |
+| `messages list-drafts --json` | **256.7 ms** (**14.75 MiB**) | 297.0 ms (54.39 MiB) | **1.16x faster** | **3.69x lower** | 18,728 B / 18,728 B |
 
 ### 6. Multi-Call Read-Only Workflows (`conversations unread`, 1 warmup + 3 interleaved runs)
 
-| Command | `slack-blood` median (RSS) | `slackcli` median (RSS) | Speedup | RSS Reduction | JSON Bytes (`blood` / `cli`) |
+| Command | `slack-blood` median (Peak RSS) | `slackcli` median (Peak RSS) | Speedup | RSS Reduction | JSON Bytes (`blood` / `cli`) |
 |---|---:|---:|---:|---:|---:|
-| `conversations unread --types dms --json` | **398.8 ms** (18.50 MiB) | 13,666.8 ms (55.06 MiB) | **34.3x faster** | **2.98x lower** | 97 B / 97 B |
-| `conversations unread --types dms --messages --max-conversations 5 --limit 5 --json` | **521.3 ms** (18.69 MiB) | 13,716.2 ms (54.64 MiB) | **26.3x faster** | **2.92x lower** | 178 B / 129 B |
-| `conversations unread --messages --max-conversations 5 --limit 5 --json` (cold cache) | **4,433.7 ms** (19.58 MiB) | 16,937.7 ms (55.12 MiB) | **3.82x faster** | **2.82x lower** | **69,419 B** / 246,024 B (**3.54x smaller**) |
-| `conversations unread --messages --max-conversations 5 --limit 5 --json` (warm cache) | **1,448.9 ms** (19.55 MiB) | 16,880.8 ms (56.39 MiB) | **11.65x faster** | **2.88x lower** | **69,101 B** / 246,024 B (**3.56x smaller**) |
+| `conversations unread --types dms --json` | **260.9 ms** (**14.53 MiB**) | 13,675.1 ms (54.91 MiB) | **52.4x faster** | **3.78x lower** | 97 B / 97 B |
+| `conversations unread --types dms --messages --max-conversations 5 --limit 5 --json` | **250.3 ms** (**14.59 MiB**) | 13,680.4 ms (56.33 MiB) | **54.7x faster** | **3.86x lower** | 178 B / 129 B |
+| `conversations unread --messages --max-conversations 5 --limit 5 --json` (cold cache) | **4,225.0 ms** (**15.39 MiB**) | 16,885.7 ms (55.66 MiB) | **4.00x faster** | **3.62x lower** | **69,418 B** / 246,024 B (**3.54x smaller**) |
+| `conversations unread --messages --max-conversations 5 --limit 5 --json` (warm cache) | **1,204.1 ms** (**15.23 MiB**) | 16,906.1 ms (55.22 MiB) | **14.0x faster** | **3.63x lower** | **69,099 B** / 246,024 B (**3.56x smaller**) |
 
 ### 7. Live `slack-blood` Agent Workflows (Streaming, Persistent MCP, Keychain, & Auto-Refresh)
 
-| Operation | Measured Result | Notes |
-|---|---:|---|
-| `conversations unread --messages --max-conversations 5 --limit 5 --stream --json` (warm) | **589.7 ms TTFE** / 1,373.7 ms total (6 NDJSON lines) | **28.6x faster time-to-first-channel** vs `slackcli` (16.88 s before first byte) |
-| 3-call sequence (`auth whoami` + `users info` + `search messages --fields`) | **705.3 ms** (`slack-blood mcp`) vs 723.6 ms (`slackcli` 3x CLI) vs 1,141.6 ms (`slack-blood` 3x CLI) | Persistent MCP pays TLS root-store and connection setup once (**1.62x faster** than 3 CLI spawns; beats 3x `slackcli`) |
-| 4-call sequence (`whoami` + `users info` + `search messages --fields` + `unread --types dms`) | **925.7 ms** (**19.94 MiB** RSS) via `slack-blood mcp` vs 1,453.3 ms (`slack-blood` 4x CLI) vs 14,369.6 ms (`slackcli` 4x CLI) | **15.5x faster** than 4x `slackcli` invocations in a single ~20 MiB process (~184 ms per warm Slack API call) |
-| `auth whoami --json` on macOS Keychain vs `file` backend | 421.8 ms (18.50 MiB) vs 374.8 ms (17.94 MiB) | +47 ms overhead for `/usr/bin/security` Keychain reads |
-| Live `--headless=new` auto-refresh on expired HTTP 403 browser session | **5,462.4 ms** end-to-end (`status: "ok"`) | Silently re-captured fresh tokens into Keychain with no browser window, then succeeded on retry |
-| Additional live `slack-blood` read-only commands | `team info --json`: 367.0 ms (1,315 B); `files list --limit 5 --json`: 403.4 ms (47,261 B) | Both succeeded with exit 0 |
+| Operation | Measured Result | Peak RSS | Notes |
+|---|---:|---:|---|
+| `conversations unread --messages --max-conversations 5 --limit 5 --stream --json` (warm) | **351.2 ms TTFE** / 1,179.9 ms total | ~15.2 MiB | **48.1x faster time-to-first-channel** vs `slackcli` (16.91 s before first byte) |
+| 3-call sequence (`auth whoami` + `users info` + `search messages --fields`) | **594.0 ms** (`mcp`) / **632.0 ms** (`blood` 3x CLI) vs 757.8 ms (`slackcli` 3x CLI) | **15.22 MiB** (`mcp`) | Both CLI (**1.20x**) and persistent MCP (**1.28x**) beat 3x `slackcli` |
+| 4-call sequence (+ `unread --types dms`) | **782.0 ms** (`mcp`) / **844.2 ms** (`blood` 4x CLI) vs 14,415.9 ms (`slackcli` 4x CLI) | **15.59 MiB** (`mcp`) | **18.4x faster** via `mcp` (**17.1x** via CLI) in a single ~15.6 MiB process |
+| `auth whoami --json` on macOS Keychain vs `file` backend | 271.2 ms (Keychain) vs 201.2 ms (`file`) | **14.05 MiB** | +70 ms overhead for `/usr/bin/security` Keychain reads |
+| Live `--headless=new` auto-refresh on expired HTTP 403 browser session | **4,578.1 ms** end-to-end (`status: "ok"`) | — | Silently re-captured fresh tokens into Keychain with no browser window, then succeeded on retry |
+| Additional live `slack-blood` read-only commands | `team info --json`: 208.4 ms (1,315 B); `files list --limit 5 --json`: 236.9 ms (47,261 B) | **14.16 / 14.31 MiB** | Both succeeded with exit 0 |
 
 ---
 
 ## Interpretation
 
-- **Why `slack-blood` starts 4.5x–5.5x faster and uses ~15x less RAM offline (and ~3x less RAM live):** `slack-blood` compiles directly to native machine code via LLVM with no embedded JavaScript engine. Even during live HTTPS calls, peak RSS stays around **18–20 MiB** vs **53–56 MiB** for Bun-compiled `slackcli`.
-- **Why single-shot CLI HTTPS calls are ~50–190 ms slower in `slack-blood`, and why `slack-blood mcp` erases that gap:**
-  1. Each fresh `slack-blood` CLI process loads macOS system TLS root certificates (`std.sys.TlsRoots`, adding ~15 MiB RSS over the 3 MiB offline baseline and ~50–100 ms cold TLS setup), whereas Bun embeds Mozilla CA certificates inside its 140 MiB binary.
-  2. `src/main.blood` currently uses `http.Client.Host` without stacking `http.Client.Decompress(...)`, so responses arrive uncompressed over the wire (noticeable on larger payloads like `users.list`, `drafts.list`, and `search.messages`).
-  3. `users list` fetches `limit=200` per Slack page and emits full raw Slack user objects (`57.9 KB` vs `slackcli`'s projected `5.5 KB`); passing `--fields` trims it to `1.9 KB`.
-  4. In a persistent **`slack-blood mcp`** session, root-store loading and TLS handshakes happen once, bringing warm per-call latency down to **~184 ms** in a single **19.9 MiB** process (beating 3x `slackcli` CLI calls at 705 ms vs 724 ms).
-- **Why `slack-blood` wins by 3.8x–34x on multi-call `conversations unread` workloads:**
-  - Pre-filtering `client.counts` buckets by `--types` avoids resolving unrelated unread channels (`399 ms` vs `13.67 s` for `--types dms`).
-  - Selecting top `max_conversations` before calling `conversations.info`, reusing embedded `msg.user_profile` blocks, compacting unread message JSON (`69 KB` vs `246 KB`, **3.5x smaller** for LLM context windows), and caching resolved channels/users in `cache.json` (900s TTL) drops full `--messages` latency to **4.43 s cold** and **1.45 s warm** (vs **16.88 s** in `slackcli`).
-  - `--stream` NDJSON emits the first unread channel in **590 ms** instead of blocking until the entire batch finishes.
+- **Why `slack-blood` is faster across all 15 live benchmarks and uses 3.6–3.9x less RAM live (13.5–16.5x offline):**
+  1. **Native LLVM binary, zero JS VM:** `slack-blood` starts in ~5.6 ms with ~3 MiB RSS offline and stays at **14.0–15.6 MiB** during live HTTPS calls vs **53.5–56.3 MiB** for Bun-compiled `slackcli`.
+  2. **Fast PEM TLS roots (`FastTlsRoots`, `src/tls_roots.blood`):** Blood's default `std.sys.TlsRoots.Live` queries macOS `Security.framework`, adding ~191 ms and ~4–5 MiB RSS on every cold CLI process. `FastTlsRoots` reads `/etc/ssl/cert.pem` (or `SSL_CERT_FILE`, falling back to `std.sys.TlsRoots.Live`, with `SLACK_BLOOD_TLS_ROOTS=system` opt-in) in `< 1 ms`.
+  3. **Automatic HTTP compression (`http.Client.Decompress` in `src/main.blood`):** Advertises `Accept-Encoding` and decompresses Slack responses transparently up to 50 MiB, cutting transfer and JSON decode time on larger responses (`users.list`, `drafts.list`, `search.messages`, `unread --messages`).
+  4. **Right-sized `users.list` pages (`users_list_page_limit` in `src/workflows.blood`) and non-blocking cache writes (`RenameOnly` + skip-if-fresh in `src/targets.blood`):** `--limit 25 --status all` fetches 25 users instead of 200 (8x less Slack payload), and `cache.json` uses atomic `0600` `RenameOnly` writes (skipping rewrites when entries are unchanged and < half TTL) instead of stalling on `F_FULLFSYNC`.
+  5. **Persistent MCP (`slack-blood mcp`) & multi-call `unread` optimizations:** `mcp` keeps TLS connections warm across tool calls; `conversations unread` pre-filters `client.counts` buckets by `--types` (**52–55x faster** on `--types dms`), pre-selects top `max_conversations`, reuses `msg.user_profile`, compacts unread payloads (**3.5x smaller** for LLM context windows), caches resolved IDs in `cache.json` (**14.0x faster** warm, **4.0x** cold), and streams first events in **351 ms** with `--stream`.
 
 ---
 

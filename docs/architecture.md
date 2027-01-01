@@ -25,7 +25,8 @@ It is ported from [`shaharia-lab/slackcli`](https://github.com/shaharia-lab/slac
 │   ├── authentication.md       # Auth types, CDP capture, Keychain/file store, headless refresh
 │   └── benchmarks.md           # Offline benchmark methodology and slack-blood vs slackcli results
 └── src/
-    ├── main.blood              # Entrypoint providing live OS, HTTP, MCP, and refresh layers
+    ├── main.blood              # Entrypoint providing live OS, FastTlsRoots, HTTP Decompress, MCP, refresh
+    ├── tls_roots.blood         # Fast PEM TLS root loader (/etc/ssl/cert.pem, SSL_CERT_FILE, fallback)
     ├── cli.blood               # CLI subcommands, flag parsing, NDJSON --stream, watch, SecretStoreRouter
     ├── mcp_server.blood        # 30-tool MCP stdio JSON-RPC server
     ├── guide.blood             # Built-in 12-topic `slack-blood guide` engine
@@ -66,7 +67,8 @@ It is ported from [`shaharia-lab/slackcli`](https://github.com/shaharia-lab/slac
 
 | Module | Responsibility | Tests |
 |---|---|---|
-| `main.blood` | Entrypoint providing live OS/network/MCP/refresh layers | — |
+| `main.blood` | Entrypoint providing live OS/network/`FastTlsRoots`/`http.Client.Decompress`/MCP/refresh layers | — |
+| `tls_roots.blood` | `FastTlsRoots` layer reading `SSL_CERT_FILE` or standard OS CA PEM bundle (`/etc/ssl/cert.pem`) in `< 1 ms`, with `SLACK_BLOOD_TLS_ROOTS=system` & `TlsRoots.Live` fallback | `tls_roots_tests.blood` |
 | `types.blood` | Core data types: `AuthType`, `TokenType`, `SecretBackend`, `DbdDownloadScope`, `WorkspaceMetadata`, `WorkspaceCredentials` (`std.Redacted<str>`) | — |
 | `errors.blood` | Unified `SlackError`, 9 `ErrorCode` variants, retryability, Slack error mapping, structured JSON stderr encoding | `errors_tests.blood` |
 | `redaction.blood` | Token/cookie redaction (`xox[a-z]-...`, `d=...`, `dbd=...`), canonical `slack_workspace_origin` validator, cookie domain checks | `redaction_tests.blood` |
