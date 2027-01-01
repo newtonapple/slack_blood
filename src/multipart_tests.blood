@@ -1,0 +1,24 @@
+namespace slack_blood
+
+test "encode_form_urlencoded preserves order and encodes reserved bytes" {
+    let fields: Vec<(str, str)> = [
+        ("token", "xoxc-123-abc"),
+        ("channel", "C0123"),
+        ("text", "hello world & more=1"),
+    ]
+    let encoded = encode_form_urlencoded(fields.view_of())
+    assert encoded == "token=xoxc-123-abc&channel=C0123&text=hello+world+%26+more%3D1"
+}
+
+test "MultipartBuilder builds valid RFC 7578 text and binary parts" {
+    let mb = MultipartBuilder.new("----SlackBloodTestBoundary")
+    mb.field("token", "xoxc-test")
+    mb.field("channel", "C12345")
+    mb.file("file", "note\"1.txt", "text/plain", b"hello\x00world")
+    let (ct, body) = MultipartBuilder.finish(move mb)
+    assert ct == "multipart/form-data; boundary=----SlackBloodTestBoundary"
+    let text = std.text.from_utf8_slice(body.view_of())?
+    assert text.contains("------SlackBloodTestBoundary\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\nxoxc-test\r\n")
+    assert text.contains("Content-Disposition: form-data; name=\"file\"; filename=\"note%221.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\x00world\r\n")
+    assert text.ends_with("------SlackBloodTestBoundary--\r\n")
+}

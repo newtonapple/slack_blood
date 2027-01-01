@@ -1,0 +1,240 @@
+namespace slack_blood
+
+pub const DEFAULT_BROWSER_USER_AGENT: str = "Mozilla/5.0 (compatible; SlackBlood/0.1.0)"
+pub const MAX_USER_AGENT_LENGTH: u64 = 1024u64
+pub const SLACK_CLIENT_HOST: str = "app.slack.com"
+pub const SLACK_CLIENT_URL: str = "https://app.slack.com/client"
+
+/// Returns true iff every byte of `s` is printable ASCII (`0x20..=0x7E`).
+pub fn is_printable_ascii(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < 0x20u8 || b > 0x7Eu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates and trims a browser User-Agent string.
+/// Any CR, LF, NUL, control byte, or non-ASCII byte rejects the entire value
+/// instead of stripping, preventing header injection.
+pub fn sanitize_user_agent(value: str) -> Option<str> {
+    let trimmed = value.trim()
+    let len = trimmed.len()
+    if len == 0u64 || len > MAX_USER_AGENT_LENGTH {
+        return .None
+    }
+    if !is_printable_ascii(trimmed) {
+        return .None
+    }
+    .Some(trimmed)
+}
+
+/// Returns the sanitized User-Agent or falls back to `DEFAULT_BROWSER_USER_AGENT`.
+pub fn browser_user_agent(value: Option<str>) -> str {
+    match value {
+        .Some(raw) => sanitize_user_agent(raw) ?? DEFAULT_BROWSER_USER_AGENT,
+        .None => DEFAULT_BROWSER_USER_AGENT,
+    }
+}
+
+/// Validates an RFC 6265 cookie-octet value for Slack's optional `dbd` cookie:
+/// non-empty, only `%x21 / %x23-2B / %x2D-3A / %x3C-5B / %x5D-7E`.
+pub fn is_dbd_cookie_value(value: str) -> bool {
+    let n = value.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b = value.byte(i)
+        let ok = b == 0x21u8
+            || (b >= 0x23u8 && b <= 0x2Bu8)
+            || (b >= 0x2Du8 && b <= 0x3Au8)
+            || (b >= 0x3Cu8 && b <= 0x5Bu8)
+            || (b >= 0x5Du8 && b <= 0x7Eu8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a browser Slack workspace URL and returns its canonical origin
+/// (`https://<lowercase-host>`, no trailing slash).
+///
+/// Rejects non-https schemes, userinfo, explicit ports, extra path segments,
+/// query strings, fragments, `app.slack.com`, and non-`*.slack.com` hosts.
+pub fn slack_workspace_origin(candidate: str) -> Option<str> {
+    if candidate.is_empty() {
+        return .None
+    }
+    // Reject control chars or whitespace that WHATWG URL parser silently strips.
+    let n = candidate.len()
+    for i in 0u64..n {
+        let b = candidate.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            return .None
+        }
+    }
+    let parsed = try { std.url.parse(candidate)? } catch { std.Malformed { .. } => { return .None } }
+    if parsed.scheme != "https" {
+        return .None
+    }
+    if !parsed.userinfo.is_empty() {
+        return .None
+    }
+    if parsed.port is .Some(_) {
+        return .None
+    }
+    // Reject explicit `:443` even though WHATWG normalizes default port to None.
+    let after_scheme: view str = candidate[8u64..n]
+    let slash_idx = after_scheme.find("/") ?? after_scheme.len()
+    let raw_authority: view str = after_scheme[0u64..slash_idx]
+    if raw_authority.contains(":") {
+        return .None
+    }
+    if parsed.path != "/" {
+        return .None
+    }
+    if parsed.query is .Some(_) || parsed.fragment is .Some(_) {
+        return .None
+    }
+    let host = std.text.ascii_lower_str(parsed.host)
+    if host.is_empty() || host == SLACK_CLIENT_HOST {
+        return .None
+    }
+    if host != "slack.com" && !host.ends_with(".slack.com") {
+        return .None
+    }
+    .Some("https://${host}")
+}
+
+pub fn is_slack_workspace_url(candidate: str) -> bool {
+    slack_workspace_origin(candidate) is .Some(_)
+}
+
+/// Validates that a Slack cookie domain belongs to `slack.com` or `*.slack.com`.
+pub fn is_slack_cookie_domain(raw_domain: str) -> bool {
+    if raw_domain.is_empty() {
+        return false
+    }
+    let lower = std.text.ascii_lower_str(raw_domain)
+    let stripped: view str = if lower.starts_with(".") {
+        lower[1u64..lower.len()]
+    } else {
+        lower[0u64..lower.len()]
+    }
+    stripped == "slack.com" || stripped.ends_with(".slack.com")
+}
+
+/// Replaces a leading `$HOME` prefix with `~` for safe user-facing paths.
+pub fn tildify(path: str, home: Option<str>) -> str {
+    let .Some(h) = home else {
+        return path.clone()
+    }
+    if h.is_empty() {
+        return path.clone()
+    }
+    if path == h {
+        return "~"
+    }
+    let prefix = if h.ends_with("/") { h.clone() } else { "${h}/" }
+    if path.starts_with(prefix) {
+        let rest: view str = path[prefix.len()..path.len()]
+        return "~/${rest}"
+    }
+    path.clone()
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+}
+
+priv fn replace_pattern(input: str, pattern: str, replacement: str) -> str {
+    let compiled = try {
+        regex.Matcher.compile(pattern, regex.CompileOptions { unicode: false })?
+    } catch {
+        regex.Refused { .. } => { return input.clone() }
+    }
+    let bytes: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let cursor: u64 = 0u64
+    while cursor < bytes.len() {
+        let .Some(sp) = compiled.find_bytes_at(bytes, cursor) else {
+            out.push_bytes(bytes[cursor..bytes.len()])
+            break
+        }
+        out.push_bytes(bytes[cursor..sp.lo])
+        out.push_str(replacement)
+        cursor = if sp.hi > sp.lo { sp.hi } else { sp.lo + 1u64 }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => input.clone() }
+}
+
+priv fn redact_cookie_assignments(input: str) -> str {
+    let compiled = try {
+        regex.Matcher.compile("(d|dbd)=[^;\\s\"\\\\]+", regex.CompileOptions { unicode: false })?
+    } catch {
+        regex.Refused { .. } => { return input.clone() }
+    }
+    let bytes: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let cursor: u64 = 0u64
+    while cursor < bytes.len() {
+        let .Some(sp) = compiled.find_bytes_at(bytes, cursor) else {
+            out.push_bytes(bytes[cursor..bytes.len()])
+            break
+        }
+        // Enforce word boundary before `d=` or `dbd=` so `id=123` is not redacted.
+        let boundary_ok = sp.lo == 0u64 || !is_word_byte(bytes[sp.lo - 1u64])
+        if !boundary_ok {
+            out.push_bytes(bytes[cursor..sp.lo + 1u64])
+            cursor = sp.lo + 1u64
+        } else {
+            out.push_bytes(bytes[cursor..sp.lo])
+            // Check whether match started with `dbd=` (100='d', 98='b') or `d=`.
+            if sp.hi - sp.lo >= 4u64 && bytes[sp.lo] == 100u8 && bytes[sp.lo + 1u64] == 98u8 {
+                out.push_str("dbd=[REDACTED]")
+            } else {
+                out.push_str("d=[REDACTED]")
+            }
+            cursor = sp.hi
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => input.clone() }
+}
+
+/// Sink-level safety net that scrubs Slack tokens (`xox*`), `d=`/`dbd=` cookies,
+/// inline JSON `dbd_cookie` values, and JWTs from error and log text.
+pub fn redact_text(input: str) -> str {
+    if input.is_empty() {
+        return ""
+    }
+    let s1 = replace_pattern(
+        input,
+        "xox[a-z](\\.xox[a-z])?-[A-Za-z0-9%._~+/=-]+",
+        "xox?-[REDACTED]",
+    )
+    let s2 = redact_cookie_assignments(s1)
+    let s3 = replace_pattern(
+        s2,
+        "\"dbd_cookie\"\\s*:\\s*\"[^\"\\\\]*\"",
+        "\"dbd_cookie\":\"[REDACTED]\"",
+    )
+    replace_pattern(
+        s3,
+        "eyJ[A-Za-z0-9_-]+\\.eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+",
+        "[REDACTED_JWT]",
+    )
+}
+
+/// Scrubs quoted fragments of length >= 2 from JSON parse error messages so
+/// corrupt credential/config files never leak secrets into logs or stderr.
+pub fn redact_quoted_fragments(input: str) -> str {
+    replace_pattern(input, "\"[^\"]{2,}\"|'[^']{2,}'", "<redacted>")
+}

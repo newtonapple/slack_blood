@@ -1,0 +1,89 @@
+namespace slack_blood
+
+/// Encodes `(key, value)` pairs as `application/x-www-form-urlencoded`,
+/// preserving insertion order (so `token=<xoxc>` stays first for browser auth).
+pub fn encode_form_urlencoded(fields: [(str, str)]) -> str {
+    let out = ""
+    for i in 0u64..fields.len() {
+        if i > 0u64 {
+            out.push("&")
+        }
+        let (k, v) = fields[i]
+        std.url.encode_form(mut out, k)
+        out.push("=")
+        std.url.encode_form(mut out, v)
+    }
+    out
+}
+
+/// Escapes `"` and `\` and strips CR/LF for safe RFC 7578 `Content-Disposition` quoted values.
+priv fn push_quoted_disposition(mut out: std.bytes.Bytes, value: str) {
+    let n = value.len()
+    for i in 0u64..n {
+        let b = value.byte(i)
+        if b == 13u8 || b == 10u8 {
+            out.push_byte(32u8)
+        } else if b == 34u8 {
+            out.push_str("%22")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+/// Minimal `multipart/form-data` builder on `std.bytes.Bytes` for browser-session
+/// multipart calls and binary file uploads.
+pub struct MultipartBuilder {
+    priv boundary: str,
+    priv body: std.bytes.Bytes,
+}
+
+pub fn MultipartBuilder.new(boundary: str) -> MultipartBuilder {
+    MultipartBuilder {
+        boundary: boundary.clone(),
+        body: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn MultipartBuilder.content_type(b: MultipartBuilder) -> str {
+    "multipart/form-data; boundary=${b.boundary}"
+}
+
+pub fn MultipartBuilder.field(mut b: MultipartBuilder, name: str, value: str) {
+    b.body.push_str("--")
+    b.body.push_str(b.boundary)
+    b.body.push_str("\r\nContent-Disposition: form-data; name=\"")
+    push_quoted_disposition(mut b.body, name)
+    b.body.push_str("\"\r\n\r\n")
+    b.body.push_str(value)
+    b.body.push_str("\r\n")
+}
+
+pub fn MultipartBuilder.file(
+    mut b: MultipartBuilder,
+    name: str,
+    filename: str,
+    content_type: str,
+    data: [u8],
+) {
+    b.body.push_str("--")
+    b.body.push_str(b.boundary)
+    b.body.push_str("\r\nContent-Disposition: form-data; name=\"")
+    push_quoted_disposition(mut b.body, name)
+    b.body.push_str("\"; filename=\"")
+    push_quoted_disposition(mut b.body, filename)
+    b.body.push_str("\"\r\nContent-Type: ")
+    b.body.push_str(content_type)
+    b.body.push_str("\r\n\r\n")
+    b.body.push_bytes(data)
+    b.body.push_str("\r\n")
+}
+
+pub fn MultipartBuilder.finish(move b: MultipartBuilder) -> (str, Vec<u8>) {
+    let ct = "multipart/form-data; boundary=${b.boundary}"
+    b.body.push_str("--")
+    b.body.push_str(b.boundary)
+    b.body.push_str("--\r\n")
+    let raw = std.bytes.Bytes.into_vec(move b.body)
+    (ct, raw)
+}

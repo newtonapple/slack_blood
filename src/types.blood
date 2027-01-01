@@ -1,0 +1,195 @@
+namespace slack_blood
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum AuthType {
+    Standard,
+    Browser,
+}
+
+pub fn AuthType.as_str(a: AuthType) -> str {
+    match a {
+        .Standard => "standard",
+        .Browser => "browser",
+    }
+}
+
+pub fn AuthType.from_str(raw: str) -> Option<AuthType> {
+    match raw {
+        "standard" => .Some(.Standard),
+        "browser" => .Some(.Browser),
+        _ => .None,
+    }
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum TokenType {
+    Bot,
+    User,
+}
+
+pub fn TokenType.as_str(t: TokenType) -> str {
+    match t {
+        .Bot => "bot",
+        .User => "user",
+    }
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum SecretBackend {
+    File,
+    Keychain,
+}
+
+pub fn SecretBackend.as_str(b: SecretBackend) -> str {
+    match b {
+        .File => "file",
+        .Keychain => "keychain",
+    }
+}
+
+pub fn SecretBackend.from_str(raw: str) -> Option<SecretBackend> {
+    match raw {
+        "file" => .Some(.File),
+        "keychain" => .Some(.Keychain),
+        _ => .None,
+    }
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum DbdDownloadScope {
+    Api,
+    Workspace,
+    Files,
+}
+
+pub fn DbdDownloadScope.as_str(s: DbdDownloadScope) -> str {
+    match s {
+        .Api => "api",
+        .Workspace => "workspace",
+        .Files => "files",
+    }
+}
+
+pub fn DbdDownloadScope.from_str(raw: str) -> Option<DbdDownloadScope> {
+    match raw {
+        "api" => .Some(.Api),
+        "workspace" => .Some(.Workspace),
+        "files" => .Some(.Files),
+        _ => .None,
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CredentialKind {
+    Token,
+    Xoxc,
+    Xoxd,
+    Dbd,
+}
+
+pub fn CredentialKind.as_str(k: CredentialKind) -> str {
+    match k {
+        .Token => "token",
+        .Xoxc => "xoxc",
+        .Xoxd => "xoxd",
+        .Dbd => "dbd",
+    }
+}
+
+pub fn CredentialKind.from_str(raw: str) -> Option<CredentialKind> {
+    match raw {
+        "token" => .Some(.Token),
+        "xoxc" => .Some(.Xoxc),
+        "xoxd" => .Some(.Xoxd),
+        "dbd" => .Some(.Dbd),
+        _ => .None,
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SelectionSource {
+    Flag,
+    Env,
+    EnvToken,
+    Default,
+}
+
+pub fn SelectionSource.as_str(s: SelectionSource) -> str {
+    match s {
+        .Flag => "flag",
+        .Env => "env",
+        .EnvToken => "env_token",
+        .Default => "default",
+    }
+}
+
+/// Non-secret workspace metadata persisted in `workspaces.json`.
+/// Tokens and cookies are never stored in this struct.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WorkspaceMetadata {
+    pub workspace_id: str,
+    pub workspace_name: str,
+    @std.Json(omit_empty)
+    pub profile: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub user_id: Option<str> = .None,
+    pub auth_type: str,
+    @std.Json(omit_empty)
+    pub token_type: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub workspace_url: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub user_agent: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub secret_backend: Option<str> = .None,
+}
+
+pub fn WorkspaceMetadata.auth_kind(meta: WorkspaceMetadata) -> Option<AuthType> {
+    AuthType.from_str(meta.auth_type)
+}
+
+pub fn WorkspaceMetadata.backend_kind(meta: WorkspaceMetadata) -> SecretBackend {
+    match meta.secret_backend {
+        .Some(raw) => SecretBackend.from_str(raw) ?? .File,
+        .None => .File,
+    }
+}
+
+pub fn WorkspaceMetadata.token_kind(meta: WorkspaceMetadata) -> Option<TokenType> {
+    match meta.token_type {
+        .Some("bot") => .Some(.Bot),
+        .Some("user") => .Some(.User),
+        _ => .None,
+    }
+}
+
+/// Secret credentials for an active workspace, always wrapped in `std.Redacted<str>`.
+pub enum WorkspaceCredentials {
+    Standard {
+        token: std.Redacted<str>,
+        token_type: TokenType,
+    },
+    Browser {
+        workspace_url: str,
+        xoxc: std.Redacted<str>,
+        xoxd: std.Redacted<str>,
+        dbd: Option<std.Redacted<str>>,
+        dbd_scope: Option<DbdDownloadScope>,
+        user_agent: Option<str>,
+    },
+}
+
+pub fn WorkspaceCredentials.auth_type(creds: WorkspaceCredentials) -> AuthType {
+    match creds {
+        .Standard { .. } => .Standard,
+        .Browser { .. } => .Browser,
+    }
+}
+
+/// Fully resolved workspace ready to construct a `SlackClient`.
+pub struct ResolvedWorkspace {
+    pub profile: str,
+    pub meta: WorkspaceMetadata,
+    pub creds: WorkspaceCredentials,
+    pub source: SelectionSource,
+}

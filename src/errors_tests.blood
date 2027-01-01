@@ -1,0 +1,59 @@
+namespace slack_blood
+
+test "is_auth_error_code matches exact 5 Slack auth rejection codes" {
+    assert is_auth_error_code("invalid_auth")
+    assert is_auth_error_code("token_expired")
+    assert is_auth_error_code("token_revoked")
+    assert is_auth_error_code("not_authed")
+    assert is_auth_error_code("account_inactive")
+    assert !is_auth_error_code("missing_scope")
+    assert !is_auth_error_code("not_in_channel")
+    assert !is_auth_error_code("channel_not_found")
+    assert !is_auth_error_code("not_allowed_token_type")
+}
+
+test "classify_slack_api_error separates auth, rate-limit, transient, and permanent errors" {
+    let auth_err = classify_slack_api_error("invalid_auth", .Browser, .Some("https://acme.slack.com"), "Acme")
+    assert auth_err.code == .AuthFailed
+    assert !auth_err.retryable
+    assert auth_err.session_rejected
+    assert auth_err.slack_error == .Some("invalid_auth")
+
+    let rl_err = classify_slack_api_error("ratelimited", .Standard, .None, "Acme")
+    assert rl_err.code == .RateLimited
+    assert rl_err.retryable
+
+    let net_err = classify_slack_api_error("service_unavailable", .Browser, .Some("https://acme.slack.com"), "Acme")
+    assert net_err.code == .Network
+    assert net_err.retryable
+
+    let scope_err = classify_slack_api_error("missing_scope", .Standard, .None, "Acme")
+    assert scope_err.code == .PermissionDenied
+    assert !scope_err.retryable
+
+    let tok_err = classify_slack_api_error("not_allowed_token_type", .Standard, .None, "Acme")
+    assert tok_err.code == .UnsupportedAuthType
+    assert !tok_err.retryable
+}
+
+test "render_json_error outputs valid JSON and redacts embedded secrets" {
+    let err = SlackError {
+        code: .AuthFailed,
+        message: "rejected token xoxc-secret-9999 with Cookie d=xoxd-abc123",
+        hint: .Some("do not leak xoxb-111-222"),
+        retryable: false,
+        slack_error: .Some("invalid_auth"),
+    }
+    let rendered = render_json_error(err)
+    assert !rendered.contains("xoxc-secret-9999")
+    assert !rendered.contains("xoxd-abc123")
+    assert !rendered.contains("xoxb-111-222")
+    let parsed = std.json.decode<std.json.Value>(rendered)?
+    let e = parsed.get_view("error")
+    assert e is .Some(_)
+    if e is .Some(obj) {
+        assert obj.get_view("code") is .Some(std.json.Value.Str { value: "auth_failed" })
+        assert obj.get_view("retryable") is .Some(std.json.Value.Bool { value: false })
+        assert obj.get_view("slack_error") is .Some(std.json.Value.Str { value: "invalid_auth" })
+    }
+}

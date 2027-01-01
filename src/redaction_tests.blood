@@ -1,0 +1,82 @@
+namespace slack_blood
+
+test "slack_workspace_origin accepts valid Slack workspace origins" {
+    assert slack_workspace_origin("https://acme.slack.com") == .Some("https://acme.slack.com")
+    assert slack_workspace_origin("https://ACME.SLACK.COM/") == .Some("https://acme.slack.com")
+    assert slack_workspace_origin("https://org.enterprise.slack.com") == .Some("https://org.enterprise.slack.com")
+    assert slack_workspace_origin("https://slack.com") == .Some("https://slack.com")
+}
+
+test "slack_workspace_origin rejects insecure, off-origin, and decorated URLs" {
+    assert slack_workspace_origin("http://acme.slack.com") == .None
+    assert slack_workspace_origin("https://app.slack.com") == .None
+    assert slack_workspace_origin("https://app.slack.com/") == .None
+    assert slack_workspace_origin("https://notslack.com") == .None
+    assert slack_workspace_origin("https://slack.com.evil.example") == .None
+    assert slack_workspace_origin("https://acme.slack.com:443") == .None
+    assert slack_workspace_origin("https://acme.slack.com:8443") == .None
+    assert slack_workspace_origin("https://user:pass@acme.slack.com") == .None
+    assert slack_workspace_origin("https://acme.slack.com/api/auth.test") == .None
+    assert slack_workspace_origin("https://acme.slack.com/?foo=bar") == .None
+    assert slack_workspace_origin("https://acme.slack.com/#hash") == .None
+    assert slack_workspace_origin(" https://acme.slack.com ") == .None
+}
+
+test "sanitize_user_agent rejects control chars and enforces bounds" {
+    assert sanitize_user_agent("  Mozilla/5.0 Chrome/136  ") == .Some("Mozilla/5.0 Chrome/136")
+    assert sanitize_user_agent("") == .None
+    assert sanitize_user_agent("   ") == .None
+    assert sanitize_user_agent("Mozilla/5.0\r\nX-Injected: 1") == .None
+    assert sanitize_user_agent("Mozilla/5.0\nEvil") == .None
+    assert browser_user_agent(.None) == DEFAULT_BROWSER_USER_AGENT
+    assert browser_user_agent(.Some("Bad\r\nUA")) == DEFAULT_BROWSER_USER_AGENT
+}
+
+test "is_dbd_cookie_value enforces RFC 6265 cookie-octets" {
+    assert is_dbd_cookie_value("abc123._~+/=-")
+    assert !is_dbd_cookie_value("")
+    assert !is_dbd_cookie_value("has space")
+    assert !is_dbd_cookie_value("semi;colon")
+    assert !is_dbd_cookie_value("quote\"here")
+    assert !is_dbd_cookie_value("comma,here")
+    assert !is_dbd_cookie_value("back\\slash")
+}
+
+test "redact_text scrubs tokens, cookies, dbd_cookie JSON, and JWTs" {
+    let raw = "auth failed xoxc-1234-abcd and xoxb-999-xyz and xoxe.xoxp-1-abc Cookie: d=xoxd-abc%2F123; dbd=secret_val id=keep_me"
+    let clean = redact_text(raw)
+    assert !clean.contains("1234-abcd")
+    assert !clean.contains("999-xyz")
+    assert !clean.contains("xoxd-abc")
+    assert !clean.contains("secret_val")
+    assert clean.contains("xox?-[REDACTED]")
+    assert clean.contains("d=[REDACTED]")
+    assert clean.contains("dbd=[REDACTED]")
+    assert clean.contains("id=keep_me")
+
+    let json_raw = "{\"dbd_cookie\": \"supersecret\"}"
+    let json_clean = redact_text(json_raw)
+    assert !json_clean.contains("supersecret")
+    assert json_clean.contains("[REDACTED]")
+
+    let jwt_raw = "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig_part_here done"
+    let jwt_clean = redact_text(jwt_raw)
+    assert !jwt_clean.contains("sig_part_here")
+    assert jwt_clean.contains("[REDACTED_JWT]")
+}
+
+test "std.Redacted hides inner value in Show and Json" {
+    let secret = std.Redacted.new("xoxc-super-secret-value")
+    let shown = "$secret"
+    assert !shown.contains("xoxc-super-secret-value")
+    let encoded = std.json.encode(secret)
+    assert !encoded.contains("xoxc-super-secret-value")
+    assert secret.eq_str("xoxc-super-secret-value")
+}
+
+test "tildify abbreviates HOME prefix safely" {
+    assert tildify("/Users/alice/.config/slack-blood", .Some("/Users/alice")) == "~/.config/slack-blood"
+    assert tildify("/Users/alice", .Some("/Users/alice")) == "~"
+    assert tildify("/Users/alice2/foo", .Some("/Users/alice")) == "/Users/alice2/foo"
+    assert tildify("/etc/hosts", .None) == "/etc/hosts"
+}

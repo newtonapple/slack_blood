@@ -1,0 +1,284 @@
+namespace slack_blood
+
+/// Closed 9-value CLI error classification code matching upstream `slackcli`.
+@derive(Copy, std.Eq, std.Show)
+pub enum ErrorCode {
+    AuthFailed,
+    RateLimited,
+    Network,
+    NotFound,
+    PermissionDenied,
+    InvalidInput,
+    UnsupportedAuthType,
+    ConfirmationRequired,
+    Unknown,
+}
+
+pub fn ErrorCode.as_str(c: ErrorCode) -> str {
+    match c {
+        .AuthFailed => "auth_failed",
+        .RateLimited => "rate_limited",
+        .Network => "network",
+        .NotFound => "not_found",
+        .PermissionDenied => "permission_denied",
+        .InvalidInput => "invalid_input",
+        .UnsupportedAuthType => "unsupported_auth_type",
+        .ConfirmationRequired => "confirmation_required",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn ErrorCode.is_retryable(c: ErrorCode) -> bool {
+    c is .RateLimited | .Network
+}
+
+/// Unified typed error surfaced by `SlackClient`, auth flows, and CLI handlers.
+@derive(std.Eq, std.Show)
+pub struct SlackError {
+    pub code: ErrorCode,
+    pub message: str,
+    pub hint: Option<str> = .None,
+    pub retryable: bool = false,
+    pub slack_error: Option<str> = .None,
+    pub http_status: Option<u16> = .None,
+    pub retry_after_ms: Option<u64> = .None,
+    pub session_rejected: bool = false,
+    pub network_error: bool = false,
+}
+
+pub fn SlackError.invalid_input(message: str) -> SlackError {
+    SlackError {
+        code: .InvalidInput,
+        message: redact_text(message),
+    }
+}
+
+pub fn SlackError.auth_failed(message: str, hint: Option<str> = .None) -> SlackError {
+    SlackError {
+        code: .AuthFailed,
+        message: redact_text(message),
+        hint: match hint {
+            .Some(h) => .Some(redact_text(h)),
+            .None => .None,
+        },
+    }
+}
+
+pub fn SlackError.not_found(message: str) -> SlackError {
+    SlackError {
+        code: .NotFound,
+        message: redact_text(message),
+    }
+}
+
+pub fn SlackError.unsupported_auth(message: str, hint: Option<str> = .None) -> SlackError {
+    SlackError {
+        code: .UnsupportedAuthType,
+        message: redact_text(message),
+        hint: match hint {
+            .Some(h) => .Some(redact_text(h)),
+            .None => .None,
+        },
+    }
+}
+
+pub fn SlackError.confirmation_required(message: str) -> SlackError {
+    SlackError {
+        code: .ConfirmationRequired,
+        message: redact_text(message),
+        hint: .Some("Pass --yes to confirm this action in non-interactive mode."),
+    }
+}
+
+/// Exact 5 Slack API `ok: false` error strings classified as auth rejections.
+pub fn is_auth_error_code(code: str) -> bool {
+    code == "invalid_auth"
+        || code == "token_expired"
+        || code == "token_revoked"
+        || code == "not_authed"
+        || code == "account_inactive"
+}
+
+pub fn relogin_command(auth_type: AuthType, workspace_url: Option<str>, workspace_name: str) -> str {
+    match auth_type {
+        .Standard => {
+            let name = if workspace_name.is_empty() { "<name>" } else { workspace_name }
+            "slack-blood auth login --token <token> --workspace-name ${name}"
+        }
+        .Browser => {
+            match workspace_url {
+                .Some(raw) => {
+                    match slack_workspace_origin(raw) {
+                        .Some(origin) => "slack-blood auth login-auto --workspace-url ${origin}",
+                        .None => "slack-blood auth login-auto",
+                    }
+                }
+                .None => "slack-blood auth login-auto",
+            }
+        }
+    }
+}
+
+pub fn describe_auth_error(
+    slack_code: str,
+    auth_type: AuthType,
+    workspace_url: Option<str>,
+    workspace_name: str,
+) -> (str, str) {
+    let cmd = relogin_command(auth_type, workspace_url, workspace_name)
+    match slack_code {
+        "invalid_auth" => {
+            let meaning = match auth_type {
+                .Browser => "Browser session is no longer valid (signed out or rotated).",
+                .Standard => "Slack token is invalid or expired.",
+            }
+            (meaning, "Re-authenticate with: ${cmd}")
+        }
+        "token_expired" => {
+            ("Slack session or token has expired.", "Re-authenticate with: ${cmd}")
+        }
+        "token_revoked" => {
+            let fix = match auth_type {
+                .Standard => "Re-authenticate with a new token: ${cmd}",
+                .Browser => "Re-authenticate with: ${cmd}",
+            }
+            ("Slack credentials were revoked by the user or a workspace admin.", fix)
+        }
+        "not_authed" => {
+            ("No valid Slack credentials were sent.", "Re-authenticate with: ${cmd}")
+        }
+        "account_inactive" => {
+            (
+                "User account is deactivated or removed from this workspace.",
+                "Logging in again will not help; contact a workspace admin.",
+            )
+        }
+        _ => ("Slack rejected authentication.", "Re-authenticate with: ${cmd}"),
+    }
+}
+
+pub fn classify_slack_code(slack_code: str) -> ErrorCode {
+    if is_auth_error_code(slack_code) {
+        return .AuthFailed
+    }
+    match slack_code {
+        "ratelimited" | "rate_limited" | "restricted_too_many" => .RateLimited,
+        "service_unavailable" | "request_timeout" | "internal_error" => .Network,
+        "channel_not_found"
+        | "user_not_found"
+        | "users_not_found"
+        | "message_not_found"
+        | "no_reaction"
+        | "thread_not_found"
+        | "file_not_found"
+        | "file_deleted"
+        | "no_such_subteam"
+        | "team_not_found"
+        | "invalid_scheduled_message_id"
+        | "canvas_not_found"
+        | "canvas_deleted" => .NotFound,
+        "missing_scope"
+        | "not_in_channel"
+        | "restricted_action"
+        | "restricted_action_read_only_channel"
+        | "restricted_action_thread_only_channel"
+        | "restricted_action_non_threadable_channel"
+        | "access_denied"
+        | "no_permission"
+        | "permission_denied"
+        | "enterprise_is_restricted"
+        | "team_is_restricted"
+        | "team_access_not_granted"
+        | "ekm_access_denied"
+        | "cant_update_message"
+        | "cant_delete_message" => .PermissionDenied,
+        "invalid_arguments"
+        | "invalid_arg_name"
+        | "invalid_array_arg"
+        | "invalid_form_data"
+        | "invalid_ts"
+        | "invalid_timestamp"
+        | "invalid_ts_latest"
+        | "invalid_ts_oldest"
+        | "invalid_cursor"
+        | "invalid_limit"
+        | "invalid_blocks"
+        | "invalid_blocks_format"
+        | "invalid_slack_file"
+        | "invalid_name"
+        | "invalid_users"
+        | "msg_too_long"
+        | "no_text"
+        | "too_many_attachments"
+        | "time_in_past"
+        | "time_too_far" => .InvalidInput,
+        "not_allowed_token_type" => .UnsupportedAuthType,
+        _ => .Unknown,
+    }
+}
+
+pub fn classify_slack_api_error(
+    slack_code: str,
+    auth_type: AuthType,
+    workspace_url: Option<str>,
+    workspace_name: str,
+) -> SlackError {
+    if is_auth_error_code(slack_code) {
+        let (meaning, fix) = describe_auth_error(slack_code, auth_type, workspace_url, workspace_name)
+        return SlackError {
+            code: .AuthFailed,
+            message: redact_text("Slack API error (${slack_code}): ${meaning}"),
+            hint: .Some(redact_text(fix)),
+            retryable: false,
+            slack_error: .Some(slack_code.clone()),
+            session_rejected: auth_type is .Browser,
+        }
+    }
+    let kind = classify_slack_code(slack_code)
+    let hint: Option<str> = match slack_code {
+        "not_allowed_token_type" => .Some("This command is not supported by the current token type."),
+        "missing_scope" => .Some("Token lacks the required Slack OAuth scope for this endpoint."),
+        "not_in_channel" => .Some("Join the channel in Slack before calling this command."),
+        "ratelimited" | "rate_limited" => .Some("Wait briefly and retry the command."),
+        _ => .None,
+    }
+    SlackError {
+        code: kind,
+        message: redact_text("Slack API error: ${slack_code}"),
+        hint,
+        retryable: kind.is_retryable(),
+        slack_error: .Some(slack_code.clone()),
+    }
+}
+
+@derive(std.Json)
+priv struct JsonErrorBody {
+    code: str,
+    message: str,
+    @std.Json(omit_empty)
+    hint: Option<str> = .None,
+    retryable: bool,
+    @std.Json(omit_empty)
+    slack_error: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct JsonErrorEnvelope {
+    error: JsonErrorBody,
+}
+
+/// Renders a single-line structured JSON error envelope for stderr under `--json`.
+/// Always redacts message and hint before encoding.
+pub fn render_json_error(err: SlackError) -> str {
+    let body = JsonErrorBody {
+        code: err.code.as_str(),
+        message: redact_text(err.message),
+        hint: match err.hint {
+            .Some(h) => .Some(redact_text(h)),
+            .None => .None,
+        },
+        retryable: err.retryable,
+        slack_error: err.slack_error.clone(),
+    }
+    std.json.encode(JsonErrorEnvelope { error: body })
+}
